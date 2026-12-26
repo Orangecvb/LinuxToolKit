@@ -2950,6 +2950,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ltk-image"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "clap",
+ "futures-lite",
+ "i-slint-backend-winit",
+ "image",
+ "ltk-platform",
+ "ltk-preview-ui",
+ "rustix 1.1.7",
+ "slint",
+ "tempfile",
+ "tokio",
+ "url",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "ltk-ipc"
 version = "0.1.0"
 dependencies = [
@@ -2968,6 +2987,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "ltk-preview-ui"
+version = "0.1.0"
+dependencies = [
+ "slint",
 ]
 
 [[package]]
@@ -5333,6 +5359,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-link 0.101.0",
 ]
 
@@ -6723,6 +6750,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

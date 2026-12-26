@@ -9,6 +9,8 @@ members = [
     "crates/ltk-worker",
     "crates/ltk-daemon",
     "crates/ltk-ui",
+    "crates/ltk-image",
+    "crates/ltk-preview-ui",
 ]
 
 [workspace.package]

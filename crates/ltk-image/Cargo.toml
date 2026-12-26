@@ -1,0 +1,29 @@
+[package]
+name = "ltk-image"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+desktop-gui = ["dep:slint", "dep:ltk-preview-ui", "dep:i-slint-backend-winit"]
+
+[dependencies]
+i-slint-backend-winit = { version = "=1.19.1", default-features = false, optional = true }
+ltk-preview-ui = { path = "../ltk-preview-ui", optional = true, features = ["desktop-gui"] }
+ltk-platform.workspace = true
+rustix.workspace = true
+tokio.workspace = true
+clap.workspace = true
+slint = { workspace = true, optional = true }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-lite = "2"
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
+tempfile = "3"
+
+[lints]
+workspace = true
