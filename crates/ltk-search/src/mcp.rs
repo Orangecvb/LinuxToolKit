@@ -2,26 +2,29 @@
 //!
 //! Features:
 //! - Strictly stdio (no network ports ever opened)
-//! - Input line length cap ([`MAX_MCP_LINE_BYTES`])
-//! - Same-session concurrency with serialized stdout writer
-//! - Active `notifications/cancelled` request cancellation
-//! - Strict parameter validation (`-32602` on invalid types/modes/ranges/missing args)
-//! - Graceful malformed-JSON recovery (`-32700` without ending the session)
-//! - Per-request timeout enforcement
+//! - Input line length cap ([`MAX_MCP_LINE_BYTES`]) with framing recovery
+//! - True bounded concurrency: `Semaphore` permit held inside the blocking task until exit
+//! - Cooperative cancellation on both `notifications/cancelled` and per-request timeouts
+//! - Duplicate in-flight request ID rejection (`-32600`) with exact ID correlation on all errors
+//! - Bounded shutdown drain canceling all in-flight tasks on stdin EOF/disconnect
+//! - Strict parameter validation (`-32602`), malformed-JSON recovery (`-32700`)
+//! - Optional daemon IPC query delegation (single writer authority)
 //! - Kernel `openat2` confinement for `ltk_preview_file`
 
 use crate::desktop::{search_desktop_entries, DesktopEntry};
 use crate::error::{Result, SearchError};
 use crate::fulltext::FullTextIndex;
 use crate::index::FileIndex;
-use crate::policy::SearchPolicy;
+use crate::policy::{SearchPolicy, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET};
 use crate::query::{execute_query_with_fulltext, SearchMode, SearchQuery};
 use crate::safe_open::read_confined_bytes;
 use ltk_core::{CancellationSource, CancellationToken};
+use ltk_ipc::{send_request, Command as IpcCommand, Response as IpcResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -35,6 +38,9 @@ pub const MAX_CONCURRENT_CALLS: usize = 16;
 
 /// Default per-call timeout in milliseconds.
 pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum time to wait for cancelled in-flight tasks after stdin closes.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Bounded text preview returned for an authorized file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +74,7 @@ pub fn preview_file(policy: &SearchPolicy, path: &Path, max_bytes: usize) -> Res
     })
 }
 
-/// Handles a single JSON-RPC 2.0 line synchronously (used by unit tests and the async loop).
+/// Handles a single JSON-RPC 2.0 line synchronously (used by unit tests and standalone mode).
 pub fn handle_jsonrpc_line(
     line: &str,
     index: &FileIndex,
@@ -98,12 +104,20 @@ pub fn handle_jsonrpc_line_full(
     let parsed: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
-            return Some(jsonrpc_error(Value::Null, -32700, &format!("parse error: {err}")));
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                &format!("parse error: {err}"),
+            ));
         }
     };
     if parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-        return Some(jsonrpc_error(id, -32600, "invalid request: jsonrpc must be '2.0'"));
+        return Some(jsonrpc_error(
+            id,
+            -32600,
+            "invalid request: jsonrpc must be '2.0'",
+        ));
     }
 
     let id = parsed.get("id").cloned();
@@ -112,7 +126,6 @@ pub fn handle_jsonrpc_line_full(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    // Notifications (no `id`) receive no response.
     let resp_id = id?;
 
     let reply = match method {
@@ -128,57 +141,58 @@ pub fn handle_jsonrpc_line_full(
             }),
         ),
         "ping" => jsonrpc_ok(resp_id, json!({})),
-        "tools/list" => jsonrpc_ok(
-            resp_id,
-            json!({
-                "tools": [
-                    {
-                        "name": "ltk_search_files",
-                        "description": "Search authorized indexed roots by filename, path, fuzzy, or persistent Tantivy content index.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "minLength": 0, "maxLength": 512 },
-                                "mode": { "type": "string", "enum": ["filename", "path", "fuzzy", "content"] },
-                                "offset": { "type": "integer", "minimum": 0, "maximum": 100000 },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
-                                "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 30000 }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "ltk_list_apps",
-                        "description": "Search installed XDG desktop applications (never executes automatically).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "maxLength": 256 },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
-                            }
-                        }
-                    },
-                    {
-                        "name": "ltk_preview_file",
-                        "description": "Preview an authorized non-excluded regular file via openat2 with byte limit.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
-                                "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
-                            },
-                            "required": ["path"]
-                        }
-                    }
-                ]
-            }),
-        ),
+        "tools/list" => jsonrpc_ok(resp_id, tools_list_payload()),
         "tools/call" => {
             handle_tool_call(resp_id, parsed.get("params"), index, fulltext, apps, policy, cancel)
         }
         _ => jsonrpc_error(resp_id, -32601, &format!("method not found: {method}")),
     };
     Some(reply)
+}
+
+fn tools_list_payload() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "ltk_search_files",
+                "description": "Search authorized indexed roots by filename, path, fuzzy, or persistent Tantivy content index.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "minLength": 0, "maxLength": MAX_QUERY_LEN },
+                        "mode": { "type": "string", "enum": ["filename", "path", "fuzzy", "content"] },
+                        "offset": { "type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT },
+                        "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 30000 }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "ltk_list_apps",
+                "description": "Search installed XDG desktop applications (never executes automatically).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "maxLength": 256 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    }
+                }
+            },
+            {
+                "name": "ltk_preview_file",
+                "description": "Preview an authorized non-excluded regular file via openat2 with byte limit.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                    },
+                    "required": ["path"]
+                }
+            }
+        ]
+    })
 }
 
 fn handle_tool_call(
@@ -206,8 +220,12 @@ fn handle_tool_call(
             let Some(text_ref) = args.get("query").and_then(Value::as_str) else {
                 return jsonrpc_error(id, -32602, "missing or non-string required argument: query");
             };
-            if text_ref.len() > 512 {
-                return jsonrpc_error(id, -32602, "query exceeds max length of 512 bytes");
+            if text_ref.len() > MAX_QUERY_LEN {
+                return jsonrpc_error(
+                    id,
+                    -32602,
+                    &format!("query exceeds max length of {MAX_QUERY_LEN} bytes"),
+                );
             }
             let mode = match args.get("mode") {
                 None => SearchMode::Filename,
@@ -224,12 +242,13 @@ fn handle_tool_call(
                     }
                 },
             };
-            let offset = match parse_bounded_usize(args.get("offset"), 0, 100_000) {
+            let offset = match parse_bounded_usize(args.get("offset"), 0, MAX_SEARCH_OFFSET) {
                 Ok(Some(v)) => v,
                 Ok(None) => 0,
                 Err(msg) => return jsonrpc_error(id, -32602, msg),
             };
-            let limit = match parse_bounded_usize(args.get("limit"), 1, policy.max_limit) {
+            let max_lim = policy.max_limit.min(MAX_SEARCH_LIMIT);
+            let limit = match parse_bounded_usize(args.get("limit"), 1, max_lim) {
                 Ok(v) => v,
                 Err(msg) => return jsonrpc_error(id, -32602, msg),
             };
@@ -252,6 +271,7 @@ fn handle_tool_call(
                 Err(SearchError::Timeout { timeout_ms }) => {
                     jsonrpc_error(id, -32001, &format!("timed out after {timeout_ms}ms"))
                 }
+                Err(SearchError::InvalidQuery(msg)) => jsonrpc_error(id, -32602, &msg),
                 Err(err) => jsonrpc_error(id, -32000, &err.to_string()),
             }
         }
@@ -322,6 +342,16 @@ fn parse_bounded_usize(
     Ok(Some(num))
 }
 
+fn extract_timeout_ms(parsed: &Value) -> u64 {
+    parsed
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("timeout_ms"))
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(10, 30_000))
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_MS)
+}
+
 fn tool_result_json<T: Serialize>(id: Value, value: &T) -> String {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     jsonrpc_ok(
@@ -356,6 +386,22 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> String {
     .unwrap_or_default()
 }
 
+/// Entry stored in the in-flight cancellation registry with a monotonic sequence ID.
+struct InflightEntry {
+    seq: u64,
+    cancel: CancellationSource,
+}
+
+enum ServerBackend {
+    Local {
+        index: Arc<RwLock<FileIndex>>,
+        fulltext: Option<Arc<FullTextIndex>>,
+    },
+    DaemonIpc {
+        socket_path: PathBuf,
+    },
+}
+
 /// Runs the concurrent, cancellable, length-bounded local stdio MCP server loop.
 pub async fn run_stdio_server(
     index: Arc<RwLock<FileIndex>>,
@@ -363,14 +409,41 @@ pub async fn run_stdio_server(
     apps: Arc<Vec<DesktopEntry>>,
     policy: Arc<SearchPolicy>,
 ) -> std::io::Result<()> {
+    run_stdio_backend(ServerBackend::Local { index, fulltext }, apps, policy).await
+}
+
+/// Runs the stdio MCP server delegating `ltk_search_files` queries to the daemon IPC authority.
+pub async fn run_stdio_server_ipc(
+    socket_path: PathBuf,
+    apps: Arc<Vec<DesktopEntry>>,
+    policy: Arc<SearchPolicy>,
+) -> std::io::Result<()> {
+    run_stdio_backend(ServerBackend::DaemonIpc { socket_path }, apps, policy).await
+}
+
+async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, msg: &str) {
+    let mut out = stdout.lock().await;
+    let _ = out.write_all(msg.as_bytes()).await;
+    let _ = out.write_all(b"\n").await;
+    let _ = out.flush().await;
+}
+
+async fn run_stdio_backend(
+    backend: ServerBackend,
+    apps: Arc<Vec<DesktopEntry>>,
+    policy: Arc<SearchPolicy>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(tokio::io::stdin());
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let inflight: Arc<Mutex<HashMap<String, CancellationSource>>> =
+    let inflight: Arc<Mutex<HashMap<String, InflightEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS));
+    let seq_counter = Arc::new(AtomicU64::new(1));
     let mut join_set = tokio::task::JoinSet::new();
 
+    let backend_arc = Arc::new(backend);
     let mut line_buf = Vec::with_capacity(4096);
+
     loop {
         line_buf.clear();
         let n = read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES + 1).await?;
@@ -383,10 +456,7 @@ pub async fn run_stdio_server(
                 -32600,
                 &format!("request line exceeds {MAX_MCP_LINE_BYTES} bytes"),
             );
-            let mut out = stdout.lock().await;
-            out.write_all(err.as_bytes()).await?;
-            out.write_all(b"\n").await?;
-            out.flush().await?;
+            write_line(&stdout, &err).await;
             continue;
         }
         let line = String::from_utf8_lossy(&line_buf).trim().to_string();
@@ -394,90 +464,298 @@ pub async fn run_stdio_server(
             continue;
         }
 
-        // Intercept `notifications/cancelled` directly so it cancels in-flight tasks immediately.
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+        // Parse header metadata immediately so every error correlates to the exact request ID.
+        let parsed_opt = serde_json::from_str::<Value>(&line).ok();
+        let resp_id_opt = parsed_opt.as_ref().and_then(|v| v.get("id").cloned());
+
+        if let Some(ref v) = parsed_opt {
             if v.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
                 if let Some(req_id) = v.get("params").and_then(|p| p.get("requestId")) {
                     let key = req_id.to_string();
-                    if let Some(src) = inflight.lock().await.remove(&key) {
-                        src.cancel();
+                    let map = inflight.lock().await;
+                    if let Some(entry) = map.get(&key) {
+                        entry.cancel.cancel();
                     }
                 }
                 continue;
             }
-            if v.get("id").is_none() {
-                // Other notifications (e.g. `notifications/initialized`) require no reply.
+            if resp_id_opt.is_none() {
+                // Other notifications (e.g., `notifications/initialized`) require no response.
                 continue;
             }
         }
 
-        let permit = match sem.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                let err = jsonrpc_error(Value::Null, -32004, "too many concurrent requests");
-                let mut out = stdout.lock().await;
-                out.write_all(err.as_bytes()).await?;
-                out.write_all(b"\n").await?;
-                out.flush().await?;
-                continue;
-            }
+        let resp_id = resp_id_opt.unwrap_or(Value::Null);
+        let req_key = if resp_id.is_null() {
+            None
+        } else {
+            Some(resp_id.to_string())
         };
 
-        let req_key = serde_json::from_str::<Value>(&line)
-            .ok()
-            .and_then(|v| v.get("id").map(ToString::to_string));
-        let (cancel_src, cancel_tok) = CancellationSource::new();
-        if let Some(ref k) = req_key {
-            inflight.lock().await.insert(k.clone(), cancel_src);
+        // Check malformed JSON directly on the loop thread so no permit is wasted.
+        if parsed_opt.is_none() {
+            let err = jsonrpc_error(Value::Null, -32700, "parse error: malformed JSON");
+            write_line(&stdout, &err).await;
+            continue;
         }
 
-        let idx_ref = Arc::clone(&index);
-        let ft_ref = fulltext.clone();
-        let apps_ref = Arc::clone(&apps);
-        let pol_ref = Arc::clone(&policy);
-        let out_ref = Arc::clone(&stdout);
-        let inflight_ref = Arc::clone(&inflight);
-
-        join_set.spawn(async move {
-            let _permit = permit;
-            let reply = tokio::time::timeout(
-                Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS + 1_000),
-                tokio::task::spawn_blocking(move || {
-                    let guard = idx_ref.read().ok()?;
-                    handle_jsonrpc_line_full(
-                        &line,
-                        &guard,
-                        ft_ref.as_deref(),
-                        &apps_ref,
-                        &pol_ref,
-                        Some(&cancel_tok),
-                    )
-                }),
-            )
-            .await;
-
-            if let Some(ref k) = req_key {
-                inflight_ref.lock().await.remove(k);
+        // Reject duplicate in-flight request IDs cleanly with exact ID correlation.
+        let (cancel_src, cancel_tok) = CancellationSource::new();
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref k) = req_key {
+            let mut map = inflight.lock().await;
+            if map.contains_key(k) {
+                let err = jsonrpc_error(resp_id, -32600, "duplicate in-flight request id");
+                drop(map);
+                write_line(&stdout, &err).await;
+                continue;
             }
-
-            let maybe_msg = match reply {
-                Ok(Ok(Some(msg))) => Some(msg),
-                Ok(Ok(None)) => None,
-                Ok(Err(_)) => Some(jsonrpc_error(Value::Null, -32603, "internal task failure")),
-                Err(_) => Some(jsonrpc_error(Value::Null, -32001, "request timed out")),
+            // Acquire permit before storing inflight entry so rejected calls never leak keys.
+            let permit = match sem.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    let err = jsonrpc_error(resp_id, -32004, "too many concurrent requests");
+                    drop(map);
+                    write_line(&stdout, &err).await;
+                    continue;
+                }
             };
+            map.insert(
+                k.clone(),
+                InflightEntry {
+                    seq,
+                    cancel: cancel_src.clone(),
+                },
+            );
+            drop(map);
 
-            if let Some(msg) = maybe_msg {
-                let mut out = out_ref.lock().await;
-                let _ = out.write_all(msg.as_bytes()).await;
-                let _ = out.write_all(b"\n").await;
-                let _ = out.flush().await;
-            }
-        });
+            let timeout_ms = parsed_opt.as_ref().map(extract_timeout_ms).unwrap_or(DEFAULT_CALL_TIMEOUT_MS);
+            let backend_ref = Arc::clone(&backend_arc);
+            let apps_ref = Arc::clone(&apps);
+            let pol_ref = Arc::clone(&policy);
+            let out_ref = Arc::clone(&stdout);
+            let inflight_ref = Arc::clone(&inflight);
+            let k_owned = k.clone();
+            let id_owned = resp_id.clone();
+            let parsed_val = parsed_opt.unwrap_or(Value::Null);
+
+            join_set.spawn(async move {
+                let replied = Arc::new(AtomicBool::new(false));
+                let replied_task = Arc::clone(&replied);
+                let out_task = Arc::clone(&out_ref);
+                let id_task = id_owned.clone();
+                let cancel_for_timer = cancel_src.clone();
+
+                // Dispatch execution; `_permit` lives strictly INSIDE the actual worker until exit!
+                let handle = match backend_ref.as_ref() {
+                    ServerBackend::Local { index, fulltext } => {
+                        let idx_ref = Arc::clone(index);
+                        let ft_ref = fulltext.clone();
+                        let line_owned = line;
+                        let inflight_done = Arc::clone(&inflight_ref);
+                        let k_done = k_owned.clone();
+                        let rt_handle = tokio::runtime::Handle::current();
+
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit; // released ONLY when blocking thread actually exits
+                            let out = idx_ref.read().ok().and_then(|guard| {
+                                handle_jsonrpc_line_full(
+                                    &line_owned,
+                                    &guard,
+                                    ft_ref.as_deref(),
+                                    &apps_ref,
+                                    &pol_ref,
+                                    Some(&cancel_tok),
+                                )
+                            });
+                            let inflight_cleanup = inflight_done;
+                            let k_cleanup = k_done;
+                            rt_handle.block_on(async move {
+                                let mut map = inflight_cleanup.lock().await;
+                                if map.get(&k_cleanup).is_some_and(|e| e.seq == seq) {
+                                    map.remove(&k_cleanup);
+                                }
+                            });
+                            out
+                        })
+                    }
+                    ServerBackend::DaemonIpc { socket_path } => {
+                        let sock = socket_path.clone();
+                        let inflight_done = Arc::clone(&inflight_ref);
+                        let k_done = k_owned.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let out = handle_ipc_request(
+                                &sock,
+                                &parsed_val,
+                                &apps_ref,
+                                &pol_ref,
+                                timeout_ms,
+                                &cancel_tok,
+                            )
+                            .await;
+                            let mut map = inflight_done.lock().await;
+                            if map.get(&k_done).is_some_and(|e| e.seq == seq) {
+                                map.remove(&k_done);
+                            }
+                            out
+                        })
+                    }
+                };
+
+                // Watchdog timer cooperatively cancels `cancel_src` instead of dropping the task!
+                let mut handle_fused = handle;
+                tokio::select! {
+                    res = &mut handle_fused => {
+                        if !replied_task.swap(true, Ordering::AcqRel) {
+                            let msg = match res {
+                                Ok(Some(m)) => Some(m),
+                                Ok(None) => None,
+                                Err(_) => Some(jsonrpc_error(id_task, -32603, "internal task failure")),
+                            };
+                            if let Some(m) = msg {
+                                write_line(&out_task, &m).await;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(timeout_ms + 50)) => {
+                        cancel_for_timer.cancel();
+                        if !replied_task.swap(true, Ordering::AcqRel) {
+                            let msg = jsonrpc_error(
+                                id_task,
+                                -32001,
+                                &format!("request timed out after {timeout_ms}ms"),
+                            );
+                            write_line(&out_task, &msg).await;
+                        }
+                        // Await task exit in background (permit remains held until thread returns).
+                        let _ = handle_fused.await;
+                    }
+                }
+            });
+        } else {
+            // `id: null` with invalid JSON-RPC envelope (e.g. missing jsonrpc: "2.0").
+            let err = jsonrpc_error(Value::Null, -32600, "invalid request: missing non-null id");
+            write_line(&stdout, &err).await;
+        }
     }
 
-    while join_set.join_next().await.is_some() {}
+    // Abnormal/normal EOF: cancel every remaining in-flight request immediately and drain boundedly.
+    {
+        let map = inflight.lock().await;
+        for entry in map.values() {
+            entry.cancel.cancel();
+        }
+    }
+    let drain = async {
+        while join_set.join_next().await.is_some() {}
+    };
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, drain).await;
     Ok(())
+}
+
+async fn handle_ipc_request(
+    socket_path: &Path,
+    parsed: &Value,
+    apps: &[DesktopEntry],
+    policy: &SearchPolicy,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    if parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        return Some(jsonrpc_error(
+            id,
+            -32600,
+            "invalid request: jsonrpc must be '2.0'",
+        ));
+    }
+    let id = parsed.get("id").cloned()?;
+    let method = parsed
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if method == "tools/call" {
+        if let Some(params) = parsed.get("params").filter(|v| v.is_object()) {
+            if params.get("name").and_then(Value::as_str) == Some("ltk_search_files") {
+                if cancel.is_cancelled() {
+                    return Some(jsonrpc_error(id, -32800, "request cancelled"));
+                }
+                let args = params.get("arguments").unwrap_or(&Value::Null);
+                let Some(query) = args.get("query").and_then(Value::as_str) else {
+                    return Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        "missing or non-string required argument: query",
+                    ));
+                };
+                if query.len() > MAX_QUERY_LEN {
+                    return Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        &format!("query exceeds max length of {MAX_QUERY_LEN} bytes"),
+                    ));
+                }
+                let mode = match args.get("mode") {
+                    None => "filename".to_string(),
+                    Some(v) => match v.as_str() {
+                        Some(m @ ("filename" | "path" | "fuzzy" | "content")) => m.to_string(),
+                        Some(other) => {
+                            return Some(jsonrpc_error(
+                                id,
+                                -32602,
+                                &format!("invalid search mode: {other}"),
+                            ));
+                        }
+                        None => return Some(jsonrpc_error(id, -32602, "mode must be a string")),
+                    },
+                };
+                let offset = match parse_bounded_usize(args.get("offset"), 0, MAX_SEARCH_OFFSET) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => 0,
+                    Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
+                };
+                let max_lim = policy.max_limit.min(MAX_SEARCH_LIMIT);
+                let limit = match parse_bounded_usize(args.get("limit"), 1, max_lim) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => policy.default_limit.min(max_lim),
+                    Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
+                };
+
+                let cmd = IpcCommand::SearchFiles {
+                    query: query.to_string(),
+                    mode,
+                    offset,
+                    limit,
+                };
+                let res = send_request(socket_path, cmd, timeout_ms).await;
+                if cancel.is_cancelled() {
+                    return Some(jsonrpc_error(id, -32800, "request cancelled"));
+                }
+                return Some(match res {
+                    Ok(env) => match env.response {
+                        IpcResponse::SearchData { json: text } => jsonrpc_ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": text }]
+                            }),
+                        ),
+                        IpcResponse::Error { message, .. } => jsonrpc_error(id, -32000, &message),
+                        _ => jsonrpc_error(id, -32603, "unexpected daemon IPC response"),
+                    },
+                    Err(ltk_ipc::IpcError::Timeout { timeout_ms }) => {
+                        jsonrpc_error(id, -32001, &format!("daemon timed out after {timeout_ms}ms"))
+                    }
+                    Err(err) => jsonrpc_error(id, -32000, &format!("daemon IPC error: {err}")),
+                });
+            }
+        }
+    }
+
+    let empty = FileIndex::new();
+    let line = serde_json::to_string(parsed).unwrap_or_default();
+    handle_jsonrpc_line_full(&line, &empty, None, apps, policy, Some(cancel))
 }
 
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -542,29 +820,24 @@ mod tests {
         let mut idx = FileIndex::new();
         assert!(idx.scan_roots(&policy, None).is_ok());
 
-        // Malformed JSON -> -32700.
         let bad_json = handle_jsonrpc_line("{broken", &idx, &[], &policy, None);
         assert!(bad_json.as_deref().is_some_and(|s| s.contains("-32700")));
 
-        // Invalid search mode -> -32602.
         let bad_mode = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ltk_search_files","arguments":{"query":"x","mode":"regex_invalid"}}}"#;
         assert!(handle_jsonrpc_line(bad_mode, &idx, &[], &policy, None)
             .as_deref()
             .is_some_and(|s| s.contains("-32602")));
 
-        // Negative limit -> -32602.
         let bad_limit = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ltk_search_files","arguments":{"query":"x","limit":-5}}}"#;
         assert!(handle_jsonrpc_line(bad_limit, &idx, &[], &policy, None)
             .as_deref()
             .is_some_and(|s| s.contains("-32602")));
 
-        // Ping -> ok.
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         assert!(handle_jsonrpc_line(ping, &idx, &[], &policy, None)
             .as_deref()
             .is_some_and(|s| s.contains("\"result\":{}")));
 
-        // Authorized preview succeeds.
         let preview_ok = format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"ltk_preview_file","arguments":{{"path":"{}","max_bytes":100}}}}}}"#,
             root.join("readme.md").display()
@@ -573,7 +846,6 @@ mod tests {
             .as_deref()
             .is_some_and(|s| s.contains("hello mcp")));
 
-        // Unauthorized preview rejected.
         let preview_bad = format!(
             r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"ltk_preview_file","arguments":{{"path":"{}","max_bytes":100}}}}}}"#,
             outside.display()

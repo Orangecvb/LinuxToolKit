@@ -3,12 +3,16 @@
 use crate::error::{Result, SearchError};
 use crate::fulltext::FullTextIndex;
 use crate::index::FileIndex;
-use crate::policy::SearchPolicy;
+use crate::policy::{path_from_os_bytes, validate_fulltext_query, SearchPolicy, MAX_QUERY_LEN};
 use crate::safe_open::read_confined_bytes;
 use ltk_core::CancellationToken;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+fn default_true() -> bool {
+    true
+}
 
 /// Search matching mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,9 +71,12 @@ pub struct SearchHit {
 pub struct SearchResult {
     /// Returned page of hits.
     pub hits: Vec<SearchHit>,
-    /// Total hits matched before pagination.
+    /// Total authorized hits matched (exact when `total_is_exact` is true).
     pub total_matched: usize,
-    /// Whether more hits exist beyond `offset + hits.len()`.
+    /// Whether `total_matched` is exact or a lower bound due to candidate cap.
+    #[serde(default = "default_true")]
+    pub total_is_exact: bool,
+    /// Whether more hits exist beyond `offset + hits.len()` or candidate cap was hit.
     pub truncated: bool,
     /// Elapsed wall-clock time in milliseconds.
     pub elapsed_ms: u64,
@@ -208,10 +215,17 @@ pub fn execute_query_with_fulltext(
     query: &SearchQuery,
     cancel: Option<&CancellationToken>,
 ) -> Result<SearchResult> {
+    if query.text.len() > MAX_QUERY_LEN {
+        return Err(SearchError::InvalidQuery(format!(
+            "query exceeds max length of {MAX_QUERY_LEN} bytes"
+        )));
+    }
+    let safe_offset = policy.clamp_offset(query.offset);
     let limit = policy.clamp_limit(query.limit);
     if query.mode == SearchMode::Content {
+        let _ = validate_fulltext_query(&query.text)?;
         if let Some(ft) = fulltext {
-            return ft.search(policy, &query.text, query.offset, limit, query.timeout_ms, cancel);
+            return ft.search(policy, &query.text, safe_offset, limit, query.timeout_ms, cancel);
         }
     }
 
@@ -222,10 +236,10 @@ pub fn execute_query_with_fulltext(
     let needle_ascii = needle_lower.is_ascii();
     let (arena, records) = index.raw_slices();
 
-    // Maintain a bounded top-K window when scanning huge arenas for Filename/Path/Fuzzy.
+    // Maintain a bounded top-K window when scanning huge arenas.
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut total_matched = 0usize;
-    let keep_max = query.offset.saturating_add(limit).max(1);
+    let keep_max = safe_offset.saturating_add(limit).clamp(1, 4_096);
 
     for (idx, rec) in records.iter().enumerate() {
         if rec.flags & 2 != 0 {
@@ -295,7 +309,9 @@ pub fn execute_query_with_fulltext(
                 }
             }
             SearchMode::Content => {
-                if rec.is_dir() || rec.size > policy.max_content_bytes as u64 || needle_bytes.is_empty()
+                if rec.is_dir()
+                    || rec.size > policy.max_content_bytes as u64
+                    || needle_bytes.is_empty()
                 {
                     None
                 } else {
@@ -308,10 +324,9 @@ pub fn execute_query_with_fulltext(
             continue;
         };
 
-        let Ok(path_str) = std::str::from_utf8(path_bytes) else {
-            continue;
-        };
-        let path = Path::new(path_str);
+        // Losslessly construct Unix path (supports non-UTF-8 filenames!).
+        let path_buf = path_from_os_bytes(path_bytes);
+        let path = path_buf.as_path();
         if !policy.is_within_authorized_roots(path)
             || policy.is_excluded(path)
             || policy.is_disallowed_network_mount(path)
@@ -329,10 +344,10 @@ pub fn execute_query_with_fulltext(
         };
 
         total_matched += 1;
-        // For huge match counts, avoid materializing more than a reasonable top window.
-        if hits.len() < keep_max * 4 {
+        let cap = keep_max.saturating_mul(2).min(4_096);
+        if hits.len() < cap {
             hits.push(SearchHit {
-                path: path.to_path_buf(),
+                path: path_buf,
                 name: String::from_utf8_lossy(name_bytes).into_owned(),
                 is_dir: rec.is_dir(),
                 size: rec.size,
@@ -346,7 +361,7 @@ pub fn execute_query_with_fulltext(
         {
             if score > min_hit.score {
                 hits[min_pos] = SearchHit {
-                    path: path.to_path_buf(),
+                    path: path_buf,
                     name: String::from_utf8_lossy(name_bytes).into_owned(),
                     is_dir: rec.is_dir(),
                     size: rec.size,
@@ -358,12 +373,13 @@ pub fn execute_query_with_fulltext(
     }
 
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    let page: Vec<SearchHit> = hits.into_iter().skip(query.offset).take(limit).collect();
-    let truncated = query.offset + page.len() < total_matched;
+    let page: Vec<SearchHit> = hits.into_iter().skip(safe_offset).take(limit).collect();
+    let truncated = safe_offset.saturating_add(page.len()) < total_matched;
 
     Ok(SearchResult {
         hits: page,
         total_matched,
+        total_is_exact: true,
         truncated,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
@@ -432,6 +448,7 @@ mod tests {
         assert!(res.is_ok());
         if let Ok(r) = res {
             assert_eq!(r.total_matched, 2);
+            assert!(r.total_is_exact);
             assert_eq!(r.hits.len(), 1);
             assert!(r.truncated);
             assert!(r.hits[0].snippet.is_some());
@@ -441,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn query_respects_cancellation_token() {
+    fn query_respects_cancellation_token_and_length_cap() {
         use ltk_core::CancellationSource;
         let policy = SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
         let mut idx = FileIndex::new();
@@ -461,5 +478,19 @@ mod tests {
             Some(&tok),
         );
         assert!(matches!(res, Err(SearchError::Cancelled)));
+
+        let too_long = execute_query(
+            &idx,
+            &policy,
+            &SearchQuery {
+                text: "x".repeat(MAX_QUERY_LEN + 1),
+                mode: SearchMode::Filename,
+                offset: 0,
+                limit: Some(10),
+                timeout_ms: 1_000,
+            },
+            None,
+        );
+        assert!(matches!(too_long, Err(SearchError::InvalidQuery(_))));
     }
 }

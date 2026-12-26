@@ -12,7 +12,8 @@ use ltk_ipc::{
 };
 use ltk_platform::probe_linux_capabilities;
 use ltk_search::{
-    execute_query_with_fulltext, LiveSearchService, SearchMode, SearchPolicy, SearchQuery,
+    execute_query_with_fulltext, IndexHealthState, LiveSearchService, SearchMode, SearchPolicy,
+    SearchQuery,
 };
 use ltk_ui::current_ui_selection;
 use std::collections::BTreeMap;
@@ -86,6 +87,8 @@ enum CliCommand {
     },
     /// Triggers a full rescan of the live search index.
     Rescan,
+    /// Prints structured health status of the live search & full-text index.
+    SearchHealth,
     /// Spawns an isolated worker process on demand.
     SpawnWorker {
         /// Logical worker name.
@@ -208,18 +211,47 @@ impl Module for LiveSearchModule {
     fn health(&self) -> BoxFuture<'_, ModuleHealth> {
         let service_slot = Arc::clone(&self.service);
         Box::pin(async move {
-            let msg = if let Ok(guard) = service_slot.lock() {
+            if let Ok(guard) = service_slot.lock() {
                 if let Some(ref svc) = *guard {
-                    let count = svc.index.read().map(|i| i.len()).unwrap_or(0);
-                    let ft_docs = svc.fulltext.as_ref().map(|f| f.doc_count()).unwrap_or(0);
-                    format!("indexed={count} fulltext_docs={ft_docs}")
+                    let snap = svc.health_snapshot();
+                    let ok = matches!(snap.state, IndexHealthState::Healthy);
+                    let ft_str = snap
+                        .fulltext_docs
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "disabled".to_string());
+                    let err_part = snap
+                        .last_error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default();
+                    let offline_part = if snap.offline_roots.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" offline_roots={}", snap.offline_roots.len())
+                    };
+                    let msg = format!(
+                        "state={:?} indexed={} fulltext_docs={} pending_sync={} lock={}{}{}",
+                        snap.state,
+                        snap.meta_entries,
+                        ft_str,
+                        snap.pending_sync,
+                        snap.writer_lock_held,
+                        offline_part,
+                        err_part
+                    );
+                    ModuleHealth { ok, message: msg }
                 } else {
-                    "stopped".to_string()
+                    ModuleHealth {
+                        ok: false,
+                        message: "stopped".to_string(),
+                    }
                 }
             } else {
-                "lock_error".to_string()
-            };
-            ModuleHealth { ok: true, message: msg }
+                ModuleHealth {
+                    ok: false,
+                    message: "lock_error".to_string(),
+                }
+            }
         })
     }
 }
@@ -334,6 +366,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         ),
         CliCommand::Rescan => {
             print_response(send_request(&socket_path, IpcCommand::TriggerRescan, 15_000).await)
+        }
+        CliCommand::SearchHealth => {
+            print_response(send_request(&socket_path, IpcCommand::GetSearchHealth, 5_000).await)
         }
         CliCommand::SpawnWorker {
             worker_name,
@@ -689,6 +724,29 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
                 },
                 Err(message) => Response::Error {
                     code: "rescan_failed".to_string(),
+                    message,
+                },
+            }
+        }
+        IpcCommand::GetSearchHealth => {
+            let guard = state.lock().await;
+            let svc_slot = Arc::clone(&guard.search_service);
+            drop(guard);
+            let res = if let Ok(slot) = svc_slot.lock() {
+                if let Some(ref svc) = *slot {
+                    Ok(svc.health_snapshot())
+                } else {
+                    Err("module 'search.index' is not running".to_string())
+                }
+            } else {
+                Err("search service lock poisoned".to_string())
+            };
+            match res {
+                Ok(snap) => Response::SearchData {
+                    json: serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+                },
+                Err(message) => Response::Error {
+                    code: "health_unavailable".to_string(),
                     message,
                 },
             }

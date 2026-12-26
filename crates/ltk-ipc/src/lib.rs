@@ -138,6 +138,8 @@ pub enum Command {
     },
     /// Triggers a full rescan of the live search index.
     TriggerRescan,
+    /// Returns structured health status for the live search and full-text index.
+    GetSearchHealth,
     /// Requests graceful daemon shutdown.
     Shutdown,
 }

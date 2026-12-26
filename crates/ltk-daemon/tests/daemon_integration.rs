@@ -1,25 +1,30 @@
-//! End-to-end integration tests for `ltk-daemon` IPC, single-instance lock,
-//! protocol version rejection, real `search.index` (`inotify` + Tantivy),
-//! server read timeout, and on-demand worker control (zero silent skips).
+//! End-to-end integration tests for `ltk-daemon`:
+//! - Single-instance lock & protocol version rejection
+//! - Real `search.index` (`inotify` + Tantivy) module health & IPC queries
+//! - Slow-client `IPC_READ_TIMEOUT` enforcement without starving healthy clients
+//! - Multi-process consistency & writer lock conflict enforcement (`ltk-daemon` + `ltk-search`)
+//! - On-demand worker control (zero silent skips)
 
 use ltk_ipc::{
     read_frame, send_request, write_frame, Command, RequestEnvelope, Response, ResponseEnvelope,
     PROTOCOL_VERSION,
 };
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 fn daemon_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ltk-daemon"))
 }
 
-fn worker_bin() -> PathBuf {
+fn sibling_bin(name: &str) -> PathBuf {
     daemon_bin()
         .parent()
-        .map(|p| p.join("ltk-worker"))
-        .unwrap_or_else(|| PathBuf::from("ltk-worker"))
+        .map(|p| p.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -50,7 +55,7 @@ impl Drop for ChildGuard {
 }
 
 #[tokio::test]
-async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejection() {
+async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     let rt = make_temp_dir("lifecycle");
     let docs = rt.join("docs");
     assert!(std::fs::create_dir_all(&docs).is_ok());
@@ -64,11 +69,10 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
     assert!(std::fs::write(&cfg_path, cfg_body).is_ok());
 
     let sock = rt.join("daemon.sock");
-    assert!(
-        worker_bin().exists(),
-        "expected sibling ltk-worker binary at {}",
-        worker_bin().display()
-    );
+    let worker = sibling_bin("ltk-worker");
+    let search_cli = sibling_bin("ltk-search");
+    assert!(worker.exists(), "expected sibling ltk-worker at {}", worker.display());
+    assert!(search_cli.exists(), "expected sibling ltk-search at {}", search_cli.display());
 
     let child = std::process::Command::new(daemon_bin())
         .args([
@@ -76,7 +80,7 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
             rt.to_str().unwrap_or_default(),
             "run",
             "--worker-bin",
-            worker_bin().to_str().unwrap_or_default(),
+            worker.to_str().unwrap_or_default(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -89,7 +93,7 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
 
     assert!(wait_for_socket(&sock).await, "daemon socket did not become ready");
 
-    // 1. Second instance must fail single-instance lock.
+    // 1. Second daemon instance rejected by single-instance lock.
     let dup = std::process::Command::new(daemon_bin())
         .args(["--runtime-dir", rt.to_str().unwrap_or_default(), "run"])
         .stdout(Stdio::null())
@@ -106,9 +110,8 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
         }));
     }
     for h in handles {
-        let res = h.await;
         assert!(matches!(
-            res,
+            h.await,
             Ok(Ok(ResponseEnvelope {
                 response: Response::Pong { .. },
                 ..
@@ -128,7 +131,35 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
         assert!(reply.is_err(), "daemon must close/reject mismatched protocol frame");
     }
 
-    // 4. Module dependency & real live search module start + Tantivy query over IPC!
+    // 4. Slow client sends partial header and stalls past IPC_READ_TIMEOUT (5s) -> server closes it.
+    let mut slow_client = match UnixStream::connect(&sock).await {
+        Ok(s) => s,
+        Err(e) => panic!("slow client connect failed: {e}"),
+    };
+    assert!(slow_client.write_all(b"LTKI").await.is_ok());
+    assert!(slow_client.flush().await.is_ok());
+    // Healthy client responds immediately while slow client stalls!
+    assert!(matches!(
+        send_request(&sock, Command::Ping, 1_000).await,
+        Ok(ResponseEnvelope {
+            response: Response::Pong { .. },
+            ..
+        })
+    ));
+    let t_wait = Instant::now();
+    let mut sink = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(8), slow_client.read(&mut sink)).await;
+    assert!(
+        matches!(read_res, Ok(Ok(0)) | Ok(Err(_))),
+        "expected daemon to drop slow client after IPC_READ_TIMEOUT, got: {read_res:?}"
+    );
+    assert!(
+        t_wait.elapsed() >= Duration::from_secs(4),
+        "slow client closed unexpectedly early: {:?}",
+        t_wait.elapsed()
+    );
+
+    // 5. Module dependency + real live search.index start + real health verification.
     let bad_start = send_request(
         &sock,
         Command::StartModule {
@@ -173,30 +204,107 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
         })
     ));
 
-    // Query Tantivy full-text over daemon IPC.
-    let search_resp = send_request(
-        &sock,
-        Command::SearchFiles {
-            query: "tantivy".to_string(),
-            mode: "content".to_string(),
-            offset: 0,
-            limit: 10,
-        },
-        5_000,
-    )
-    .await;
+    // Verify GetSearchHealth reports real healthy state, writer lock held, and fulltext doc count.
+    let health_env = send_request(&sock, Command::GetSearchHealth, 2_000).await;
     assert!(
         matches!(
-            search_resp,
+            health_env,
             Ok(ResponseEnvelope {
                 response: Response::SearchData { ref json },
                 ..
-            }) if json.contains("hello.md")
+            }) if json.contains("\"state\":\"healthy\"")
+                && json.contains("\"writer_lock_held\":true")
+                && json.contains("\"pending_sync\":false")
+                && json.contains("\"fulltext_docs\":1")
         ),
-        "expected daemon live Tantivy search to match hello.md, got: {search_resp:?}"
+        "expected real healthy search index status, got: {health_env:?}"
     );
 
-    // 5. On-demand worker spawn & clean stop (mandatory, never skipped).
+    // 6. Multi-process writer lock conflict: standalone `ltk-search index` on SAME index file MUST fail!
+    let idx_file = rt.join("state").join("search-index.json");
+    let ft_dir = rt.join("state").join("tantivy");
+    let conflict = std::process::Command::new(&search_cli)
+        .args([
+            "--standalone",
+            "--root",
+            docs.to_str().unwrap_or_default(),
+            "--index-file",
+            idx_file.to_str().unwrap_or_default(),
+            "--fulltext-dir",
+            ft_dir.to_str().unwrap_or_default(),
+            "index",
+        ])
+        .output();
+    assert!(
+        conflict
+            .as_ref()
+            .is_ok_and(|o| !o.status.success()
+                && String::from_utf8_lossy(&o.stderr).contains("lock")),
+        "standalone writer must fail with lock conflict while daemon owns index: {conflict:?}"
+    );
+
+    // 7. Create a new file live and verify BOTH `ltk-search query --daemon-socket` AND
+    //    `ltk-search mcp-stdio --daemon-socket` see the live update from daemon authority!
+    assert!(std::fs::write(docs.join("live_shared.md"), "shared_ipc_authority_token").is_ok());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut cli_seen = false;
+    while Instant::now() < deadline {
+        let out = std::process::Command::new(&search_cli)
+            .args([
+                "--daemon-socket",
+                sock.to_str().unwrap_or_default(),
+                "query",
+                "shared_ipc_authority_token",
+                "--mode",
+                "content",
+            ])
+            .output();
+        if out
+            .as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("live_shared.md"))
+        {
+            cli_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(cli_seen, "CLI via --daemon-socket must observe live daemon full-text index updates");
+
+    // Verify MCP stdio via --daemon-socket observes the exact same live index!
+    let mut mcp = match std::process::Command::new(&search_cli)
+        .args([
+            "--root",
+            docs.to_str().unwrap_or_default(),
+            "--daemon-socket",
+            sock.to_str().unwrap_or_default(),
+            "mcp-stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => panic!("failed to spawn mcp-stdio via daemon IPC: {e}"),
+    };
+    if let (Some(mut w), Some(r)) = (mcp.stdin.take(), mcp.stdout.take()) {
+        assert!(writeln!(
+            w,
+            r#"{{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{{"name":"ltk_search_files","arguments":{{"query":"shared_ipc_authority_token","mode":"content","limit":5}}}}}}"#
+        )
+        .is_ok());
+        assert!(w.flush().is_ok());
+        let mut line = String::new();
+        assert!(BufReader::new(r).read_line(&mut line).is_ok());
+        assert!(
+            line.contains("live_shared.md"),
+            "MCP via --daemon-socket must observe live daemon update, got: {line}"
+        );
+        drop(w);
+    }
+    assert!(mcp.wait().is_ok_and(|s| s.success()));
+
+    // 8. On-demand worker spawn & stop.
     assert!(matches!(
         send_request(
             &sock,
@@ -227,7 +335,7 @@ async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejecti
         })
     ));
 
-    // 6. Stop search module cleanly, then shutdown removes socket.
+    // 9. Clean stop & shutdown removes socket.
     assert!(matches!(
         send_request(
             &sock,

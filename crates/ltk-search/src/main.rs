@@ -1,31 +1,44 @@
-//! CLI, XDG launcher, live Tantivy/inotify search, and local stdio MCP entry point.
+//! CLI, XDG launcher, live Tantivy/inotify search, daemon IPC client, and local stdio MCP entry point.
 
 use clap::{Parser, Subcommand};
 use ltk_core::{AppPaths, PrivacyConfig, RedactingMakeWriter};
+use ltk_ipc::{send_request, Command as IpcCommand, Response as IpcResponse};
 use ltk_search::{
     execute_query_with_fulltext, launch_desktop_entry, open_bookmark, preview_file,
-    run_command_item, run_stdio_server, scan_desktop_entries, search_desktop_entries,
-    xdg_application_dirs, BookmarkItem, BookmarkStore, CommandItem, CommandStore, FileIndex,
-    FullTextIndex, LiveSearchService, SearchMode, SearchPolicy, SearchQuery,
+    run_command_item, run_stdio_server, run_stdio_server_ipc, scan_desktop_entries,
+    search_desktop_entries, xdg_application_dirs, BookmarkItem, BookmarkStore, CommandItem,
+    CommandStore, FileIndex, FullTextIndex, IndexWriterLock, LiveSearchService, SearchMode,
+    SearchPolicy, SearchQuery,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
-#[command(name = "ltk-search", about = "Local file search, Tantivy full-text index, launcher, and stdio MCP server")]
+#[command(
+    name = "ltk-search",
+    about = "Local file search, Tantivy full-text index, launcher, and stdio MCP server"
+)]
 struct Cli {
     /// Authorized root directory (repeatable).
     #[arg(long = "root", global = true)]
     roots: Vec<PathBuf>,
 
-    /// Optional persisted compact index file path.
+    /// Optional persisted compact index file path (standalone mode).
     #[arg(long, global = true)]
     index_file: Option<PathBuf>,
 
-    /// Optional persistent Tantivy full-text index directory.
+    /// Optional persistent Tantivy full-text index directory (standalone mode).
     #[arg(long, global = true)]
     fulltext_dir: Option<PathBuf>,
+
+    /// Optional daemon Unix socket path; when provided, routes queries/rescans through daemon IPC.
+    #[arg(long, global = true)]
+    daemon_socket: Option<PathBuf>,
+
+    /// Force standalone mode even if a daemon socket exists.
+    #[arg(long, global = true)]
+    standalone: bool,
 
     #[command(subcommand)]
     command: Cmd,
@@ -35,7 +48,7 @@ struct Cli {
 enum Cmd {
     /// Scans authorized roots and persists compact + optional Tantivy indices atomically.
     Index,
-    /// Executes a query across the compact metadata index or persistent Tantivy full-text index.
+    /// Executes a query across the daemon IPC authority or standalone index.
     Query {
         /// Search text.
         text: String,
@@ -114,7 +127,7 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         max_bytes: usize,
     },
-    /// Runs hardened local stdio JSON-RPC 2.0 MCP server with live `inotify` watcher.
+    /// Runs hardened local stdio JSON-RPC 2.0 MCP server (daemon IPC or locked standalone).
     McpStdio {
         /// Disable background `inotify` watching (snapshot mode).
         #[arg(long)]
@@ -132,6 +145,25 @@ fn default_state_file(name: &str) -> Result<PathBuf, String> {
     let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     Ok(paths.state_dir.join(name))
+}
+
+fn resolve_daemon_socket(cli: &Cli) -> Option<PathBuf> {
+    if cli.standalone {
+        return None;
+    }
+    if let Some(ref explicit) = cli.daemon_socket {
+        return Some(explicit.clone());
+    }
+    // Auto-prefer live daemon socket when user didn't pass standalone index overrides.
+    if cli.index_file.is_none() && cli.fulltext_dir.is_none() && cli.roots.is_empty() {
+        if let Ok(paths) = AppPaths::resolve() {
+            let sock = paths.socket_path();
+            if sock.exists() {
+                return Some(sock);
+            }
+        }
+    }
+    None
 }
 
 fn load_index(index_file: Option<&PathBuf>, policy: &SearchPolicy) -> Result<FileIndex, String> {
@@ -163,10 +195,40 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let daemon_sock = resolve_daemon_socket(&cli);
     let policy = SearchPolicy::from_roots(cli.roots.clone(), &PrivacyConfig::default());
 
     match cli.command {
         Cmd::Index => {
+            if let Some(sock) = daemon_sock {
+                let env = send_request(&sock, IpcCommand::TriggerRescan, 60_000)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return match env.response {
+                    IpcResponse::SearchData { json } => {
+                        println!("{json}");
+                        Ok(())
+                    }
+                    IpcResponse::Error { message, .. } => Err(message),
+                    _ => Err("unexpected daemon response to TriggerRescan".to_string()),
+                };
+            }
+
+            // Acquire exclusive writer lock so standalone indexing cannot race daemon or another writer.
+            let _lock = if let Some(ref path) = cli.index_file {
+                Some(
+                    IndexWriterLock::acquire(IndexWriterLock::lock_path_for(path))
+                        .map_err(|e| e.to_string())?,
+                )
+            } else if let Some(ref ft_dir) = cli.fulltext_dir {
+                Some(
+                    IndexWriterLock::acquire(IndexWriterLock::lock_path_for(ft_dir))
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+
             let mut idx = FileIndex::new();
             let stats = idx.scan_roots(&policy, None).map_err(|e| e.to_string())?;
             if let Some(ref path) = cli.index_file {
@@ -189,6 +251,32 @@ async fn run(cli: Cli) -> Result<(), String> {
             offset,
             limit,
         } => {
+            if !matches!(mode.as_str(), "filename" | "path" | "fuzzy" | "content") {
+                return Err(format!("invalid search mode: {mode}"));
+            }
+            if let Some(sock) = daemon_sock {
+                let env = send_request(
+                    &sock,
+                    IpcCommand::SearchFiles {
+                        query: text,
+                        mode,
+                        offset,
+                        limit,
+                    },
+                    10_000,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                return match env.response {
+                    IpcResponse::SearchData { json } => {
+                        println!("{json}");
+                        Ok(())
+                    }
+                    IpcResponse::Error { message, .. } => Err(message),
+                    _ => Err("unexpected daemon response to SearchFiles".to_string()),
+                };
+            }
+
             let parsed_mode = match mode.as_str() {
                 "filename" => SearchMode::Filename,
                 "path" => SearchMode::Path,
@@ -199,8 +287,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let idx = load_index(cli.index_file.as_ref(), &policy)?;
             let ft = if parsed_mode == SearchMode::Content {
                 if let Some(ref dir) = cli.fulltext_dir {
-                    let (ft_idx, _) =
-                        FullTextIndex::open_or_recover(dir).map_err(|e| e.to_string())?;
+                    let ft_idx = FullTextIndex::open_or_create(dir).map_err(|e| e.to_string())?;
                     Some(ft_idx)
                 } else {
                     None
@@ -352,7 +439,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::McpStdio { no_watch } => {
             let apps = Arc::new(scan_desktop_entries(&xdg_application_dirs()));
-            if let (false, Some(idx_file)) = (no_watch, cli.index_file.clone()) {
+            if let Some(sock) = daemon_sock {
+                run_stdio_server_ipc(sock, apps, Arc::new(policy))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else if let (false, Some(idx_file)) = (no_watch, cli.index_file.clone()) {
                 let mut live =
                     LiveSearchService::start(policy.clone(), idx_file, cli.fulltext_dir.clone())
                         .map_err(|e| e.to_string())?;
@@ -368,7 +459,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let idx = load_index(cli.index_file.as_ref(), &policy)?;
                 let ft = if let Some(ref dir) = cli.fulltext_dir {
-                    let (f, _) = FullTextIndex::open_or_recover(dir).map_err(|e| e.to_string())?;
+                    let f = FullTextIndex::open_or_create(dir).map_err(|e| e.to_string())?;
                     Some(Arc::new(f))
                 } else {
                     None
@@ -413,7 +504,6 @@ fn run_bench_index(count: usize) -> Result<(), String> {
     let bench_root = PathBuf::from("/bench-virtual");
     let policy = SearchPolicy::from_roots(vec![bench_root.clone()], &PrivacyConfig::default());
     let mut idx = FileIndex::new();
-    idx.reserve(0, 0); // compact read-only benchmark skips duplicate HashMap
     let t_build = Instant::now();
     let exts = ["rs", "md", "txt", "toml", "json", "log"];
     let mut scratch = String::with_capacity(64);
@@ -426,7 +516,14 @@ fn run_bench_index(count: usize) -> Result<(), String> {
             i / 1000,
             exts[i % exts.len()]
         );
-        idx.push_unchecked_raw(&scratch, false, (i % 65536) as u64, 1_700_000_000, 1, i as u64);
+        idx.push_unchecked_raw(
+            &scratch,
+            false,
+            (i % 65536) as u64,
+            1_700_000_000,
+            1,
+            i as u64,
+        );
     }
     let build_ms = t_build.elapsed().as_millis() as u64;
     let rss_kb = read_self_mem_kb("Rss:");
