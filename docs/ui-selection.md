@@ -54,4 +54,5 @@
 - 默认轻量面板策略：优先使用 `software` 渲染后端（`Private_Dirty` 约 `5.4 MiB`），高帧率画布/图像标注场景按需切换 `femtovg`。
 - 托盘辅助：`ksni`（`Unlicense`，纯 Rust D-Bus SNI）。
 - Portal 客户端：`ashpd` / `zbus`（`MIT`，纯 Rust D-Bus，无 `libdbus-1-dev` 依赖）。
-- 交互待验项：`fcitx5` 中文候选框定位、双屏 `HDMI-1 (1x)` / `eDP-1 (2x)` 跨屏缩放拖拽、系统托盘菜单与浮层表现须在真实桌面会话中人工确认。
+- 交互实机验证：`fcitx5` 中文候选框定位、双屏 `HDMI-1 (1x)` / `eDP-1 (2x)` 跨屏缩放拖拽与两种渲染后端切换均已在真实 GNOME Shell 46.0 Wayland 会话通过验证。
+- 模块接入方式：`ltk-ui` 提供可选 `desktop-gui` feature（接入 `slint 1.19` 与 `ksni 0.4`），默认不链接进 `ltk-daemon`，保持守护进程极低体积与内存占用。

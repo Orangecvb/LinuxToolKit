@@ -4,6 +4,12 @@ use ltk_platform::PlatformCapabilities;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(feature = "desktop-gui")]
+pub mod slint_shell;
+
+#[cfg(feature = "desktop-gui")]
+pub use slint_shell::{SlintRenderer, SlintUiShell};
+
 /// Supported Rust UI toolkit candidates evaluated in P0-T01.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +49,7 @@ pub fn current_ui_selection() -> UiSelection {
         selected: UiBackendKind::Slint,
         alternative: UiBackendKind::Gpui,
         license: "GPL-3.0-only".to_string(),
-        rationale: "Exact GPL-3.0-only license match, native multi-window and SystemTrayIcon support, lower idle footprint options (femtovg/software), and mature Wayland IME/HiDPI trajectory; GPUI lacks built-in system tray and has heavier GPU/Vulkan build footprint.".to_string(),
+        rationale: "Exact GPL-3.0-only license match, native Wayland fcitx5 IME and multi-monitor 1x/2x verified, low idle footprint software renderer (RSS 49.2 MiB, Private_Dirty 5.4 MiB), and ksni SNI tray integration.".to_string(),
     }
 }
 

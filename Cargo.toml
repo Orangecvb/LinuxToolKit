@@ -4,6 +4,7 @@ members = [
     "crates/ltk-core",
     "crates/ltk-ipc",
     "crates/ltk-platform",
+    "crates/ltk-search",
     "crates/ltk-worker",
     "crates/ltk-daemon",
     "crates/ltk-ui",
@@ -27,13 +28,22 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "process", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 regex = "1"
 rustix = { version = "1", features = ["fs", "process", "param", "net"] }
 sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
+slint = { version = "1.19", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "backend-winit-wayland",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+] }
+ksni = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

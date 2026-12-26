@@ -5,13 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "UI shell abstraction layer and optional backend evaluation spike for LinuxToolKit"
 publish.workspace = true
+
+[features]
+default = []
+desktop-gui = ["dep:slint", "dep:ksni"]
 
 [dependencies]
 ltk-platform.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+slint = { workspace = true, optional = true }
+ksni = { workspace = true, optional = true }
 
 [lints]
 workspace = true
