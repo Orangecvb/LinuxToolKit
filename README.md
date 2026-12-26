@@ -24,7 +24,7 @@
 | `crates/ltk-platform` | 平台能力 trait 与 Linux/GNOME Wayland/Portal/SNI/Secret Service 实时探测 |
 | `crates/ltk-search` | 授权目录文件索引、`inotify` 增量、模糊/全文检索、`.desktop` 启动器与本地 stdio MCP 服务 |
 | `crates/ltk-clipboard` | 剪贴板历史、文本扩展、隐私排除、本地 `ChaCha20-Poly1305` 加密存储与 Wayland/X11/Portal 后端探测 |
-| `crates/ltk-image` 与 `crates/ltk-preview-ui` | 按需截图、滚动拼接、标注、扁平化导出与可选 Slint 预览 |
+| `crates/ltk-image` 与 `crates/ltk-preview-ui` | 按需截图、多屏合成、滚动拼接、标注、离线 OCR、扁平化导出与可选 Slint 预览 |
 | `crates/ltk-ui` | UI 壳抽象与可选 `desktop-gui`（`slint` + `ksni`）桌面后端 |
 | `crates/ltk-worker` | 隔离按需工作进程 |
 | `crates/ltk-daemon` | 守护进程与 CLI 控制入口 |

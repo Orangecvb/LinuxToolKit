@@ -66,10 +66,21 @@ pub(crate) fn load(path: &Path) -> Result<RgbImage> {
 }
 
 pub(crate) fn export(img: &RgbImage, path: &Path) -> Result<()> {
+    publish(path, super::check_cancelled, |file| {
+        img.write_to(file, ImageFormat::Png)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn publish(
+    path: &Path,
+    before_publish: impl FnOnce() -> Result<()>,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    img.write_to(tmp.as_file_mut(), ImageFormat::Png)?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
-    super::check_cancelled()?;
+    before_publish()?;
     tmp.persist_noclobber(path)?;
     Ok(())
 }

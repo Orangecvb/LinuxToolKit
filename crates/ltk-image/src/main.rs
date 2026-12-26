@@ -1,6 +1,7 @@
 //! On-demand screenshot and image processing utility.
 mod desktop;
 mod edit;
+mod ocr;
 mod portal;
 mod raster;
 #[cfg(feature = "desktop-gui")]
@@ -27,6 +28,8 @@ struct Cli {
 enum Command {
     /// Check the desktop portal without requesting an image.
     Probe,
+    /// Recognize a local image or regular table offline using Tesseract 5.
+    Ocr(ocr::Options),
     /// Print active GNOME screens in input order, without device identifiers.
     Layout,
     /// Combine individually authorized full-screen files using GNOME geometry.
@@ -78,6 +81,25 @@ struct Output {
     #[arg(long)]
     font: Option<PathBuf>,
 }
+fn interruptible_runtime() -> Result<(tokio::runtime::Runtime, tokio::sync::oneshot::Receiver<()>)>
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let mut interrupt = runtime.block_on(async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    })?;
+    // One listener covers the operation through output publication.
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    runtime.spawn(async move {
+        interrupt.recv().await;
+        INTERRUPTED.store(true, Ordering::Relaxed);
+        let _ = cancel.send(());
+    });
+    Ok((runtime, cancelled))
+}
+
 fn main() -> Result<()> {
     let runtime;
     let command = Cli::parse().command;
@@ -90,6 +112,7 @@ fn main() -> Result<()> {
     );
     let choose = matches!(command, Command::ChooseDesktop { .. });
     let (mut img, options) = match command {
+        Command::Ocr(options) => return ocr::run(options),
         #[cfg(feature = "desktop-gui")]
         Command::Preview { input } => return view::show(&input),
         Command::Layout => {
@@ -113,20 +136,8 @@ fn main() -> Result<()> {
             if !choose {
                 eprintln!("System portal may retain an original. Sensitive windows cannot be detected. Avoid passwords and secrets.");
             }
-            runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()?;
-            let mut interrupt = runtime.block_on(async {
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            })?;
-            // One listener covers all portal requests, decoding and publication.
-            let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-            runtime.spawn(async move {
-                interrupt.recv().await;
-                INTERRUPTED.store(true, Ordering::Relaxed);
-                let _ = cancel.send(());
-            });
+            let mut cancelled;
+            (runtime, cancelled) = interruptible_runtime()?;
             let img = if all_screens {
                 let screens = desktop::current()?;
                 desktop::print(&screens);

@@ -51,3 +51,19 @@ target/debug/ltk-image edit selection.png -o annotated.png \
 ## 预览
 
 `preview` 支持图片和不超过 1 MiB 的 UTF-8 文本（TXT、Markdown、CSV、JSON、TOML、LOG）。文档按纯文本展示，不执行脚本或加载外部资源。加减按钮调整显示比例，点击百分比复位。按下“置顶菜单”可请求桌面显示窗口菜单，GNOME 默认也可用 Alt+空格。选择“总在最前”切换置顶，是否提供该选项由合成器决定。
+
+## 离线文字识别
+
+`ltk-image ocr` 使用本机 Tesseract 5 可执行文件，默认路径为 `/usr/bin/tesseract`，默认语言目录为 `/usr/share/tesseract-ocr/5/tessdata`。程序不自动下载依赖。Ubuntu 24.04 对应包为 `tesseract-ocr`、`tesseract-ocr-chi-sim` 和 `tesseract-ocr-eng`。也可通过 `--engine` 与 `--tessdata` 指向受信任的本地解包目录。
+
+```bash
+target/release/ltk-image ocr page.png -o page.txt
+target/release/ltk-image ocr page.png --crop 40,80,720,400 --lang eng -o region.txt
+target/release/ltk-image ocr table.png --grid 3x2 --timeout 45 -o cells.tsv
+```
+
+默认依次启用简体中文和英文。重复指定 `--lang` 可选择最多四种语言。内置 SHA-256 对应 Ubuntu noble 语言包 1:4.1.0-2，其他版本或语言须使用 `--lang 名称=可信SHA256` 指定独立核验过的摘要。单模型上限 64 MiB。程序校验后将同一份模型字节复制到临时私有目录，工作进程仅接收裁剪后重新编码的 PNG。只使用可信的程序和模型，子进程不具备系统沙箱隔离。
+
+默认按一个文本块识别。`--grid 行数x列数` 对裁剪后的图像等分，按行逐格识别并导出 UTF-8 TSV，最多 64 格。适合无合并单元格的等宽等高表格，不自动推断表格结构。单元格换行和制表符折叠为空格，可能被表格软件解释为公式的前缀加单引号。结果限制 1 MiB，文件私有且拒绝覆盖。默认超时 30 秒，可配置 1 至 120 秒。Ctrl+C 或超时会停止工作进程，取消在同步图像处理步骤结束时生效。
+
+`scripts/measure_ocr.py` 使用 Pillow 和 Noto Sans CJK 生成固定的中英文、混排、区域及规则表格样本。传入新建目录路径、`--engine` 和 `--tessdata` 后，每项运行三轮，记录耗时、子进程 CPU 时间、非空白字符编辑距离和整段匹配结果。
