@@ -15,15 +15,32 @@ target/debug/ltk-image preview selection.png
 
 系统服务可能独立保存未标注的原图，因此必须显式传入 `--accept-portal-file`。工具不删除系统或用户文件，不能识别密码管理器和敏感窗口。请先隐藏敏感内容。命令行参数可能出现在进程列表和 shell 历史中，文字标注请勿包含秘密。
 
+## GNOME 多屏
+
+```bash
+target/debug/ltk-image layout
+target/debug/ltk-image choose-desktop -o chosen.png
+target/debug/ltk-image capture --all-screens --accept-portal-file -o desktop.png
+target/debug/ltk-image desktop left.png right.png --crop 2460,240,200,200 -o seam.png
+```
+
+`layout` 只读查询 Mutter 的当前布局，按屏幕左边缘、上边缘排序。`capture --all-screens` 按此顺序逐次请求系统选择器，请每次选择对应显示器的全屏。各屏拍摄时间不同。取消其中一次会使整个操作失败，系统服务可能仍保留先前的单屏原图。若已有各屏的截图，按同一顺序交给 `desktop` 即可。
+
+如果 GNOME 已保存截图，但 Portal 返回代码 2，工具无法区分取消、拒绝和其他失败，会停止处理。使用 `choose-desktop` 可以按屏幕顺序从系统文件选择器逐张选择已经保存的本地截图。工具不扫描截图目录，也不会在失败后自动读取其他文件。
+
+输出使用当前布局的坐标系。物理布局保留原生像素，逻辑布局按屏幕缩放比例调整原生截图的大小。屏幕间空隙填黑。拒绝尺寸不符、重叠和镜像布局。相同尺寸的屏幕无法仅凭像素尺寸识别，请核对输入顺序。工具不修改显示设置。
+
 ## 拼接、标注和导出
 
 ```bash
-target/debug/ltk-image edit top.png bottom.png -o long.png
+target/debug/ltk-image edit top.png bottom.png --crop 12,60,662,438 -o long.png
 target/debug/ltk-image edit selection.png -o annotated.png \
   --op mask,10,10,180,40 --op mosaic,20,80,100,32 \
   --op arrow,250,90,150,50 --op text,40,130,Example \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 ```
+
+`--crop x,y,宽,高` 在标注前裁剪。多屏模式对合成后的桌面裁剪，滚动模式对每帧应用相同的矩形。标注坐标相对于裁剪和拼接后的图像。
 
 按从上到下的顺序提供 1 至 32 张同宽图片。滚动时保持相同缩放和裁剪，排除固定栏、滚动条和动画。相邻帧须有至少 8 行逐像素相同的重叠。多解、短周期重复和整帧重复会被拒绝。请预览结果确认拼接位置。
 

@@ -28,7 +28,7 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn dimensions(w: u32, h: u32) -> Result<()> {
+pub(crate) fn dimensions(w: u32, h: u32) -> Result<()> {
     if w == 0 || h == 0 || w > EDGE || h > EDGE || u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err("image dimensions exceed limits".into());
     }
@@ -113,4 +113,36 @@ pub(crate) fn stitch(a: RgbImage, b: RgbImage) -> Result<RgbImage> {
     let mut pixels = a.into_raw();
     pixels.extend_from_slice(&b.as_raw()[skip * w as usize * 3..]);
     RgbImage::from_raw(w, h, pixels).ok_or("invalid assembled size".into())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Crop([u32; 4]);
+
+impl std::str::FromStr for Crop {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let mut fields = raw.split(',');
+        let mut values = [0; 4];
+        for v in &mut values {
+            *v = fields
+                .next()
+                .ok_or("expected x,y,width,height")?
+                .parse()
+                .map_err(|_| "invalid crop coordinate")?;
+        }
+        if fields.next().is_some() || values[2] == 0 || values[3] == 0 {
+            return Err("expected x,y,positive width,positive height");
+        }
+        Ok(Crop(values))
+    }
+}
+
+pub(crate) fn crop(img: RgbImage, rect: Option<Crop>) -> Result<RgbImage> {
+    let Some(Crop([x, y, w, h])) = rect else {
+        return Ok(img);
+    };
+    if w > img.width().saturating_sub(x) || h > img.height().saturating_sub(y) {
+        return Err("crop exceeds image bounds".into());
+    }
+    Ok(image::imageops::crop_imm(&img, x, y, w, h).to_image())
 }

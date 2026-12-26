@@ -1,4 +1,5 @@
 //! On-demand screenshot and image processing utility.
+mod desktop;
 mod edit;
 mod portal;
 mod raster;
@@ -26,14 +27,31 @@ struct Cli {
 enum Command {
     /// Check the desktop portal without requesting an image.
     Probe,
+    /// Print active GNOME screens in input order, without device identifiers.
+    Layout,
+    /// Combine individually authorized full-screen files using GNOME geometry.
+    Desktop {
+        #[arg(required=true,num_args=1..=16)]
+        inputs: Vec<PathBuf>,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Open a floating image or plain-text document preview.
     #[cfg(feature = "desktop-gui")]
     Preview { input: PathBuf },
+    /// Select one saved screenshot per GNOME monitor using the system file chooser.
+    ChooseDesktop {
+        #[command(flatten)]
+        output: Output,
+    },
     /// Select a region, window or screen in the system dialog.
     Capture {
         /// Accept that the system portal may save its own original file.
         #[arg(long, required = true)]
         accept_portal_file: bool,
+        /// GNOME: request one authorized full-screen selection per display, in layout order.
+        #[arg(long)]
+        all_screens: bool,
         #[command(flatten)]
         output: Output,
     },
@@ -50,6 +68,9 @@ struct Output {
     /// New private PNG file. Existing paths are refused.
     #[arg(short, long)]
     output: PathBuf,
+    /// Crop x,y,width,height before editing. Applied to every scroll frame or the combined desktop.
+    #[arg(long)]
+    crop: Option<raster::Crop>,
     /// Repeat mask,x,y,w,h | mosaic,x,y,w,h | arrow,x,y,x2,y2 | text,x,y,label | undo
     #[arg(long = "op")]
     ops: Vec<String>,
@@ -59,9 +80,27 @@ struct Output {
 }
 fn main() -> Result<()> {
     let runtime;
-    let (inputs, options) = match Cli::parse().command {
+    let command = Cli::parse().command;
+    let all_screens = matches!(
+        command,
+        Command::Capture {
+            all_screens: true,
+            ..
+        } | Command::ChooseDesktop { .. }
+    );
+    let choose = matches!(command, Command::ChooseDesktop { .. });
+    let (mut img, options) = match command {
         #[cfg(feature = "desktop-gui")]
         Command::Preview { input } => return view::show(&input),
+        Command::Layout => {
+            desktop::print(&desktop::current()?);
+            return Ok(());
+        }
+        Command::Desktop { inputs, output } => {
+            let screens = desktop::current()?;
+            let img = desktop::compose(&screens, inputs.iter().map(|p| raster::load(p)))?;
+            (raster::crop(img, output.crop)?, output)
+        }
         Command::Probe => {
             println!(
                 "{} available={}",
@@ -70,8 +109,10 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        Command::Capture { output, .. } => {
-            eprintln!("System portal may retain an original. Sensitive windows cannot be detected. Avoid passwords and secrets.");
+        Command::Capture { output, .. } | Command::ChooseDesktop { output } => {
+            if !choose {
+                eprintln!("System portal may retain an original. Sensitive windows cannot be detected. Avoid passwords and secrets.");
+            }
             runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
@@ -79,23 +120,49 @@ fn main() -> Result<()> {
             let mut interrupt = runtime.block_on(async {
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
             })?;
-            let path = runtime.block_on(portal::capture(&mut interrupt))?;
-            // Tokio retains SIGINT handling after the portal request. Keep listening
-            // during decode and rendering, including before publishing the PNG.
+            // One listener covers all portal requests, decoding and publication.
+            let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
             runtime.spawn(async move {
-                if interrupt.recv().await.is_some() {
-                    INTERRUPTED.store(true, Ordering::Relaxed);
-                }
+                interrupt.recv().await;
+                INTERRUPTED.store(true, Ordering::Relaxed);
+                let _ = cancel.send(());
             });
-            (vec![path], output)
+            let img = if all_screens {
+                let screens = desktop::current()?;
+                desktop::print(&screens);
+                let frames = (0..screens.len()).map(|index| {
+                    if !choose && index > 0 {
+                        // GNOME may still be closing the previous selection overlay.
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                    }
+                    eprintln!("Select screen {} of {}", index + 1, screens.len());
+                    let title = choose.then(|| screens[index].title(index + 1));
+                    let path =
+                        runtime.block_on(portal::select(&mut cancelled, title.as_deref()))?;
+                    raster::load(&path)
+                });
+                let combined = desktop::compose(&screens, frames)?;
+                if desktop::current()? != screens {
+                    return Err("display layout changed during capture".into());
+                }
+                combined
+            } else {
+                let path = runtime.block_on(portal::select(&mut cancelled, None))?;
+                raster::load(&path)?
+            };
+            (raster::crop(img, output.crop)?, output)
         }
-        Command::Edit { inputs, output } => (inputs, output),
+        Command::Edit { inputs, output } => {
+            let mut frames = inputs
+                .iter()
+                .map(|p| raster::crop(raster::load(p)?, output.crop));
+            let mut img = frames.next().ok_or("no input")??;
+            for frame in frames {
+                img = raster::stitch(img, frame?)?;
+            }
+            (img, output)
+        }
     };
-    let mut frames = inputs.iter().map(|p| raster::load(p));
-    let mut img = frames.next().ok_or("no input")??;
-    for frame in frames {
-        img = raster::stitch(img, frame?)?;
-    }
     println!("{} x {} px", img.width(), img.height());
     check_cancelled()?;
     edit::apply(&mut img, &options.ops, options.font.as_deref())?;

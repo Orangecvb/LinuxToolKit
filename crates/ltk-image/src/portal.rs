@@ -25,13 +25,32 @@ impl ScreenshotBackend for Portal {
     }
 }
 
-fn response(code: u32, mut values: HashMap<String, OwnedValue>) -> Result<PathBuf> {
+fn response(code: u32, mut values: HashMap<String, OwnedValue>, picker: bool) -> Result<PathBuf> {
     match code {
         0 => (),
         1 => return Err("capture cancelled".into()),
-        _ => return Err("capture denied or failed".into()),
+        _ => {
+            let hint = if picker {
+                ""
+            } else {
+                " If you already have full-screen files, use choose-desktop to select them explicitly."
+            };
+            return Err(format!(
+                "Portal returned code {code} without a file (cancelled, denied or failed).{hint}"
+            )
+            .into());
+        }
     }
-    let uri = String::try_from(values.remove("uri").ok_or("missing screenshot URI")?)?;
+    let uri = if picker {
+        let mut uris =
+            Vec::<String>::try_from(values.remove("uris").ok_or("missing file selection")?)?;
+        if uris.len() != 1 {
+            return Err("select exactly one image".into());
+        }
+        uris.remove(0)
+    } else {
+        String::try_from(values.remove("uri").ok_or("missing screenshot URI")?)?
+    };
     let uri = url::Url::parse(&uri).map_err(|_| "invalid screenshot URI")?;
     if uri.scheme() != "file"
         || uri.host().is_some()
@@ -44,7 +63,11 @@ fn response(code: u32, mut values: HashMap<String, OwnedValue>) -> Result<PathBu
         .map_err(|_| "invalid screenshot path".into())
 }
 
-pub(crate) async fn capture(interrupt: &mut tokio::signal::unix::Signal) -> Result<PathBuf> {
+pub(crate) async fn select(
+    interrupt: &mut tokio::sync::oneshot::Receiver<()>,
+    picker_title: Option<&str>,
+) -> Result<PathBuf> {
+    super::check_cancelled()?;
     let conn = timeout(Duration::from_secs(5), Connection::session()).await??;
     let sender = conn
         .unique_name()
@@ -56,24 +79,28 @@ pub(crate) async fn capture(interrupt: &mut tokio::signal::unix::Signal) -> Resu
     let path = format!("{ROOT}/request/{sender}/{token}");
     let request = Proxy::new(&conn, BUS, path.as_str(), "org.freedesktop.portal.Request").await?;
     let task = async {
-        // Subscribe before calling Screenshot to avoid losing a fast response.
+        // Subscribe before opening the dialog to avoid losing a fast response.
         let mut signals = request.receive_signal("Response").await?;
-        let proxy = Proxy::new(&conn, BUS, ROOT, "org.freedesktop.portal.Screenshot").await?;
-        let options = HashMap::from([
-            ("interactive", Value::from(true)),
-            ("handle_token", Value::from(token.as_str())),
-        ]);
-        let handle: OwnedObjectPath = proxy.call("Screenshot", &("", options)).await?;
+        let mut options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+        let handle: OwnedObjectPath = if let Some(title) = picker_title {
+            let proxy = Proxy::new(&conn, BUS, ROOT, "org.freedesktop.portal.FileChooser").await?;
+            proxy.call("OpenFile", &("", title, options)).await?
+        } else {
+            let proxy = Proxy::new(&conn, BUS, ROOT, "org.freedesktop.portal.Screenshot").await?;
+            options.insert("interactive", Value::from(true));
+            proxy.call("Screenshot", &("", options)).await?
+        };
         if handle.as_str() != path {
             return Err("unexpected request handle".into());
         }
         let msg = signals.next().await.ok_or("portal disconnected")?;
         let (code, values) = msg.body().deserialize()?;
-        response(code, values)
+        response(code, values, picker_title.is_some())
     };
     let reason = tokio::select! {
+        biased;
+        _ = interrupt => "capture interrupted",
         result = task => return result,
-        _ = interrupt.recv() => "capture interrupted",
         _ = tokio::time::sleep(Duration::from_secs(120)) => "capture timed out",
     };
     let _ = timeout(
@@ -88,14 +115,30 @@ pub(crate) async fn capture(interrupt: &mut tokio::signal::unix::Signal) -> Resu
 mod tests {
     use super::*;
     #[test]
+    fn picker_only_accepts_one_local_selection() -> Result<()> {
+        let pick = |paths: Vec<&'static str>| -> Result<_> {
+            response(
+                0,
+                HashMap::from([("uris".into(), Value::from(paths).try_into()?)]),
+                true,
+            )
+        };
+        assert!(pick(vec![]).is_err());
+        assert!(pick(vec!["file:///a", "file:///b"]).is_err());
+        assert!(pick(vec!["https://example.org/a"]).is_err());
+        assert_eq!(pick(vec!["file:///tmp/a%20b"])?, PathBuf::from("/tmp/a b"));
+        Ok(())
+    }
+    #[test]
     fn reject_denial_and_remote_uris() {
         for code in [0, 1, 2] {
-            assert!(response(code, HashMap::new()).is_err());
+            assert!(response(code, HashMap::new(), false).is_err());
         }
         let input = |uri: &'static str| -> Result<_> {
             response(
                 0,
                 HashMap::from([("uri".into(), Value::from(uri).try_into()?)]),
+                false,
             )
         };
         assert!(input("https://example.org/").is_err());

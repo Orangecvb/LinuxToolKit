@@ -116,3 +116,24 @@ fn reject_short_repeating_borders() {
         assert!(raster::stitch(a, b).is_err());
     }
 }
+
+#[test]
+fn crop_scroll_excludes_fixed_bars() -> Result<()> {
+    let rect = Some("1,2,18,26".parse()?);
+    let mut a = frame(0, 30);
+    let mut b = frame(14, 30);
+    for i in 0..20 {
+        a.put_pixel(i, 29, Rgb([1; 3]));
+        b.put_pixel(i, 0, Rgb([1; 3]));
+    }
+    let long = raster::stitch(raster::crop(a, rect)?, raster::crop(b, rect)?)?;
+    assert_eq!(
+        long,
+        raster::crop(frame(0, 44), Some("1,2,18,40".parse()?))?
+    );
+    for bad in ["0,0,0,5", "1,1,1", "-1,2,3,4", "0,0,1,2,3"] {
+        assert!(bad.parse::<raster::Crop>().is_err());
+    }
+    assert!(raster::crop(frame(0, 30), Some("4294967295,0,2,2".parse()?)).is_err());
+    Ok(())
+}
