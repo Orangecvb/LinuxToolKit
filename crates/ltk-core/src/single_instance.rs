@@ -1,0 +1,109 @@
+//! Single-instance locking backed by advisory `flock(2)`.
+
+use crate::error::{CoreError, Result};
+use crate::paths::ensure_private_dir;
+use rustix::fs::{chmod, flock, FlockOperation, Mode};
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Exclusive process lock ensuring only one daemon instance runs per runtime directory.
+#[derive(Debug)]
+pub struct SingleInstanceLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl SingleInstanceLock {
+    /// Attempts to acquire an exclusive non-blocking lock on `lock_path`.
+    ///
+    /// Returns [`CoreError::AlreadyRunning`] if another live process holds the lock.
+    pub fn acquire(lock_path: impl Into<PathBuf>) -> Result<Self> {
+        let path = lock_path.into();
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| CoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+
+        chmod(&path, Mode::RUSR | Mode::WUSR).map_err(|errno| CoreError::Io {
+            path: path.clone(),
+            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+        })?;
+
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(errno)
+                if errno == rustix::io::Errno::WOULDBLOCK || errno == rustix::io::Errno::AGAIN =>
+            {
+                return Err(CoreError::AlreadyRunning { lock_path: path });
+            }
+            Err(errno) => {
+                return Err(CoreError::Io {
+                    path,
+                    source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+                });
+            }
+        }
+
+        file.set_len(0).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| CoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        writeln!(file, "{}", std::process::id()).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.flush().map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+
+        Ok(Self { path, _file: file })
+    }
+
+    /// Returns the lock file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prevents_second_holder_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ltk-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock_path = dir.join("daemon.lock");
+
+        let first = SingleInstanceLock::acquire(&lock_path);
+        assert!(first.is_ok());
+
+        let second = SingleInstanceLock::acquire(&lock_path);
+        assert!(matches!(second, Err(CoreError::AlreadyRunning { .. })));
+
+        drop(first);
+
+        let third = SingleInstanceLock::acquire(&lock_path);
+        assert!(third.is_ok());
+
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

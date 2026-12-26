@@ -1,0 +1,17 @@
+[package]
+name = "ltk-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UI shell abstraction layer and optional backend evaluation spike for LinuxToolKit"
+publish.workspace = true
+
+[dependencies]
+ltk-platform.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,55 @@
+# LinuxToolKit
+
+纯 Rust Linux 原生效率工具箱（许可证：`GPL-3.0-only`）。
+
+- 首要目标平台：Ubuntu 24.04 GNOME Wayland（仅 Linux）。
+- 架构原则：Cargo Workspace、纯 Rust 自有核心、无 Electron/WebView、按需工作进程、版本化 IPC、默认最小权限与本地优先。
+
+## 文档索引
+
+- [架构与接口](docs/architecture.md)
+- [UI 选型与桌面能力](docs/ui-selection.md)
+- [安全与资源基线](docs/security-baseline.md)
+- [许可证 (GPL-3.0-only)](LICENSE)
+
+## 目录结构
+
+| 路径 | 职责 |
+|---|---|
+| `crates/ltk-core` | XDG 路径、配置迁移（原子写 + 备份）、日志脱敏、单实例锁、模块注册与生命周期、工作进程监督与熔断 |
+| `crates/ltk-ipc` | Unix Domain Socket 帧协议（`LTKI` magic、协议版本校验、1 MiB 限长、0600 权限） |
+| `crates/ltk-platform` | 平台能力 trait 与 Linux/GNOME Wayland/Portal/SNI/Secret Service 实时探测 |
+| `crates/ltk-ui` | UI 壳抽象与选型元数据 |
+| `crates/ltk-worker` | 隔离按需工作进程 |
+| `crates/ltk-daemon` | 守护进程与 CLI 控制入口 |
+| `scripts/measure_baseline.py` | 构建空间监测、RSS/PSS/CPU 采样与基准数据集生成脚本 |
+
+## 常用命令
+
+```bash
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo build --release --workspace
+```
+
+### 守护进程与探测
+
+```bash
+# 探测当前桌面会话与 XDG Portal 能力
+cargo run -p ltk-daemon -- probe-platform
+
+# 启动守护进程（使用 XDG_RUNTIME_DIR/linuxtoolkit 或 --runtime-dir）
+cargo run -p ltk-daemon -- run
+
+# 控制命令
+cargo run -p ltk-daemon -- ping
+cargo run -p ltk-daemon -- status
+cargo run -p ltk-daemon -- start-module core.health
+cargo run -p ltk-daemon -- stop-module core.health
+cargo run -p ltk-daemon -- shutdown
+```
+
+## 许可证
+
+本项目采用 GNU General Public License v3.0（SPDX: `GPL-3.0-only`），完整文本见根目录 `LICENSE`。

@@ -1,0 +1,344 @@
+//! Versioned framed IPC protocol over Unix domain sockets.
+//!
+//! Frame format (big-endian):
+//! - 4 bytes magic (`LTKI`)
+//! - 2 bytes protocol version (`u16`)
+//! - 4 bytes payload length (`u32`, capped at [`MAX_FRAME_BYTES`])
+//! - UTF-8 JSON payload
+
+use ltk_core::ModuleSnapshot;
+use rustix::fs::{chmod, Mode};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+/// Magic prefix identifying LinuxToolKit IPC frames.
+pub const FRAME_MAGIC: [u8; 4] = *b"LTKI";
+
+/// Current IPC wire protocol version.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Maximum permitted IPC payload size (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Fixed frame header size in bytes (4 magic + 2 version + 4 length).
+const HEADER_LEN: usize = 10;
+
+/// Errors produced during IPC framing, validation, or transport.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    /// Underlying socket or I/O error.
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON encoding or decoding failed.
+    #[error("IPC serialization error: {0}")]
+    Codec(#[from] serde_json::Error),
+
+    /// Frame magic bytes did not match `LTKI`.
+    #[error("invalid IPC frame magic")]
+    InvalidMagic,
+
+    /// Peer used an unsupported IPC protocol version.
+    #[error("IPC protocol version mismatch: got {got}, expected {expected}")]
+    VersionMismatch {
+        /// Version sent by the peer.
+        got: u16,
+        /// Version required by this endpoint.
+        expected: u16,
+    },
+
+    /// Payload length exceeded [`MAX_FRAME_BYTES`].
+    #[error("IPC frame too large: {size} bytes (max: {max})")]
+    FrameTooLarge {
+        /// Declared payload size.
+        size: usize,
+        /// Maximum allowed payload size.
+        max: usize,
+    },
+
+    /// Request exceeded its timeout deadline.
+    #[error("IPC request timed out after {timeout_ms}ms")]
+    Timeout {
+        /// Timeout in milliseconds.
+        timeout_ms: u64,
+    },
+}
+
+/// Convenience result alias for `ltk-ipc`.
+pub type Result<T> = std::result::Result<T, IpcError>;
+
+/// Envelope wrapping every IPC request with a correlation ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    /// Caller-assigned correlation ID.
+    pub id: u64,
+    /// Protocol version duplicated inside payload for application-level checks.
+    pub protocol_version: u16,
+    /// Request command payload.
+    pub command: Command,
+}
+
+/// Envelope wrapping every IPC response with a correlation ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    /// Matching request correlation ID.
+    pub id: u64,
+    /// Server protocol version.
+    pub protocol_version: u16,
+    /// Response result payload.
+    pub response: Response,
+}
+
+/// Commands accepted by the daemon IPC server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    /// Liveness and version handshake check.
+    Ping,
+    /// Returns daemon status, PID, modules, and worker state.
+    GetStatus,
+    /// Starts a registered module by ID.
+    StartModule {
+        /// Target module ID.
+        module_id: String,
+    },
+    /// Stops a registered module by ID.
+    StopModule {
+        /// Target module ID.
+        module_id: String,
+    },
+    /// Spawns an isolated worker process on demand.
+    SpawnWorker {
+        /// Worker name.
+        worker_name: String,
+        /// Optional simulated crash mode (for fault-recovery verification).
+        #[serde(default)]
+        fail_immediately: bool,
+    },
+    /// Stops a supervised worker process.
+    StopWorker {
+        /// Worker name.
+        worker_name: String,
+    },
+    /// Requests graceful daemon shutdown.
+    Shutdown,
+}
+
+/// Daemon response payloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    /// Ping reply.
+    Pong {
+        /// Daemon process ID.
+        pid: u32,
+        /// Protocol version supported.
+        protocol_version: u16,
+    },
+    /// Full daemon status snapshot.
+    Status {
+        /// Daemon process ID.
+        pid: u32,
+        /// Daemon version string.
+        version: String,
+        /// Active IPC protocol version.
+        protocol_version: u16,
+        /// Registered module snapshots.
+        modules: Vec<ModuleSnapshot>,
+        /// Active supervised worker summary.
+        workers: Vec<WorkerSnapshot>,
+    },
+    /// Simple acknowledgement with optional message.
+    Ok {
+        /// Human-readable status note.
+        message: String,
+    },
+    /// Structured error returned for invalid commands or runtime failures.
+    Error {
+        /// Stable error code.
+        code: String,
+        /// Redacted error description.
+        message: String,
+    },
+}
+
+/// Serializable summary of a supervised worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSnapshot {
+    /// Logical worker name.
+    pub name: String,
+    /// Current state label (`stopped`, `running`, `circuit_open`).
+    pub state: String,
+    /// OS PID when running.
+    pub pid: Option<u32>,
+    /// Restart count within the current window.
+    pub restarts: usize,
+}
+
+/// Writes a framed JSON message with explicit protocol version header.
+pub async fn write_frame<W, T>(writer: &mut W, version: u16, msg: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            size: payload.len(),
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
+        size: payload.len(),
+        max: MAX_FRAME_BYTES,
+    })?;
+
+    let mut header = [0u8; HEADER_LEN];
+    header[0..4].copy_from_slice(&FRAME_MAGIC);
+    header[4..6].copy_from_slice(&version.to_be_bytes());
+    header[6..10].copy_from_slice(&len_u32.to_be_bytes());
+
+    writer.write_all(&header).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads and validates a framed JSON message, rejecting bad magic, version mismatch, or oversized payloads.
+pub async fn read_frame<R, T>(reader: &mut R, expected_version: u16) -> Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut header = [0u8; HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+
+    if header[0..4] != FRAME_MAGIC {
+        return Err(IpcError::InvalidMagic);
+    }
+
+    let got_version = u16::from_be_bytes([header[4], header[5]]);
+    if got_version != expected_version {
+        return Err(IpcError::VersionMismatch {
+            got: got_version,
+            expected: expected_version,
+        });
+    }
+
+    let len = u32::from_be_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            size: len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    let value = serde_json::from_slice(&payload)?;
+    Ok(value)
+}
+
+/// Binds a Unix domain socket with owner-only (`0o600`) permissions.
+pub fn bind_private_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        let _ = chmod(parent, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+    }
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    chmod(path, Mode::RUSR | Mode::WUSR).map_err(|errno| {
+        IpcError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+    })?;
+    Ok(listener)
+}
+
+/// Sends a single request over `socket_path` with a timeout and reads its response.
+pub async fn send_request(
+    socket_path: &Path,
+    command: Command,
+    timeout_ms: u64,
+) -> Result<ResponseEnvelope> {
+    let dur = std::time::Duration::from_millis(timeout_ms);
+    let fut = async {
+        let mut stream = UnixStream::connect(socket_path).await?;
+        let req = RequestEnvelope {
+            id: 1,
+            protocol_version: PROTOCOL_VERSION,
+            command,
+        };
+        write_frame(&mut stream, PROTOCOL_VERSION, &req).await?;
+        read_frame::<_, ResponseEnvelope>(&mut stream, PROTOCOL_VERSION).await
+    };
+    tokio::time::timeout(dur, fut)
+        .await
+        .map_err(|_| IpcError::Timeout { timeout_ms })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn round_trips_valid_frame() {
+        let (mut client, mut server) = duplex(4096);
+        let req = RequestEnvelope {
+            id: 42,
+            protocol_version: PROTOCOL_VERSION,
+            command: Command::Ping,
+        };
+        write_frame(&mut client, PROTOCOL_VERSION, &req)
+            .await
+            .ok();
+        let decoded: std::result::Result<RequestEnvelope, IpcError> =
+            read_frame(&mut server, PROTOCOL_VERSION).await;
+        assert!(decoded.is_ok());
+        if let Ok(env) = decoded {
+            assert_eq!(env.id, 42);
+            assert!(matches!(env.command, Command::Ping));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_protocol_version_mismatch() {
+        let (mut client, mut server) = duplex(4096);
+        let req = RequestEnvelope {
+            id: 1,
+            protocol_version: 99,
+            command: Command::Ping,
+        };
+        assert!(write_frame(&mut client, 99, &req).await.is_ok());
+        let res: std::result::Result<RequestEnvelope, IpcError> =
+            read_frame(&mut server, PROTOCOL_VERSION).await;
+        assert!(matches!(
+            res,
+            Err(IpcError::VersionMismatch {
+                got: 99,
+                expected: PROTOCOL_VERSION
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_magic_and_oversized_length() {
+        let (mut client, mut server) = duplex(4096);
+        assert!(client.write_all(b"NOPE\x00\x01\x00\x00\x00\x02{}").await.is_ok());
+        let res: Result<RequestEnvelope> = read_frame(&mut server, PROTOCOL_VERSION).await;
+        assert!(matches!(res, Err(IpcError::InvalidMagic)));
+
+        let (mut client2, mut server2) = duplex(4096);
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+        hdr[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        hdr[6..10].copy_from_slice(&(u32::MAX).to_be_bytes());
+        assert!(client2.write_all(&hdr).await.is_ok());
+        let res2: Result<RequestEnvelope> = read_frame(&mut server2, PROTOCOL_VERSION).await;
+        assert!(matches!(res2, Err(IpcError::FrameTooLarge { .. })));
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "ltk-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core daemon, module supervisor, IPC server, and CLI control plane for LinuxToolKit"
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+ltk-core.workspace = true
+ltk-ipc.workspace = true
+ltk-platform.workspace = true
+ltk-ui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
