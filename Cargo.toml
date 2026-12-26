@@ -22,6 +22,7 @@ publish = false
 ltk-core = { path = "crates/ltk-core" }
 ltk-ipc = { path = "crates/ltk-ipc" }
 ltk-platform = { path = "crates/ltk-platform" }
+ltk-search = { path = "crates/ltk-search" }
 ltk-ui = { path = "crates/ltk-ui" }
 
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +36,8 @@ regex = "1"
 rustix = { version = "1", features = ["fs", "process", "param", "net"] }
 sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+tantivy = "0.27"
 slint = { version = "1.19", default-features = false, features = [
     "compat-1-2",
     "std",

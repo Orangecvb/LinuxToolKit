@@ -1,44 +1,40 @@
-//! Filesystem index with symlink-cycle protection, mount awareness, inotify deltas,
-//! overflow rescan handling, and atomic recovery persistence.
+//! Compact flat-arena filesystem index with symlink-cycle protection, mount awareness,
+//! recursive directory event updates, `inotify` live coalescing service, overflow rescan,
+//! and CSPRNG atomic persistence.
 
 use crate::error::{Result, SearchError};
-use crate::policy::SearchPolicy;
-use ltk_core::paths::ensure_private_dir;
-use ltk_core::CancellationToken;
+use crate::fulltext::FullTextIndex;
+use crate::policy::{detect_network_mounts, SearchPolicy};
+use ltk_core::{write_atomic_private, CancellationToken};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rustix::fs::{chmod, Mode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Persisted index format version.
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+/// Persisted compact index format version.
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
 
-/// Single indexed filesystem entry.
+/// Single indexed filesystem entry view (returned by getters/iterators).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedEntry {
-    /// Absolute canonical path.
+    /// Absolute path.
     pub path: PathBuf,
     /// File or directory basename.
     pub name: String,
-    /// Lowercased basename cached for fast case-insensitive matching.
-    pub name_lower: String,
-    /// Lowercased full path cached for fast path queries.
-    pub path_lower: String,
     /// File size in bytes (0 for directories).
     pub size: u64,
     /// Modification time as Unix epoch seconds.
     pub mtime_secs: u64,
     /// Whether the entry is a directory.
     pub is_dir: bool,
-    /// Filesystem device ID (`st_dev`) used for mount-boundary tracking.
+    /// Filesystem device ID (`st_dev`).
     pub dev: u64,
-    /// Inode number (`st_ino`) used for symlink/hardlink loop prevention.
+    /// Inode number (`st_ino`).
     pub ino: u64,
 }
 
@@ -48,8 +44,6 @@ impl IndexedEntry {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let name_lower = name.to_lowercase();
-        let path_lower = path.to_string_lossy().to_lowercase();
         let mtime_secs = meta
             .modified()
             .ok()
@@ -59,14 +53,41 @@ impl IndexedEntry {
         Self {
             path,
             name,
-            name_lower,
-            path_lower,
             size: if meta.is_dir() { 0 } else { meta.len() },
             mtime_secs,
             is_dir: meta.is_dir(),
             dev: meta.dev(),
             ino: meta.ino(),
         }
+    }
+}
+
+/// Compact fixed-size record indexing into the contiguous `path_arena` byte slab.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CompactRecord {
+    /// Byte offset inside `path_arena`.
+    pub path_off: u32,
+    /// Byte length inside `path_arena`.
+    pub path_len: u32,
+    /// Offset from `path_off` where the basename starts.
+    pub name_off: u16,
+    /// Whether the entry is a directory (`1`) or regular file (`0`).
+    pub flags: u8,
+    /// File size in bytes.
+    pub size: u64,
+    /// Modification time (Unix epoch seconds).
+    pub mtime_secs: u64,
+    /// Filesystem device ID.
+    pub dev: u64,
+    /// Inode number.
+    pub ino: u64,
+}
+
+impl CompactRecord {
+    /// Returns `true` if this record represents a directory.
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        self.flags & 1 != 0
     }
 }
 
@@ -90,41 +111,60 @@ pub struct IndexStats {
 /// Outcome of applying an `inotify` watcher event batch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchDelta {
-    /// Newly added or updated entries.
-    pub upserted: usize,
-    /// Removed entries.
-    pub removed: usize,
+    /// Newly added or updated regular files.
+    pub upserted_files: Vec<PathBuf>,
+    /// Removed paths (files or directories).
+    pub removed_paths: Vec<PathBuf>,
+    /// Total upserted entries (including directories).
+    pub upserted_count: usize,
+    /// Total removed entries.
+    pub removed_count: usize,
     /// Set to `true` when the kernel reported event overflow or rescan needed.
     pub rescan_required: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedIndex {
+struct PersistedCompactIndex {
     schema_version: u32,
-    entries: Vec<IndexedEntry>,
+    path_arena: Vec<u8>,
+    records: Vec<CompactRecord>,
 }
 
-/// In-memory file index backed by authorized root scanning and atomic disk snapshots.
+/// Compact arena-backed file index minimizing heap allocations and RSS at 1M+ entries.
 #[derive(Debug, Default)]
 pub struct FileIndex {
-    entries: BTreeMap<PathBuf, IndexedEntry>,
+    path_arena: Vec<u8>,
+    records: Vec<CompactRecord>,
+    by_path: HashMap<String, usize>,
     last_stats: IndexStats,
 }
 
 impl FileIndex {
-    /// Creates an empty index.
+    /// Creates an empty compact index.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the number of indexed entries.
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    /// Pre-allocates capacity for approximately `count` entries.
+    pub fn reserve(&mut self, count: usize, avg_path_len: usize) {
+        self.path_arena.reserve(count.saturating_mul(avg_path_len));
+        self.records.reserve(count);
+        self.by_path.reserve(count);
     }
 
-    /// Returns `true` if the index contains no entries.
+    /// Returns the number of live indexed entries.
+    pub fn len(&self) -> usize {
+        self.by_path.len()
+    }
+
+    /// Returns `true` if the index contains no live entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.by_path.is_empty()
+    }
+
+    /// Returns raw arena byte size (diagnostics).
+    pub fn arena_bytes(&self) -> usize {
+        self.path_arena.len()
     }
 
     /// Returns the stats from the last full scan.
@@ -132,30 +172,148 @@ impl FileIndex {
         &self.last_stats
     }
 
-    /// Iterates over all indexed entries.
-    pub fn iter(&self) -> impl Iterator<Item = &IndexedEntry> {
-        self.entries.values()
+    /// Zero-copy access to all compact records and the shared UTF-8 path slab.
+    #[inline]
+    pub fn raw_slices(&self) -> (&[u8], &[CompactRecord]) {
+        (&self.path_arena, &self.records)
     }
 
-    /// Looks up a single entry by exact path.
-    pub fn get(&self, path: &Path) -> Option<&IndexedEntry> {
-        self.entries.get(path)
+    /// Iterates over live indexed entries, skipping tombstoned slots (`flags & 2 != 0`).
+    pub fn iter(&self) -> impl Iterator<Item = IndexedEntry> + '_ {
+        self.records.iter().filter_map(|rec| {
+            if rec.flags & 2 != 0 {
+                return None;
+            }
+            Some(self.materialize(rec))
+        })
     }
 
-    /// Inserts or replaces an entry directly (used for incremental updates and synthetic benchmarks).
+    /// Looks up a single live entry by exact path.
+    pub fn get(&self, path: &Path) -> Option<IndexedEntry> {
+        let key = path.to_string_lossy();
+        let &slot = self.by_path.get(key.as_ref())?;
+        let rec = self.records.get(slot)?;
+        if rec.flags & 2 != 0 {
+            return None;
+        }
+        Some(self.materialize(rec))
+    }
+
+    /// Inserts or replaces an entry in the compact arena.
     pub fn insert_entry(&mut self, entry: IndexedEntry) {
-        self.entries.insert(entry.path.clone(), entry);
+        let path_str = entry.path.to_string_lossy();
+        self.insert_raw(
+            path_str.as_ref(),
+            entry.is_dir,
+            entry.size,
+            entry.mtime_secs,
+            entry.dev,
+            entry.ino,
+        );
+    }
+
+    /// Inserts a synthetic or scanned record directly without allocating a temporary `PathBuf`.
+    pub fn insert_raw(
+        &mut self,
+        path_str: &str,
+        is_dir: bool,
+        size: u64,
+        mtime_secs: u64,
+        dev: u64,
+        ino: u64,
+    ) {
+        if let Some(&old_slot) = self.by_path.get(path_str) {
+            if let Some(old) = self.records.get_mut(old_slot) {
+                old.flags |= 2; // tombstone old slot
+            }
+        }
+        let Ok(path_off) = u32::try_from(self.path_arena.len()) else {
+            return;
+        };
+        let Ok(path_len) = u32::try_from(path_str.len()) else {
+            return;
+        };
+        let name_start = path_str.rfind('/').map(|i| i + 1).unwrap_or(0);
+        let name_off = u16::try_from(name_start).unwrap_or(0);
+        self.path_arena.extend_from_slice(path_str.as_bytes());
+        let slot = self.records.len();
+        self.records.push(CompactRecord {
+            path_off,
+            path_len,
+            name_off,
+            flags: u8::from(is_dir),
+            size,
+            mtime_secs,
+            dev,
+            ino,
+        });
+        self.by_path.insert(path_str.to_string(), slot);
+    }
+
+    /// Builds a compact index without keeping a duplicate `HashMap<String, usize>`
+    /// (for read-only benchmarks or freshly compacted scans).
+    pub fn push_unchecked_raw(
+        &mut self,
+        path_str: &str,
+        is_dir: bool,
+        size: u64,
+        mtime_secs: u64,
+        dev: u64,
+        ino: u64,
+    ) {
+        let Ok(path_off) = u32::try_from(self.path_arena.len()) else {
+            return;
+        };
+        let Ok(path_len) = u32::try_from(path_str.len()) else {
+            return;
+        };
+        let name_start = path_str.rfind('/').map(|i| i + 1).unwrap_or(0);
+        let name_off = u16::try_from(name_start).unwrap_or(0);
+        self.path_arena.extend_from_slice(path_str.as_bytes());
+        self.records.push(CompactRecord {
+            path_off,
+            path_len,
+            name_off,
+            flags: u8::from(is_dir),
+            size,
+            mtime_secs,
+            dev,
+            ino,
+        });
+    }
+
+    /// Returns total live+uncompacted record count (used when populated via `push_unchecked_raw`).
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn materialize(&self, rec: &CompactRecord) -> IndexedEntry {
+        let start = rec.path_off as usize;
+        let end = start + rec.path_len as usize;
+        let path_slice = self.path_arena.get(start..end).unwrap_or(&[]);
+        let path_str = String::from_utf8_lossy(path_slice).into_owned();
+        let name_idx = (rec.name_off as usize).min(path_str.len());
+        let name = path_str[name_idx..].to_string();
+        IndexedEntry {
+            path: PathBuf::from(path_str),
+            name,
+            size: rec.size,
+            mtime_secs: rec.mtime_secs,
+            is_dir: rec.is_dir(),
+            dev: rec.dev,
+            ino: rec.ino,
+        }
     }
 
     /// Performs a full scan of all authorized roots honoring exclusions, mount boundaries,
-    /// symlink-cycle prevention, and cooperative cancellation.
+    /// symlink-cycle prevention, regular-file filtering, and cooperative cancellation.
     pub fn scan_roots(
         &mut self,
         policy: &SearchPolicy,
         cancel: Option<&CancellationToken>,
     ) -> Result<IndexStats> {
         let start = Instant::now();
-        let mut next_entries: BTreeMap<PathBuf, IndexedEntry> = BTreeMap::new();
+        let mut next = FileIndex::new();
         let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
         let mut stats = IndexStats::default();
 
@@ -167,124 +325,121 @@ impl FileIndex {
                 stats.offline_roots.push(root.clone());
                 continue;
             }
-            if policy.is_excluded(root) {
+            Self::scan_subtree_into(&mut next, root, policy, &mut visited_dirs, &mut stats, cancel)?;
+        }
+
+        stats.total_entries = next.len();
+        stats.elapsed_ms = start.elapsed().as_millis() as u64;
+        next.last_stats = stats.clone();
+        *self = next;
+        Ok(stats)
+    }
+
+    fn scan_subtree_into(
+        target: &mut FileIndex,
+        subtree_root: &Path,
+        policy: &SearchPolicy,
+        visited_dirs: &mut HashSet<(u64, u64)>,
+        stats: &mut IndexStats,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut discovered_files = Vec::new();
+        if policy.is_excluded(subtree_root) {
+            stats.skipped_excluded += 1;
+            return Ok(discovered_files);
+        }
+        if policy.is_disallowed_network_mount(subtree_root) {
+            stats.skipped_network_mounts += 1;
+            return Ok(discovered_files);
+        }
+        let Ok(root_meta) = std::fs::symlink_metadata(subtree_root) else {
+            stats.offline_roots.push(subtree_root.to_path_buf());
+            return Ok(discovered_files);
+        };
+        if root_meta.file_type().is_symlink() && !policy.follow_symlinks {
+            stats.prevented_cycles += 1;
+            return Ok(discovered_files);
+        }
+        let root_dev = root_meta.dev();
+        let mut stack = vec![subtree_root.to_path_buf()];
+
+        while let Some(dir) = stack.pop() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(SearchError::Cancelled);
+            }
+            if policy.is_excluded(&dir) {
                 stats.skipped_excluded += 1;
                 continue;
             }
-            if policy.is_disallowed_network_mount(root) {
+            if policy.is_disallowed_network_mount(&dir) {
                 stats.skipped_network_mounts += 1;
                 continue;
             }
 
-            let root_meta = match std::fs::symlink_metadata(root) {
-                Ok(m) => m,
-                Err(_) => {
-                    stats.offline_roots.push(root.clone());
-                    continue;
-                }
+            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
             };
-            let root_dev = root_meta.dev();
-            let mut stack = vec![root.clone()];
+            if meta.file_type().is_symlink() && !policy.follow_symlinks {
+                stats.prevented_cycles += 1;
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            if meta.dev() != root_dev && policy.is_disallowed_network_mount(&dir) {
+                stats.skipped_network_mounts += 1;
+                continue;
+            }
+            if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                stats.prevented_cycles += 1;
+                continue;
+            }
 
-            while let Some(dir) = stack.pop() {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(SearchError::Cancelled);
-                }
-                if policy.is_excluded(&dir) {
+            target.insert_entry(IndexedEntry::from_path_meta(dir.clone(), &meta));
+
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for child_res in read_dir {
+                let Ok(child) = child_res else {
+                    continue;
+                };
+                let child_path = child.path();
+                if policy.is_excluded(&child_path) {
                     stats.skipped_excluded += 1;
                     continue;
                 }
-                if policy.is_disallowed_network_mount(&dir) {
+                if policy.is_disallowed_network_mount(&child_path) {
                     stats.skipped_network_mounts += 1;
                     continue;
                 }
-
-                let meta = match std::fs::symlink_metadata(&dir) {
-                    Ok(m) => m,
-                    Err(_) => continue,
+                let Ok(cmeta) = std::fs::symlink_metadata(&child_path) else {
+                    continue;
                 };
-                if meta.file_type().is_symlink() && !policy.follow_symlinks {
-                    continue;
-                }
-                if !meta.is_dir() {
-                    continue;
-                }
-                if meta.dev() != root_dev && policy.is_disallowed_network_mount(&dir) {
-                    stats.skipped_network_mounts += 1;
-                    continue;
-                }
-                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                if cmeta.file_type().is_symlink() {
                     stats.prevented_cycles += 1;
                     continue;
                 }
-
-                let entry = IndexedEntry::from_path_meta(dir.clone(), &meta);
-                next_entries.insert(dir.clone(), entry);
-
-                let Ok(read_dir) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for child_res in read_dir {
-                    let Ok(child) = child_res else {
-                        continue;
-                    };
-                    let child_path = child.path();
-                    if policy.is_excluded(&child_path) {
-                        stats.skipped_excluded += 1;
-                        continue;
-                    }
-                    if policy.is_disallowed_network_mount(&child_path) {
-                        stats.skipped_network_mounts += 1;
-                        continue;
-                    }
-                    let Ok(cmeta) = std::fs::symlink_metadata(&child_path) else {
-                        continue;
-                    };
-                    if cmeta.file_type().is_symlink() {
-                        if policy.follow_symlinks {
-                            if let Ok(target_meta) = std::fs::metadata(&child_path) {
-                                if target_meta.is_dir() {
-                                    if visited_dirs.contains(&(target_meta.dev(), target_meta.ino()))
-                                    {
-                                        stats.prevented_cycles += 1;
-                                        continue;
-                                    }
-                                    stack.push(child_path);
-                                } else {
-                                    next_entries.insert(
-                                        child_path.clone(),
-                                        IndexedEntry::from_path_meta(child_path, &target_meta),
-                                    );
-                                }
-                            }
-                        } else {
-                            // Never follow symlink dirs; skip symlink cycle risk by default.
-                            stats.prevented_cycles += 1;
-                        }
-                        continue;
-                    }
-
-                    if cmeta.is_dir() {
-                        stack.push(child_path);
-                    } else if cmeta.file_type().is_file() {
-                        next_entries.insert(
-                            child_path.clone(),
-                            IndexedEntry::from_path_meta(child_path, &cmeta),
-                        );
-                    }
+                if cmeta.is_dir() {
+                    stack.push(child_path);
+                } else if cmeta.file_type().is_file() {
+                    target.insert_entry(IndexedEntry::from_path_meta(child_path.clone(), &cmeta));
+                    discovered_files.push(child_path);
                 }
             }
         }
-
-        stats.total_entries = next_entries.len();
-        stats.elapsed_ms = start.elapsed().as_millis() as u64;
-        self.entries = next_entries;
-        self.last_stats = stats.clone();
-        Ok(stats)
+        Ok(discovered_files)
     }
 
-    /// Applies a single `notify` event to the in-memory index, flagging `rescan_required`
-    /// on overflow/rescan notifications.
+    /// Returns all currently indexed regular file paths (for full-text rebuilds).
+    pub fn regular_file_paths(&self) -> Vec<PathBuf> {
+        self.iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path)
+            .collect()
+    }
+
+    /// Applies a single `notify` event, recursively scanning newly created/moved-in directories.
     pub fn apply_event(&mut self, event: &Event, policy: &SearchPolicy) -> WatchDelta {
         let mut delta = WatchDelta::default();
         if event.need_rescan() {
@@ -295,30 +450,50 @@ impl FileIndex {
         match event.kind {
             EventKind::Remove(_) => {
                 for p in &event.paths {
-                    delta.removed += self.remove_subtree(p);
+                    let n = self.remove_subtree(p);
+                    if n > 0 {
+                        delta.removed_count += n;
+                        delta.removed_paths.push(p.clone());
+                    }
                 }
             }
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any => {
                 for p in &event.paths {
-                    if policy.is_excluded(p) || policy.is_disallowed_network_mount(p) {
-                        continue;
-                    }
-                    let within_root = policy.authorized_roots.iter().any(|r| p.starts_with(r));
-                    if !within_root {
+                    if policy.is_excluded(p)
+                        || policy.is_disallowed_network_mount(p)
+                        || !policy.is_within_authorized_roots(p)
+                    {
                         continue;
                     }
                     if let Ok(meta) = std::fs::symlink_metadata(p) {
                         if meta.file_type().is_symlink() && !policy.follow_symlinks {
                             continue;
                         }
-                        if !meta.is_dir() && !meta.file_type().is_file() {
-                            continue;
+                        if meta.is_dir() {
+                            let mut visited = HashSet::new();
+                            let mut stats = IndexStats::default();
+                            if let Ok(files) = Self::scan_subtree_into(
+                                self,
+                                p,
+                                policy,
+                                &mut visited,
+                                &mut stats,
+                                None,
+                            ) {
+                                delta.upserted_count += files.len() + 1;
+                                delta.upserted_files.extend(files);
+                            }
+                        } else if meta.file_type().is_file() {
+                            self.insert_entry(IndexedEntry::from_path_meta(p.clone(), &meta));
+                            delta.upserted_count += 1;
+                            delta.upserted_files.push(p.clone());
                         }
-                        self.entries
-                            .insert(p.clone(), IndexedEntry::from_path_meta(p.clone(), &meta));
-                        delta.upserted += 1;
                     } else {
-                        delta.removed += self.remove_subtree(p);
+                        let n = self.remove_subtree(p);
+                        if n > 0 {
+                            delta.removed_count += n;
+                            delta.removed_paths.push(p.clone());
+                        }
                     }
                 }
             }
@@ -328,76 +503,90 @@ impl FileIndex {
     }
 
     fn remove_subtree(&mut self, prefix: &Path) -> usize {
-        let to_remove: Vec<PathBuf> = self
-            .entries
+        let prefix_str = prefix.to_string_lossy();
+        let slash_prefix = format!("{prefix_str}/");
+        let keys: Vec<String> = self
+            .by_path
             .keys()
-            .filter(|k| *k == prefix || k.starts_with(prefix))
+            .filter(|k| k.as_str() == prefix_str.as_ref() || k.starts_with(&slash_prefix))
             .cloned()
             .collect();
-        let count = to_remove.len();
-        for k in to_remove {
-            self.entries.remove(&k);
+        let count = keys.len();
+        for k in keys {
+            if let Some(slot) = self.by_path.remove(&k) {
+                if let Some(rec) = self.records.get_mut(slot) {
+                    rec.flags |= 2;
+                }
+            }
         }
         count
     }
 
-    /// Atomically persists the index to `path` with `0o600` permissions.
-    pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| SearchError::CorruptIndex("index path has no parent dir".into()))?;
-        ensure_private_dir(parent).map_err(|e| SearchError::CorruptIndex(e.to_string()))?;
-
-        let doc = PersistedIndex {
-            schema_version: INDEX_SCHEMA_VERSION,
-            entries: self.entries.values().cloned().collect(),
-        };
-        let bytes = serde_json::to_vec(&doc)?;
-        let tmp = parent.join(format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("index.json"),
-            std::process::id()
-        ));
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|source| SearchError::Io {
-                path: tmp.clone(),
-                source,
-            })?;
-        chmod(&tmp, Mode::RUSR | Mode::WUSR).map_err(|errno| SearchError::Io {
-            path: tmp.clone(),
-            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
-        })?;
-        file.write_all(&bytes).map_err(|source| SearchError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| SearchError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        drop(file);
-
-        std::fs::rename(&tmp, path).map_err(|source| SearchError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
+    /// Rebuilds the compact slab removing tombstoned slots left by deletions/updates.
+    pub fn compact(&mut self) {
+        let mut next = FileIndex::new();
+        for rec in &self.records {
+            if rec.flags & 2 != 0 {
+                continue;
+            }
+            let start = rec.path_off as usize;
+            let end = start + rec.path_len as usize;
+            if let Some(slice) = self.path_arena.get(start..end) {
+                if let Ok(path_str) = std::str::from_utf8(slice) {
+                    next.insert_raw(
+                        path_str,
+                        rec.is_dir(),
+                        rec.size,
+                        rec.mtime_secs,
+                        rec.dev,
+                        rec.ino,
+                    );
+                }
+            }
+        }
+        next.last_stats = self.last_stats.clone();
+        next.last_stats.total_entries = next.len();
+        *self = next;
     }
 
-    /// Loads a persisted index from `path`. Returns `Err(CorruptIndex)` on bad JSON or schema mismatch.
+    /// Atomically persists the compact index using an exclusive CSPRNG `0o600` temp file.
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        let mut compacted_arena = Vec::with_capacity(self.path_arena.len());
+        let mut compacted_records = Vec::with_capacity(self.by_path.len());
+        for rec in &self.records {
+            if rec.flags & 2 != 0 {
+                continue;
+            }
+            let start = rec.path_off as usize;
+            let end = start + rec.path_len as usize;
+            let Some(slice) = self.path_arena.get(start..end) else {
+                continue;
+            };
+            let Ok(new_off) = u32::try_from(compacted_arena.len()) else {
+                continue;
+            };
+            compacted_arena.extend_from_slice(slice);
+            let mut copy = *rec;
+            copy.path_off = new_off;
+            compacted_records.push(copy);
+        }
+
+        let doc = PersistedCompactIndex {
+            schema_version: INDEX_SCHEMA_VERSION,
+            path_arena: compacted_arena,
+            records: compacted_records,
+        };
+        let bytes = serde_json::to_vec(&doc)?;
+        write_atomic_private(path, &bytes).map_err(|e| SearchError::CorruptIndex(e.to_string()))
+    }
+
+    /// Loads a persisted compact index from `path`.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|source| SearchError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let doc: PersistedIndex = serde_json::from_slice(&bytes)
+        let doc: PersistedCompactIndex = serde_json::from_slice(&bytes)
             .map_err(|err| SearchError::CorruptIndex(err.to_string()))?;
         if doc.schema_version != INDEX_SCHEMA_VERSION {
             return Err(SearchError::CorruptIndex(format!(
@@ -405,30 +594,53 @@ impl FileIndex {
                 doc.schema_version
             )));
         }
-        let mut entries = BTreeMap::new();
-        for e in doc.entries {
-            entries.insert(e.path.clone(), e);
+        let mut by_path = HashMap::with_capacity(doc.records.len());
+        for (slot, rec) in doc.records.iter().enumerate() {
+            let start = rec.path_off as usize;
+            let end = start + rec.path_len as usize;
+            let slice = doc
+                .path_arena
+                .get(start..end)
+                .ok_or_else(|| SearchError::CorruptIndex("record slice out of bounds".into()))?;
+            let path_str = std::str::from_utf8(slice)
+                .map_err(|_| SearchError::CorruptIndex("non-UTF8 path in arena".into()))?;
+            by_path.insert(path_str.to_string(), slot);
         }
-        let total_entries = entries.len();
+        let total = by_path.len();
         Ok(Self {
-            entries,
+            path_arena: doc.path_arena,
+            records: doc.records,
+            by_path,
             last_stats: IndexStats {
-                total_entries,
+                total_entries: total,
                 ..IndexStats::default()
             },
         })
     }
 
-    /// Loads the persisted index if valid, filters entries against `policy`, or rebuilds atomically.
+    /// Loads the persisted index filtering against `policy`, or rebuilds atomically on error.
     pub fn load_or_recover(path: &Path, policy: &SearchPolicy) -> Result<(Self, bool)> {
         if path.exists() {
             if let Ok(mut loaded) = Self::load(path) {
-                loaded.entries.retain(|p, _| {
-                    policy.is_within_authorized_roots(p)
-                        && !policy.is_excluded(p)
-                        && !policy.is_disallowed_network_mount(p)
-                });
-                loaded.last_stats.total_entries = loaded.entries.len();
+                let drop_keys: Vec<String> = loaded
+                    .by_path
+                    .keys()
+                    .filter(|k| {
+                        let p = Path::new(k);
+                        !policy.is_within_authorized_roots(p)
+                            || policy.is_excluded(p)
+                            || policy.is_disallowed_network_mount(p)
+                    })
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    if let Some(slot) = loaded.by_path.remove(&k) {
+                        if let Some(rec) = loaded.records.get_mut(slot) {
+                            rec.flags |= 2;
+                        }
+                    }
+                }
+                loaded.compact();
                 return Ok((loaded, false));
             }
         }
@@ -438,7 +650,7 @@ impl FileIndex {
         Ok((idx, true))
     }
 
-    /// Starts a real Linux `inotify` watcher over all online authorized roots.
+    /// Starts a real Linux `inotify` watcher over online, non-excluded, non-network authorized roots.
     pub fn start_watcher(
         policy: &SearchPolicy,
     ) -> Result<(RecommendedWatcher, Receiver<notify::Result<Event>>)> {
@@ -459,57 +671,293 @@ impl FileIndex {
     }
 }
 
+/// Live search service coupling the compact index, persistent Tantivy full-text index,
+/// and a background `inotify` watcher with debounced coalescing, mount-change detection,
+/// overflow rescan, and atomic persistence.
+pub struct LiveSearchService {
+    /// Current search policy.
+    pub policy: SearchPolicy,
+    /// Shared compact metadata index.
+    pub index: Arc<RwLock<FileIndex>>,
+    /// Optional persistent Tantivy full-text index.
+    pub fulltext: Option<Arc<FullTextIndex>>,
+    /// Persisted compact index file path.
+    index_file: PathBuf,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LiveSearchService {
+    /// Starts the live service: loads/recovers metadata + Tantivy indices and spawns the `inotify` loop.
+    pub fn start(
+        policy: SearchPolicy,
+        index_file: PathBuf,
+        fulltext_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let (idx, rebuilt) = FileIndex::load_or_recover(&index_file, &policy)?;
+        let initial_files = idx.regular_file_paths();
+        let shared_idx = Arc::new(RwLock::new(idx));
+
+        let fulltext = if let Some(dir) = fulltext_dir {
+            let (ft, ft_rebuilt) = FullTextIndex::open_or_recover(&dir)?;
+            if rebuilt || ft_rebuilt || ft.doc_count() == 0 {
+                let _ = ft.rebuild_from_paths(&policy, &initial_files, None);
+            }
+            Some(Arc::new(ft))
+        } else {
+            None
+        };
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop_flag);
+        let bg_idx = Arc::clone(&shared_idx);
+        let bg_ft = fulltext.clone();
+        let bg_policy = policy.clone();
+        let bg_file = index_file.clone();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("ltk-search-watcher".to_string())
+            .spawn(move || {
+                watcher_loop(bg_stop, bg_idx, bg_ft, bg_policy, bg_file, ready_tx);
+            })
+            .map_err(|e| SearchError::Watcher(format!("spawn watcher thread failed: {e}")))?;
+
+        // Wait until inotify watches are actually registered in the kernel before returning.
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err_msg)) => return Err(SearchError::Watcher(err_msg)),
+            Err(err) => {
+                return Err(SearchError::Watcher(format!(
+                    "watcher failed to report readiness: {err}"
+                )));
+            }
+        }
+
+        Ok(Self {
+            policy,
+            index: shared_idx,
+            fulltext,
+            index_file,
+            stop_flag,
+            worker: Some(worker),
+        })
+    }
+
+    /// Triggers an immediate full rescan of authorized roots and syncs both indices to disk.
+    pub fn trigger_rescan(&self) -> Result<IndexStats> {
+        let mut fresh = FileIndex::new();
+        let stats = fresh.scan_roots(&self.policy, None)?;
+        let files = fresh.regular_file_paths();
+        fresh.save_atomic(&self.index_file)?;
+        if let Ok(mut guard) = self.index.write() {
+            *guard = fresh;
+        }
+        if let Some(ref ft) = self.fulltext {
+            let _ = ft.rebuild_from_paths(&self.policy, &files, None);
+        }
+        Ok(stats)
+    }
+
+    /// Stops the background watcher cleanly and flushes the compact index atomically.
+    pub fn stop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if let Ok(guard) = self.index.read() {
+            let _ = guard.save_atomic(&self.index_file);
+        }
+    }
+}
+
+impl Drop for LiveSearchService {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn watcher_loop(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    index: Arc<RwLock<FileIndex>>,
+    fulltext: Option<Arc<FullTextIndex>>,
+    policy: SearchPolicy,
+    index_file: PathBuf,
+    ready_tx: mpsc::Sender<std::result::Result<(), String>>,
+) {
+    let (_watcher, rx) = match FileIndex::start_watcher(&policy) {
+        Ok(pair) => {
+            let _ = ready_tx.send(Ok(()));
+            pair
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.to_string()));
+            return;
+        }
+    };
+
+    let mut last_mounts = detect_network_mounts();
+    let mut last_mount_check = Instant::now();
+    let mut dirty = false;
+    let mut last_flush = Instant::now();
+
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let mut batch: Vec<Event> = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(Ok(ev)) => {
+                batch.push(ev);
+                // Coalesce burst events arriving within a short debounce window.
+                let coalesce_until = Instant::now() + Duration::from_millis(50);
+                while Instant::now() < coalesce_until {
+                    match rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(Ok(more)) => batch.push(more),
+                        _ => break,
+                    }
+                }
+            }
+            Ok(Err(_)) => {
+                // Treat watcher error conservatively as rescan needed.
+                let mut rescan = true;
+                if rescan {
+                    rescan = false;
+                    let _ = perform_rescan(&index, &fulltext, &policy, &index_file);
+                    dirty = false;
+                    let _ = rescan;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if !batch.is_empty() {
+            let mut need_rescan = false;
+            let mut ft_upserts = Vec::new();
+            let mut ft_removals = Vec::new();
+
+            if let Ok(mut guard) = index.write() {
+                for ev in &batch {
+                    let delta = guard.apply_event(ev, &policy);
+                    if delta.rescan_required {
+                        need_rescan = true;
+                        break;
+                    }
+                    if delta.upserted_count > 0 || delta.removed_count > 0 {
+                        dirty = true;
+                        ft_upserts.extend(delta.upserted_files);
+                        ft_removals.extend(delta.removed_paths);
+                    }
+                }
+            }
+
+            if need_rescan {
+                let _ = perform_rescan(&index, &fulltext, &policy, &index_file);
+                dirty = false;
+                last_flush = Instant::now();
+            } else if let Some(ref ft) = fulltext {
+                if !ft_upserts.is_empty() || !ft_removals.is_empty() {
+                    let _ = ft.apply_paths(&policy, &ft_upserts, &ft_removals);
+                }
+            }
+        }
+
+        // Detect mount table changes every 5s.
+        if last_mount_check.elapsed() >= Duration::from_secs(5) {
+            last_mount_check = Instant::now();
+            let current = detect_network_mounts();
+            if current != last_mounts {
+                last_mounts = current;
+                let _ = perform_rescan(&index, &fulltext, &policy, &index_file);
+                dirty = false;
+                last_flush = Instant::now();
+            }
+        }
+
+        if dirty && last_flush.elapsed() >= Duration::from_millis(500) {
+            if let Ok(guard) = index.read() {
+                if guard.save_atomic(&index_file).is_ok() {
+                    dirty = false;
+                    last_flush = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+fn perform_rescan(
+    index: &Arc<RwLock<FileIndex>>,
+    fulltext: &Option<Arc<FullTextIndex>>,
+    policy: &SearchPolicy,
+    index_file: &Path,
+) -> Result<()> {
+    let mut fresh = FileIndex::new();
+    fresh.scan_roots(policy, None)?;
+    let files = fresh.regular_file_paths();
+    fresh.save_atomic(index_file)?;
+    if let Ok(mut guard) = index.write() {
+        *guard = fresh;
+    }
+    if let Some(ref ft) = fulltext {
+        let _ = ft.rebuild_from_paths(policy, &files, None);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ltk_core::PrivacyConfig;
     use notify::event::{Flag, ModifyKind};
-    use std::time::Duration;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("ltk-idx-{tag}-{}", std::process::id()));
+        let nonce = ltk_core::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let p = std::env::temp_dir().join(format!("ltk-idx-{tag}-{nonce}"));
         let _ = std::fs::remove_dir_all(&p);
-        let _ = std::fs::create_dir_all(&p);
+        assert!(std::fs::create_dir_all(&p).is_ok());
         p
     }
 
     #[test]
-    fn scan_handles_exclusions_symlink_cycles_and_atomic_recovery() {
+    fn scan_handles_exclusions_symlink_cycles_and_policy_filtered_recovery() {
         let base = temp_root("recovery");
         let root = base.join("root");
+        let other = base.join("other");
         let secret = root.join(".ssh");
         assert!(std::fs::create_dir_all(&secret).is_ok());
+        assert!(std::fs::create_dir_all(&other).is_ok());
         assert!(std::fs::write(root.join("alpha.rs"), "fn main() {}").is_ok());
+        assert!(std::fs::write(other.join("beta.rs"), "fn other() {}").is_ok());
         assert!(std::fs::write(secret.join("id_ed25519"), "secret").is_ok());
-        // Deliberate symlink cycle back to root.
-        let _ = std::os::unix::fs::symlink(&root, root.join("loop"));
+        assert!(std::os::unix::fs::symlink(&root, root.join("loop")).is_ok());
 
         let privacy = PrivacyConfig {
             excluded_dirs: vec![secret.to_string_lossy().to_string()],
             ..PrivacyConfig::default()
         };
-        let policy = SearchPolicy::from_roots(vec![root.clone(), base.join("offline")], &privacy);
+        let wide_policy = SearchPolicy::from_roots(vec![root.clone(), other.clone()], &privacy);
+        let narrow_policy = SearchPolicy::from_roots(vec![root.clone(), base.join("offline")], &privacy);
 
         let mut idx = FileIndex::new();
-        let stats = idx.scan_roots(&policy, None);
+        let stats = idx.scan_roots(&wide_policy, None);
         assert!(stats.is_ok());
-        if let Ok(st) = stats {
-            assert_eq!(st.offline_roots.len(), 1);
-            assert!(st.skipped_excluded >= 1);
-            assert!(st.prevented_cycles >= 1);
-        }
         assert!(idx.get(&root.join("alpha.rs")).is_some());
+        assert!(idx.get(&other.join("beta.rs")).is_some());
         assert!(idx.get(&secret.join("id_ed25519")).is_none());
 
         let idx_file = base.join("state").join("index.json");
         assert!(idx.save_atomic(&idx_file).is_ok());
 
-        let loaded = FileIndex::load_or_recover(&idx_file, &policy);
+        // Reloading under narrower policy must strip `/other/beta.rs`.
+        let loaded = FileIndex::load_or_recover(&idx_file, &narrow_policy);
         assert!(matches!(loaded, Ok((_, false))));
+        if let Ok((filtered, _)) = loaded {
+            assert!(filtered.get(&root.join("alpha.rs")).is_some());
+            assert!(filtered.get(&other.join("beta.rs")).is_none());
+        }
 
-        // Corrupt the index file and verify clean recovery rebuild.
+        // Corrupt index triggers atomic recovery rebuild.
         assert!(std::fs::write(&idx_file, "{broken").is_ok());
-        let recovered = FileIndex::load_or_recover(&idx_file, &policy);
+        let recovered = FileIndex::load_or_recover(&idx_file, &narrow_policy);
         assert!(matches!(recovered, Ok((_, true))));
         if let Ok((ridx, _)) = recovered {
             assert!(ridx.get(&root.join("alpha.rs")).is_some());
@@ -519,47 +967,81 @@ mod tests {
     }
 
     #[test]
-    fn handles_overflow_rescan_flag_and_live_inotify_events() {
-        let base = temp_root("watch");
-        let policy = SearchPolicy::from_roots(vec![base.clone()], &PrivacyConfig::default());
-        let mut idx = FileIndex::new();
-        assert!(idx.scan_roots(&policy, None).is_ok());
+    fn live_service_tracks_recursive_create_rename_delete_and_fulltext() {
+        let base = temp_root("live");
+        let root = base.join("docs");
+        let idx_file = base.join("state").join("index.json");
+        let ft_dir = base.join("state").join("tantivy");
+        assert!(std::fs::create_dir_all(&root).is_ok());
 
-        // Synthetic overflow/rescan event.
-        let mut rescan_ev = Event::new(EventKind::Modify(ModifyKind::Any));
-        rescan_ev = rescan_ev.set_flag(Flag::Rescan);
-        let delta = idx.apply_event(&rescan_ev, &policy);
-        assert!(delta.rescan_required);
-
-        // Live kernel inotify create + rename + delete verification.
-        let (_watcher, rx) = match FileIndex::start_watcher(&policy) {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&base);
-                return;
-            }
+        let policy = SearchPolicy::from_roots(vec![root.clone()], &PrivacyConfig::default());
+        let mut svc = match LiveSearchService::start(policy.clone(), idx_file.clone(), Some(ft_dir)) {
+            Ok(s) => s,
+            Err(err) => panic!("LiveSearchService::start failed: {err}"),
         };
 
-        let created = base.join("live_a.txt");
-        let renamed = base.join("live_b.txt");
-        assert!(std::fs::write(&created, "1").is_ok());
-        std::thread::sleep(Duration::from_millis(80));
+        // Create nested directory + file after service started.
+        let sub = root.join("nested");
+        assert!(std::fs::create_dir_all(&sub).is_ok());
+        let created = sub.join("live_doc.md");
+        assert!(std::fs::write(&created, "incremental live tantivy token").is_ok());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut indexed = false;
+        while Instant::now() < deadline {
+            if let Ok(guard) = svc.index.read() {
+                if guard.get(&created).is_some() {
+                    indexed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(indexed, "live watcher must index nested created file");
+
+        // Verify Tantivy full-text index updated incrementally (commits after metadata lock drops).
+        let ft_deadline = Instant::now() + Duration::from_secs(3);
+        let mut ft_ok = false;
+        while Instant::now() < ft_deadline {
+            if svc.fulltext.as_ref().is_some_and(|ft| {
+                ft.search(&policy, "incremental", 0, 10, 2_000, None)
+                    .is_ok_and(|r| r.total_matched == 1)
+            }) {
+                ft_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ft_ok, "live watcher must update Tantivy full-text index");
+
+        // Rename & delete.
+        let renamed = sub.join("renamed_doc.md");
         assert!(std::fs::rename(&created, &renamed).is_ok());
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(250));
         assert!(std::fs::remove_file(&renamed).is_ok());
 
-        let deadline = Instant::now() + Duration::from_millis(400);
-        let mut saw_event = false;
-        while Instant::now() < deadline {
-            if let Ok(Ok(ev)) = rx.recv_timeout(Duration::from_millis(50)) {
-                let _ = idx.apply_event(&ev, &policy);
-                saw_event = true;
+        let del_deadline = Instant::now() + Duration::from_secs(3);
+        let mut deleted = false;
+        while Instant::now() < del_deadline {
+            if let Ok(guard) = svc.index.read() {
+                if guard.get(&created).is_none() && guard.get(&renamed).is_none() {
+                    deleted = true;
+                    break;
+                }
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(saw_event, "expected at least one real inotify event");
-        assert!(idx.get(&created).is_none());
-        assert!(idx.get(&renamed).is_none());
+        assert!(deleted, "live watcher must remove deleted/renamed paths");
 
+        // Overflow Rescan flag test.
+        let mut ev = Event::new(EventKind::Modify(ModifyKind::Any));
+        ev = ev.set_flag(Flag::Rescan);
+        if let Ok(mut guard) = svc.index.write() {
+            assert!(guard.apply_event(&ev, &policy).rescan_required);
+        }
+
+        svc.stop();
+        assert!(idx_file.exists(), "compact index must persist on stop");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2,9 +2,10 @@
 
 use crate::error::{CoreError, Result};
 use crate::paths::ensure_private_dir;
-use rustix::fs::{chmod, flock, FlockOperation, Mode};
+use rustix::fs::{flock, FlockOperation};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Exclusive process lock ensuring only one daemon instance runs per runtime directory.
@@ -29,16 +30,12 @@ impl SingleInstanceLock {
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .open(&path)
             .map_err(|source| CoreError::Io {
                 path: path.clone(),
                 source,
             })?;
-
-        chmod(&path, Mode::RUSR | Mode::WUSR).map_err(|errno| CoreError::Io {
-            path: path.clone(),
-            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
-        })?;
 
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
@@ -82,18 +79,27 @@ impl SingleInstanceLock {
     }
 }
 
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent thread mid-fork cannot
+        // momentarily keep the open file description lock alive.
+        let _ = flock(&self._file, FlockOperation::Unlock);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn prevents_second_holder_and_releases_on_drop() {
-        let dir = std::env::temp_dir().join(format!("ltk-lock-test-{}", std::process::id()));
+        let nonce = crate::safe_fs::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let dir = std::env::temp_dir().join(format!("ltk-lock-test-{nonce}"));
         let _ = std::fs::remove_dir_all(&dir);
         let lock_path = dir.join("daemon.lock");
 
         let first = SingleInstanceLock::acquire(&lock_path);
-        assert!(first.is_ok());
+        assert!(first.is_ok(), "first acquire failed: {first:?}");
 
         let second = SingleInstanceLock::acquire(&lock_path);
         assert!(matches!(second, Err(CoreError::AlreadyRunning { .. })));
@@ -101,7 +107,7 @@ mod tests {
         drop(first);
 
         let third = SingleInstanceLock::acquire(&lock_path);
-        assert!(third.is_ok());
+        assert!(third.is_ok(), "third acquire failed: {third:?}");
 
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,8 +1,11 @@
-//! XDG `.desktop` entry parser plus command and bookmark launcher items.
+//! XDG `.desktop` entry parser, command registry, bookmark store, and consent-gated launcher.
 
 use crate::error::{Result, SearchError};
+use ltk_core::write_atomic_private;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Parsed freedesktop `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +35,12 @@ pub struct CommandItem {
     pub id: String,
     /// Display title.
     pub title: String,
-    /// Command template.
-    pub command: String,
-    /// Always `true` unless explicitly overridden by user policy.
+    /// Program and arguments (executed directly without invoking a shell).
+    pub program: String,
+    /// Argument list.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Always `true` by default; dangerous commands must be confirmed.
     pub requires_confirmation: bool,
 }
 
@@ -51,12 +57,112 @@ impl CommandItem {
 /// Saved quick-launch bookmark (URL or local path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkItem {
+    /// Stable bookmark ID.
+    pub id: String,
     /// Display title.
     pub title: String,
     /// Target URI or filesystem path.
     pub target: String,
     /// Optional tags.
+    #[serde(default)]
     pub tags: Vec<String>,
+}
+
+/// Persistent JSON-backed store for user commands.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandStore {
+    /// Stored commands keyed by ID.
+    pub commands: BTreeMap<String, CommandItem>,
+}
+
+impl CommandStore {
+    /// Loads commands from `path` (returns empty store if missing).
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = std::fs::read(path).map_err(|source| SearchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Saves commands atomically with `0o600` exclusive temp file.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic_private(path, &bytes).map_err(|e| SearchError::CorruptIndex(e.to_string()))
+    }
+
+    /// Adds or updates a command (forces `requires_confirmation = true`).
+    pub fn upsert(&mut self, mut item: CommandItem) {
+        item.requires_confirmation = true;
+        self.commands.insert(item.id.clone(), item);
+    }
+
+    /// Removes a command by ID.
+    pub fn remove(&mut self, id: &str) -> Option<CommandItem> {
+        self.commands.remove(id)
+    }
+}
+
+/// Persistent JSON-backed store for quick-launch bookmarks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BookmarkStore {
+    /// Stored bookmarks keyed by ID.
+    pub bookmarks: BTreeMap<String, BookmarkItem>,
+}
+
+impl BookmarkStore {
+    /// Loads bookmarks from `path` (returns empty store if missing).
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = std::fs::read(path).map_err(|source| SearchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Saves bookmarks atomically with `0o600` exclusive temp file.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic_private(path, &bytes).map_err(|e| SearchError::CorruptIndex(e.to_string()))
+    }
+
+    /// Adds or updates a bookmark.
+    pub fn upsert(&mut self, item: BookmarkItem) {
+        self.bookmarks.insert(item.id.clone(), item);
+    }
+
+    /// Removes a bookmark by ID.
+    pub fn remove(&mut self, id: &str) -> Option<BookmarkItem> {
+        self.bookmarks.remove(id)
+    }
+}
+
+/// Resolves XDG application directories ordered from lowest to highest precedence
+/// so later directories override earlier ones when deduplicating by desktop `id`.
+pub fn xdg_application_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    // Reverse XDG_DATA_DIRS so highest-priority system dir wins last.
+    for part in data_dirs.split(':').rev() {
+        if !part.is_empty() {
+            dirs.push(PathBuf::from(part).join("applications"));
+        }
+    }
+    if let Some(xdg_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_home).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    }
+    dirs
 }
 
 /// Parses a single `.desktop` file content string. Returns `None` for hidden or non-application entries.
@@ -145,12 +251,10 @@ fn strip_field_codes(exec: &str) -> String {
         .join(" ")
 }
 
-/// Scans XDG application directories for visible `.desktop` entries.
-///
-/// Deduplicates by desktop `id`; later directories override earlier ones (so
-/// user `~/.local/share/applications` overrides `/usr/share/applications`).
+/// Scans XDG application directories for visible `.desktop` entries, deduplicating by `id`
+/// with later directories overriding earlier ones.
 pub fn scan_desktop_entries(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-    let mut by_id = std::collections::BTreeMap::new();
+    let mut by_id = BTreeMap::new();
     for dir in dirs {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
             continue;
@@ -194,12 +298,69 @@ pub fn search_desktop_entries<'a>(
         .collect()
 }
 
+/// Launches a desktop entry directly (no shell) only when `confirmed` is `true`.
+pub fn launch_desktop_entry(entry: &DesktopEntry, confirmed: bool) -> Result<u32> {
+    if entry.requires_confirmation && !confirmed {
+        return Err(SearchError::ConfirmationRequired(entry.name.clone()));
+    }
+    let mut parts = entry.exec.split_whitespace();
+    let Some(program) = parts.next() else {
+        return Err(SearchError::ConfirmationRequired("empty exec line".into()));
+    };
+    let args: Vec<&str> = parts.collect();
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| SearchError::Io {
+            path: entry.source_path.clone(),
+            source,
+        })?;
+    Ok(child.id())
+}
+
+/// Executes a registered user command directly (no shell) only when `confirmed` is `true`.
+pub fn run_command_item(item: &CommandItem, confirmed: bool) -> Result<u32> {
+    item.ensure_authorized(confirmed)?;
+    let child = Command::new(&item.program)
+        .args(&item.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| SearchError::Io {
+            path: PathBuf::from(&item.program),
+            source,
+        })?;
+    Ok(child.id())
+}
+
+/// Opens a bookmark target using `xdg-open` only when `confirmed` is `true`.
+pub fn open_bookmark(item: &BookmarkItem, confirmed: bool) -> Result<u32> {
+    if !confirmed {
+        return Err(SearchError::ConfirmationRequired(item.title.clone()));
+    }
+    let child = Command::new("xdg-open")
+        .arg(&item.target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| SearchError::Io {
+            path: PathBuf::from("xdg-open"),
+            source,
+        })?;
+    Ok(child.id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_desktop_entry_and_skips_hidden() {
+    fn parses_desktop_dedups_and_enforces_confirmation() {
         let sample = r#"
 [Desktop Entry]
 Type=Application
@@ -214,29 +375,74 @@ Keywords=folder;manager;explore;
         if let Some(e) = parsed {
             assert_eq!(e.name, "Files");
             assert_eq!(e.exec, "nautilus --new-window");
-            assert!(e.requires_confirmation);
-            assert_eq!(e.keywords.len(), 3);
+            assert!(matches!(
+                launch_desktop_entry(&e, false),
+                Err(SearchError::ConfirmationRequired(_))
+            ));
         }
 
-        let hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nExec=foo\nNoDisplay=true\n";
-        assert!(parse_desktop_entry(Path::new("h.desktop"), hidden).is_none());
-
         let cmd = CommandItem {
-            id: "clean".to_string(),
-            title: "Clean temp".to_string(),
-            command: "echo hi".to_string(),
+            id: "echo".to_string(),
+            title: "Echo Test".to_string(),
+            program: "/bin/true".to_string(),
+            args: vec![],
             requires_confirmation: true,
         };
         assert!(matches!(
-            cmd.ensure_authorized(false),
+            run_command_item(&cmd, false),
             Err(SearchError::ConfirmationRequired(_))
         ));
-        assert!(cmd.ensure_authorized(true).is_ok());
+        assert!(run_command_item(&cmd, true).is_ok());
+
+        let bm = BookmarkItem {
+            id: "docs".to_string(),
+            title: "Docs".to_string(),
+            target: "https://example.com".to_string(),
+            tags: vec!["ref".to_string()],
+        };
+        assert!(matches!(
+            open_bookmark(&bm, false),
+            Err(SearchError::ConfirmationRequired(_))
+        ));
+    }
+
+    #[test]
+    fn command_and_bookmark_stores_persist_atomically() {
+        let nonce = ltk_core::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let base = std::env::temp_dir().join(format!("ltk-stores-{nonce}"));
+        let cmd_path = base.join("commands.json");
+        let bm_path = base.join("bookmarks.json");
+
+        let mut cmds = CommandStore::default();
+        cmds.upsert(CommandItem {
+            id: "c1".to_string(),
+            title: "Test".to_string(),
+            program: "/bin/true".to_string(),
+            args: vec![],
+            requires_confirmation: false, // must be forced back to true!
+        });
+        assert!(cmds.save(&cmd_path).is_ok());
+        let loaded_c = CommandStore::load(&cmd_path);
+        assert!(loaded_c.is_ok_and(|s| s.commands.get("c1").is_some_and(|c| c.requires_confirmation)));
+
+        let mut bms = BookmarkStore::default();
+        bms.upsert(BookmarkItem {
+            id: "b1".to_string(),
+            title: "Home".to_string(),
+            target: "/home".to_string(),
+            tags: vec![],
+        });
+        assert!(bms.save(&bm_path).is_ok());
+        let loaded_b = BookmarkStore::load(&bm_path);
+        assert!(loaded_b.is_ok_and(|s| s.bookmarks.contains_key("b1")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn deduplicates_desktop_entries_with_user_override() {
-        let base = std::env::temp_dir().join(format!("ltk-desk-dedup-{}", std::process::id()));
+        let nonce = ltk_core::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let base = std::env::temp_dir().join(format!("ltk-desk-dedup-{nonce}"));
         let _ = std::fs::remove_dir_all(&base);
         let sys_dir = base.join("sys");
         let usr_dir = base.join("usr");

@@ -1,21 +1,37 @@
-//! Core daemon, module lifecycle coordinator, worker supervisor, and CLI control plane.
+//! Core daemon, real module lifecycle supervisor, hardened IPC server, and CLI control plane.
 
 use clap::{Parser, Subcommand};
-use ltk_core::module::{BoxFuture, CancellationToken, Module, ModuleDescriptor, ModuleRegistry};
+use ltk_core::module::{
+    BoxFuture, CancellationToken, Module, ModuleDescriptor, ModuleHealth, ModuleRegistry,
+};
 use ltk_core::supervisor::{RestartPolicy, WorkerSpec, WorkerState, WorkerSupervisor};
-use ltk_core::{AppPaths, ConfigStore, RedactingMakeWriter, SingleInstanceLock};
+use ltk_core::{AppPaths, ConfigStore, PrivacyConfig, RedactingMakeWriter, SingleInstanceLock};
 use ltk_ipc::{
     bind_private_socket, read_frame, send_request, write_frame, Command as IpcCommand,
     RequestEnvelope, Response, ResponseEnvelope, WorkerSnapshot, PROTOCOL_VERSION,
 };
 use ltk_platform::probe_linux_capabilities;
+use ltk_search::{
+    execute_query_with_fulltext, LiveSearchService, SearchMode, SearchPolicy, SearchQuery,
+};
 use ltk_ui::current_ui_selection;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::{error, info, warn};
+
+/// Maximum concurrent IPC client connections accepted by the daemon.
+const MAX_IPC_CONNECTIONS: usize = 64;
+
+/// Server-side timeout for reading a single IPC request frame.
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Server-side timeout for writing a single IPC response frame.
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "ltk-daemon", about = "LinuxToolKit core daemon and control CLI")]
@@ -54,6 +70,22 @@ enum CliCommand {
         /// Module identifier.
         module_id: String,
     },
+    /// Queries the live search index hosted by the daemon.
+    Search {
+        /// Search query text.
+        query: String,
+        /// Search mode (`filename`, `path`, `fuzzy`, `content`).
+        #[arg(long, default_value = "fuzzy")]
+        mode: String,
+        /// Pagination offset.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Max results returned.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    /// Triggers a full rescan of the live search index.
+    Rescan,
     /// Spawns an isolated worker process on demand.
     SpawnWorker {
         /// Logical worker name.
@@ -73,42 +105,122 @@ enum CliCommand {
     ProbePlatform,
 }
 
-struct StubModule {
-    descriptor: ModuleDescriptor,
+/// Real health telemetry module tracking daemon uptime and served IPC requests.
+struct CoreHealthModule {
+    started_at: Instant,
+    requests_served: Arc<AtomicU64>,
 }
 
-impl StubModule {
-    fn new(id: &str, display_name: &str, deps: &[&str], perms: &[&str]) -> Self {
-        Self {
-            descriptor: ModuleDescriptor {
-                id: id.to_string(),
-                display_name: display_name.to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                dependencies: deps.iter().map(|s| (*s).to_string()).collect(),
-                permissions: perms.iter().map(|s| (*s).to_string()).collect(),
-                timeout_ms: 5_000,
-            },
+impl Module for CoreHealthModule {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: "core.health".to_string(),
+            display_name: "Core Health Telemetry".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            dependencies: vec![],
+            permissions: vec![],
+            timeout_ms: 5_000,
         }
     }
-}
 
-impl Module for StubModule {
-    fn descriptor(&self) -> ModuleDescriptor {
-        self.descriptor.clone()
+    fn start(&self, _cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
-    fn start(&self, mut cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
+    fn stop(&self) -> BoxFuture<'_, ltk_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn health(&self) -> BoxFuture<'_, ModuleHealth> {
+        let uptime_s = self.started_at.elapsed().as_secs();
+        let reqs = self.requests_served.load(Ordering::Relaxed);
+        Box::pin(async move {
+            ModuleHealth {
+                ok: true,
+                message: format!("uptime={uptime_s}s ipc_requests={reqs}"),
+            }
+        })
+    }
+}
+
+/// Real live file-search module backed by `ltk_search::LiveSearchService` (`inotify` + Tantivy).
+struct LiveSearchModule {
+    roots: Vec<PathBuf>,
+    privacy: PrivacyConfig,
+    enable_fulltext: bool,
+    index_file: PathBuf,
+    fulltext_dir: PathBuf,
+    service: Arc<StdMutex<Option<LiveSearchService>>>,
+}
+
+impl Module for LiveSearchModule {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: "search.index".to_string(),
+            display_name: "Live File Search & Tantivy Index".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            dependencies: vec!["core.health".to_string()],
+            permissions: vec!["filesystem:read:user-selected".to_string()],
+            timeout_ms: 15_000,
+        }
+    }
+
+    fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
+        let roots = self.roots.clone();
+        let privacy = self.privacy.clone();
+        let enable_ft = self.enable_fulltext;
+        let idx_file = self.index_file.clone();
+        let ft_dir = self.fulltext_dir.clone();
+        let service_slot = Arc::clone(&self.service);
+
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let _ = &mut cancel;
+            let policy = SearchPolicy::from_roots(roots, &privacy);
+            let ft_opt = enable_ft.then_some(ft_dir);
+            let svc = LiveSearchService::start(policy, idx_file, ft_opt).map_err(|e| {
+                ltk_core::CoreError::ModuleFailure {
+                    id: "search.index".to_string(),
+                    action: "start".to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+            if let Ok(mut guard) = service_slot.lock() {
+                *guard = Some(svc);
+            }
             Ok(())
         })
     }
 
     fn stop(&self) -> BoxFuture<'_, ltk_core::Result<()>> {
-        Box::pin(async { Ok(()) })
+        let service_slot = Arc::clone(&self.service);
+        Box::pin(async move {
+            if let Ok(mut guard) = service_slot.lock() {
+                if let Some(mut svc) = guard.take() {
+                    svc.stop();
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn health(&self) -> BoxFuture<'_, ModuleHealth> {
+        let service_slot = Arc::clone(&self.service);
+        Box::pin(async move {
+            let msg = if let Ok(guard) = service_slot.lock() {
+                if let Some(ref svc) = *guard {
+                    let count = svc.index.read().map(|i| i.len()).unwrap_or(0);
+                    let ft_docs = svc.fulltext.as_ref().map(|f| f.doc_count()).unwrap_or(0);
+                    format!("indexed={count} fulltext_docs={ft_docs}")
+                } else {
+                    "stopped".to_string()
+                }
+            } else {
+                "lock_error".to_string()
+            };
+            ModuleHealth { ok: true, message: msg }
+        })
     }
 }
 
@@ -116,10 +228,11 @@ struct DaemonState {
     registry: ModuleRegistry,
     workers: BTreeMap<String, WorkerSupervisor>,
     worker_bin: PathBuf,
+    search_service: Arc<StdMutex<Option<LiveSearchService>>>,
     shutdown: Arc<Notify>,
 }
 
-fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     if let Some(ref rt) = cli.runtime_dir {
         let cfg = cli
             .config
@@ -127,13 +240,14 @@ fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf), String> {
             .unwrap_or_else(|| rt.join("config.toml"));
         let sock = rt.join("daemon.sock");
         let lock = rt.join("daemon.lock");
-        return Ok((cfg, sock, lock));
+        let state_dir = rt.join("state");
+        return Ok((cfg, sock, lock, state_dir));
     }
 
     let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let cfg = cli.config.clone().unwrap_or_else(|| paths.config_file());
-    Ok((cfg, paths.socket_path(), paths.lock_path()))
+    Ok((cfg, paths.socket_path(), paths.lock_path(), paths.state_dir))
 }
 
 fn default_worker_bin() -> PathBuf {
@@ -177,7 +291,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
-    let (config_path, socket_path, lock_path) = resolve_paths(&cli)?;
+    let (config_path, socket_path, lock_path, state_dir) = resolve_paths(&cli)?;
 
     match cli.command {
         CliCommand::Run { worker_bin } => {
@@ -185,6 +299,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 config_path,
                 socket_path,
                 lock_path,
+                state_dir,
                 worker_bin.unwrap_or_else(default_worker_bin),
             )
             .await
@@ -194,11 +309,32 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             print_response(send_request(&socket_path, IpcCommand::GetStatus, 3_000).await)
         }
         CliCommand::StartModule { module_id } => print_response(
-            send_request(&socket_path, IpcCommand::StartModule { module_id }, 6_000).await,
+            send_request(&socket_path, IpcCommand::StartModule { module_id }, 16_000).await,
         ),
         CliCommand::StopModule { module_id } => print_response(
-            send_request(&socket_path, IpcCommand::StopModule { module_id }, 6_000).await,
+            send_request(&socket_path, IpcCommand::StopModule { module_id }, 16_000).await,
         ),
+        CliCommand::Search {
+            query,
+            mode,
+            offset,
+            limit,
+        } => print_response(
+            send_request(
+                &socket_path,
+                IpcCommand::SearchFiles {
+                    query,
+                    mode,
+                    offset,
+                    limit,
+                },
+                5_000,
+            )
+            .await,
+        ),
+        CliCommand::Rescan => {
+            print_response(send_request(&socket_path, IpcCommand::TriggerRescan, 15_000).await)
+        }
         CliCommand::SpawnWorker {
             worker_name,
             fail_immediately,
@@ -234,6 +370,7 @@ async fn run_daemon(
     config_path: PathBuf,
     socket_path: PathBuf,
     lock_path: PathBuf,
+    state_dir: PathBuf,
     worker_bin: PathBuf,
 ) -> Result<(), String> {
     let _lock = SingleInstanceLock::acquire(&lock_path).map_err(|e| e.to_string())?;
@@ -244,30 +381,32 @@ async fn run_daemon(
         info!(from = prev, backup = ?report.backup_path, "migrated configuration schema");
     }
 
+    let requests_served = Arc::new(AtomicU64::new(0));
+    let search_service = Arc::new(StdMutex::new(None));
+    let roots: Vec<PathBuf> = report
+        .config
+        .search
+        .authorized_roots
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
     let mut registry = ModuleRegistry::new();
     registry
-        .register(Arc::new(StubModule::new(
-            "core.health",
-            "Core Health Monitor",
-            &[],
-            &[],
-        )))
+        .register(Arc::new(CoreHealthModule {
+            started_at: Instant::now(),
+            requests_served: Arc::clone(&requests_served),
+        }))
         .map_err(|e| e.to_string())?;
     registry
-        .register(Arc::new(StubModule::new(
-            "search.index",
-            "File Search & Index (placeholder)",
-            &["core.health"],
-            &["filesystem:read:user-selected"],
-        )))
-        .map_err(|e| e.to_string())?;
-    registry
-        .register(Arc::new(StubModule::new(
-            "clipboard.history",
-            "Clipboard History (placeholder)",
-            &["core.health"],
-            &["portal:clipboard"],
-        )))
+        .register(Arc::new(LiveSearchModule {
+            roots,
+            privacy: report.config.privacy.clone(),
+            enable_fulltext: report.config.search.enable_fulltext,
+            index_file: state_dir.join("search-index.json"),
+            fulltext_dir: state_dir.join("tantivy"),
+            service: Arc::clone(&search_service),
+        }))
         .map_err(|e| e.to_string())?;
     registry
         .validate_dependencies()
@@ -284,10 +423,12 @@ async fn run_daemon(
 
     let listener = bind_private_socket(&socket_path).map_err(|e| e.to_string())?;
     let shutdown = Arc::new(Notify::new());
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     let state = Arc::new(Mutex::new(DaemonState {
         registry,
         workers: BTreeMap::new(),
         worker_bin,
+        search_service,
         shutdown: Arc::clone(&shutdown),
     }));
 
@@ -295,6 +436,7 @@ async fn run_daemon(
         pid = std::process::id(),
         socket = %socket_path.display(),
         protocol_version = PROTOCOL_VERSION,
+        max_connections = MAX_IPC_CONNECTIONS,
         "ltk-daemon ready"
     );
 
@@ -303,10 +445,18 @@ async fn run_daemon(
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, _)) => {
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            warn!("IPC connection limit reached; dropping incoming connection");
+                            drop(stream);
+                            continue;
+                        };
                         let st = Arc::clone(&state);
+                        let req_ctr = Arc::clone(&requests_served);
                         tokio::spawn(async move {
+                            let _permit = permit;
+                            req_ctr.fetch_add(1, Ordering::Relaxed);
                             if let Err(err) = handle_client(stream, st).await {
-                                warn!(error = %err, "IPC client session rejected or failed");
+                                warn!(error = %err, "IPC client session rejected or timed out");
                             }
                         });
                     }
@@ -330,7 +480,6 @@ async fn run_daemon(
         }
     }
 
-    // Ensure zero lingering modules or worker processes on shutdown.
     let mut guard = state.lock().await;
     for err in guard.registry.stop_all().await {
         warn!(error = %err, "module stop error during shutdown");
@@ -339,6 +488,11 @@ async fn run_daemon(
     for name in worker_names {
         if let Some(sup) = guard.workers.get_mut(&name) {
             let _ = sup.stop().await;
+        }
+    }
+    if let Ok(mut slot) = guard.search_service.lock() {
+        if let Some(mut svc) = slot.take() {
+            svc.stop();
         }
     }
     drop(guard);
@@ -360,8 +514,19 @@ async fn wait_sigterm() {
     std::future::pending::<()>().await;
 }
 
-async fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> ltk_ipc::Result<()> {
-    let req: RequestEnvelope = read_frame(&mut stream, PROTOCOL_VERSION).await?;
+async fn handle_client(
+    mut stream: UnixStream,
+    state: Arc<Mutex<DaemonState>>,
+) -> ltk_ipc::Result<()> {
+    let req: RequestEnvelope = tokio::time::timeout(
+        IPC_READ_TIMEOUT,
+        read_frame(&mut stream, PROTOCOL_VERSION),
+    )
+    .await
+    .map_err(|_| ltk_ipc::IpcError::Timeout {
+        timeout_ms: IPC_READ_TIMEOUT.as_millis() as u64,
+    })??;
+
     let response = if req.protocol_version != PROTOCOL_VERSION {
         Response::Error {
             code: "version_mismatch".to_string(),
@@ -379,7 +544,12 @@ async fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -
         protocol_version: PROTOCOL_VERSION,
         response,
     };
-    write_frame(&mut stream, PROTOCOL_VERSION, &env).await
+    tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame(&mut stream, PROTOCOL_VERSION, &env))
+        .await
+        .map_err(|_| ltk_ipc::IpcError::Timeout {
+            timeout_ms: IPC_WRITE_TIMEOUT.as_millis() as u64,
+        })??;
+    Ok(())
 }
 
 async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Response {
@@ -438,6 +608,88 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
                 Err(err) => Response::Error {
                     code: "module_stop_failed".to_string(),
                     message: err.to_string(),
+                },
+            }
+        }
+        IpcCommand::SearchFiles {
+            query,
+            mode,
+            offset,
+            limit,
+        } => {
+            let parsed_mode = match mode.as_str() {
+                "filename" => SearchMode::Filename,
+                "path" => SearchMode::Path,
+                "fuzzy" => SearchMode::Fuzzy,
+                "content" => SearchMode::Content,
+                other => {
+                    return Response::Error {
+                        code: "invalid_mode".to_string(),
+                        message: format!("invalid search mode: {other}"),
+                    };
+                }
+            };
+            let guard = state.lock().await;
+            let svc_slot = Arc::clone(&guard.search_service);
+            drop(guard);
+
+            let res = if let Ok(slot) = svc_slot.lock() {
+                if let Some(ref svc) = *slot {
+                    if let Ok(idx) = svc.index.read() {
+                        execute_query_with_fulltext(
+                            &idx,
+                            svc.fulltext.as_deref(),
+                            &svc.policy,
+                            &SearchQuery {
+                                text: query,
+                                mode: parsed_mode,
+                                offset,
+                                limit: Some(limit),
+                                timeout_ms: 2_000,
+                            },
+                            None,
+                        )
+                        .map_err(|e| e.to_string())
+                    } else {
+                        Err("search index lock poisoned".to_string())
+                    }
+                } else {
+                    Err("module 'search.index' is not running".to_string())
+                }
+            } else {
+                Err("search service lock poisoned".to_string())
+            };
+
+            match res {
+                Ok(data) => Response::SearchData {
+                    json: serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string()),
+                },
+                Err(message) => Response::Error {
+                    code: "search_failed".to_string(),
+                    message,
+                },
+            }
+        }
+        IpcCommand::TriggerRescan => {
+            let guard = state.lock().await;
+            let svc_slot = Arc::clone(&guard.search_service);
+            drop(guard);
+            let res = if let Ok(slot) = svc_slot.lock() {
+                if let Some(ref svc) = *slot {
+                    svc.trigger_rescan().map_err(|e| e.to_string())
+                } else {
+                    Err("module 'search.index' is not running".to_string())
+                }
+            } else {
+                Err("search service lock poisoned".to_string())
+            };
+            match res {
+                Ok(stats) => Response::SearchData {
+                    json: serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string()),
+                },
+                Err(message) => Response::Error {
+                    code: "rescan_failed".to_string(),
+                    message,
                 },
             }
         }

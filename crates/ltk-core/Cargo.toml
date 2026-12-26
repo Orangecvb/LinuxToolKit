@@ -9,6 +9,7 @@ description = "Core lifecycle, module registry, config migration, redaction, and
 publish.workspace = true
 
 [dependencies]
+getrandom.workspace = true
 regex.workspace = true
 rustix.workspace = true
 serde.workspace = true

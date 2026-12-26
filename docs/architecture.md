@@ -3,57 +3,43 @@
 ## 工作区约束
 
 - `unsafe_code = "forbid"`、`missing_docs = "warn"`、`clippy::unwrap_used = "warn"`、`clippy::expect_used = "warn"`。
-- 统一许可证 `GPL-3.0-only`。
+- 统一许可证 `GPL-3.0-only`（219 个解析依赖包均无缺失且兼容）。
 - 无 Electron/WebView、无 Windows 目标代码、默认不请求提权或常驻高权限服务。
 - `dev` profile 默认 `debug = "line-tables-only"`；`release` profile 使用 `lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`。
 
 ## 运行时目录（XDG）
 
-由 `ltk_core::AppPaths` 解析，支持 `LTK_CONFIG_DIR` / `LTK_DATA_DIR` / `LTK_CACHE_DIR` / `LTK_STATE_DIR` / `LTK_RUNTIME_DIR` 绝对路径覆盖。缺失 `XDG_RUNTIME_DIR` 时拒绝回退至共享 `/tmp`。
+由 `ltk_core::AppPaths` 解析，支持 `LTK_CONFIG_DIR` / `LTK_DATA_DIR` / `LTK_CACHE_DIR` / `LTK_STATE_DIR` / `LTK_RUNTIME_DIR` 绝对路径覆盖。缺失 `XDG_RUNTIME_DIR` 时拒绝回退至共享 `/tmp`。所有受管目录为 `0o700`，配置文件、索引文件、锁文件与 IPC socket 为 `0o600`。
 
-所有受管目录创建为 `0o700`；配置文件与锁文件为 `0o600`；IPC socket 为 `0o600`。
+## 原子安全写入（`ltk_core::safe_fs::write_atomic_private`）
+
+- 使用 `getrandom` 生成 128-bit 随机后缀临时文件名，通过 `OpenOptions::create_new(true).mode(0o600)` 独占创建（无 umask 暴露窗口、无同进程/跨进程碰撞）。
+- 执行文件 `sync_all` -> `rename` -> 父目录 `sync_all`；任一步失败立即清理临时文件。
+- 复用于 `ConfigStore`（配置与迁移备份）、`FileIndex`、`CommandStore` 与 `BookmarkStore`。
 
 ## 配置格式与迁移
 
-- 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`
-- 当前 `schema_version = 2`
-- 写入流程：写同目录临时文件 -> `chmod 0o600` -> `sync_all` -> 原子 `rename`。
-- 迁移流程：旧版（v1）先生成带 SHA-256 短哈希的 `config.v1.<hash>.bak.toml` 备份，再迁移写入 v2。
-- 拒绝策略：损坏 TOML 或缺失 `schema_version` 返回错误且不覆盖原文件；大于当前版本的 `schema_version` 返回 `UnsupportedConfigVersion` 且不覆盖原文件。
-- 默认隐私策略：`allow_network = false`、`redact_logs = true`，并默认排除 `~/.ssh`、`~/.gnupg`、`~/.password-store`、`~/.local/share/keyrings`、`~/.config/Bitwarden`、`~/.config/KeePassXC` 及常见密码管理器应用。
+- 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`（当前 `schema_version = 2`）。
+- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）及 `[modules.*]`。
+- 旧版（v1）先生成带 SHA-256 短哈希的 `config.v1.<hash>.bak.toml` 备份，再迁移写入 v2；损坏或未来版本拒绝覆盖原文件。
 
-## IPC 帧协议
+## IPC 帧协议与服务端保护
 
 - 传输：Unix Domain Socket（`daemon.sock`，权限 `0o600`）。
-- 帧头（10 字节，大端序）：
-  - `0..4`：魔数 `LTKI`
-  - `4..6`：协议版本 `u16`（当前为 `1`）
-  - `6..10`：载荷长度 `u32`（上限 `1 MiB`）
-- 载荷：UTF-8 JSON（`RequestEnvelope` / `ResponseEnvelope`）。
-- 校验：拒绝非法魔数、版本不匹配、超限载荷与超时请求。
+- 帧头（10 字节大端）：`LTKI` 魔数 + `u16` 版本（`1`）+ `u32` 载荷长度（上限 `1 MiB`）。
+- 载荷：UTF-8 JSON（支持 `Ping`、`GetStatus`、`StartModule`、`StopModule`、`SearchFiles`、`TriggerRescan`、`SpawnWorker`、`StopWorker`、`Shutdown`）。
+- 服务端保护：并发连接上限 `64`（`Semaphore`）、单帧读超时 `5 s`、单帧写超时 `5 s`、非法魔数/版本错配/超限载荷直接拒绝。
 
-## 模块生命周期与隔离
+## 守护进程内置模块
 
-模块实现 `ltk_core::Module` trait，经 `ModuleRegistry` 统一管理：
+- `core.health`：实时健康遥测模块，统计运行时间与已服务 IPC 请求数。
+- `search.index`（依赖 `core.health`）：接入真实 `ltk_search::LiveSearchService`（紧凑元数据索引 + 持久化 Tantivy 全文索引 + `inotify` 后台合并监听），停止模块即销毁监听线程并落盘。
 
-- 状态机：`stopped` -> `starting` -> `running` -> `stopping` -> `stopped`；异常或超时进入 `failed`。
-- 依赖校验：启动前校验依赖存在、无环且处于 `running`；停止前拒绝存在运行中依赖方的模块。
-- 取消与超时：每个运行中模块持有 `CancellationToken`，启停操作均受 `timeout_ms` 限制。
-- 故障脱敏：模块错误消息写入状态与日志前均经过 `redact_text`。
+## 单实例与工作进程监督
 
-## 工作进程监督
-
-`ltk_core::WorkerSupervisor` 按需启动隔离进程 `ltk-worker`：
-
-- 默认策略：`max_restarts = 3`、`window_secs = 60`、`base_backoff_ms = 100`、`max_backoff_ms = 2000`。
-- 窗口内超限后进入 `circuit_open`，拒绝自动重启直至显式 `reset_circuit`。
-- 模块或守护进程退出时终止并回收子进程（`kill_on_drop(true)` + 显式 `terminate`）。
+- `SingleInstanceLock` 基于 `flock(2)`，`Drop` 时显式执行 `flock(Unlock)` 防止并发 `fork` 窗口残留锁。
+- `WorkerSupervisor` 按需拉起 `ltk-worker`，默认 `max_restarts = 3` / `window_secs = 60` 指数退避与熔断。
 
 ## 日志脱敏
 
-`ltk_core::RedactingMakeWriter` 包装 `tracing_subscriber` 输出，在写入 stderr 前自动脱敏：
-
-- `Authorization: Bearer ...` 与独立 `Bearer ...`
-- `api_key` / `access_token` / `refresh_token` / `auth_token` / `client_secret` / `secret_key` / `password` / `passwd` / `pwd` / `token` / `private_key`
-- 常见前缀令牌（`sk-`、`gh[pousr]_`、`hf_`）
-- PEM 私钥块
+`RedactingMakeWriter` 在写入 stderr 前对 Bearer 令牌、`api_key`/`password`/`token`/`secret`/`private_key`、常见前缀密钥与 PEM 私钥块统一脱敏。

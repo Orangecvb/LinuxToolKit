@@ -1,13 +1,10 @@
 //! Versioned configuration loading, schema migration, and atomic persistence.
 
 use crate::error::{CoreError, Result};
-use crate::paths::ensure_private_dir;
-use rustix::fs::{chmod, Mode};
+use crate::safe_fs::write_atomic_private;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Current configuration schema version.
@@ -24,6 +21,9 @@ pub struct AppConfig {
     /// Privacy and sensitive-data exclusion policy.
     #[serde(default)]
     pub privacy: PrivacyConfig,
+    /// File search and live indexing settings.
+    #[serde(default)]
+    pub search: SearchConfig,
     /// Per-module enablement and settings.
     #[serde(default)]
     pub modules: BTreeMap<String, ModuleConfig>,
@@ -35,9 +35,25 @@ impl Default for AppConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
             general: GeneralConfig::default(),
             privacy: PrivacyConfig::default(),
+            search: SearchConfig::default(),
             modules: BTreeMap::new(),
         }
     }
+}
+
+/// Configuration for the file search and indexing module.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchConfig {
+    /// Explicitly authorized root directories scanned by `search.index`.
+    #[serde(default)]
+    pub authorized_roots: Vec<String>,
+    /// Whether the persistent Tantivy full-text index is enabled alongside metadata indexing.
+    #[serde(default = "default_true")]
+    pub enable_fulltext: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// General runtime configuration.
@@ -227,57 +243,11 @@ impl ConfigStore {
         })
     }
 
-    /// Atomically writes `config` to disk with owner-only (`0o600`) permissions.
+    /// Atomically writes `config` to disk using an exclusive random `0o600` temp file.
     pub fn save(&self, config: &AppConfig) -> Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| CoreError::InvalidPath("config path has no parent directory".into()))?;
-        ensure_private_dir(parent)?;
-
         let serialized =
             toml::to_string_pretty(config).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
-        let tmp_path = parent.join(format!(
-            ".{}.tmp.{}",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.toml"),
-            std::process::id()
-        ));
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|source| CoreError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-
-        chmod(&tmp_path, Mode::RUSR | Mode::WUSR).map_err(|errno| CoreError::Io {
-            path: tmp_path.clone(),
-            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
-        })?;
-
-        file.write_all(serialized.as_bytes())
-            .map_err(|source| CoreError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| CoreError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        drop(file);
-
-        std::fs::rename(&tmp_path, &self.path).map_err(|source| CoreError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-
-        Ok(())
+        write_atomic_private(&self.path, serialized.as_bytes())
     }
 
     fn write_backup(&self, version: u32, raw_bytes: &[u8]) -> Result<PathBuf> {
@@ -295,14 +265,7 @@ impl ConfigStore {
             .parent()
             .ok_or_else(|| CoreError::InvalidPath("config path has no parent directory".into()))?;
         let backup = parent.join(format!("config.v{version}.{short_hash}.bak.toml"));
-        std::fs::write(&backup, raw_bytes).map_err(|source| CoreError::Io {
-            path: backup.clone(),
-            source,
-        })?;
-        chmod(&backup, Mode::RUSR | Mode::WUSR).map_err(|errno| CoreError::Io {
-            path: backup.clone(),
-            source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
-        })?;
+        write_atomic_private(&backup, raw_bytes)?;
         Ok(backup)
     }
 }

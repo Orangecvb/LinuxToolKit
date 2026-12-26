@@ -123,8 +123,27 @@ pub enum Command {
         /// Worker name.
         worker_name: String,
     },
+    /// Searches the live daemon-managed file index (and Tantivy full-text index).
+    SearchFiles {
+        /// Query text.
+        query: String,
+        /// Search mode (`filename`, `path`, `fuzzy`, `content`).
+        mode: String,
+        /// Pagination offset.
+        #[serde(default)]
+        offset: usize,
+        /// Max results.
+        #[serde(default = "default_search_limit")]
+        limit: usize,
+    },
+    /// Triggers a full rescan of the live search index.
+    TriggerRescan,
     /// Requests graceful daemon shutdown.
     Shutdown,
+}
+
+fn default_search_limit() -> usize {
+    25
 }
 
 /// Daemon response payloads.
@@ -162,6 +181,11 @@ pub enum Response {
         code: String,
         /// Redacted error description.
         message: String,
+    },
+    /// Raw JSON search result payload from the live index.
+    SearchData {
+        /// Serialized JSON result.
+        json: String,
     },
 }
 

@@ -9,6 +9,7 @@ pub mod error;
 pub mod module;
 pub mod paths;
 pub mod redaction;
+pub mod safe_fs;
 pub mod single_instance;
 pub mod supervisor;
 
@@ -17,10 +18,11 @@ pub use config::{
 };
 pub use error::{CoreError, Result};
 pub use module::{
-    CancellationToken, Module, ModuleDescriptor, ModuleHealth, ModuleId, ModuleRegistry,
-    ModuleSnapshot, ModuleState,
+    CancellationSource, CancellationToken, Module, ModuleDescriptor, ModuleHealth, ModuleId,
+    ModuleRegistry, ModuleSnapshot, ModuleState,
 };
 pub use paths::AppPaths;
 pub use redaction::{redact_text, RedactingMakeWriter};
+pub use safe_fs::{random_hex_id, write_atomic_private};
 pub use single_instance::SingleInstanceLock;
 pub use supervisor::{RestartPolicy, WorkerHandle, WorkerState, WorkerSupervisor};

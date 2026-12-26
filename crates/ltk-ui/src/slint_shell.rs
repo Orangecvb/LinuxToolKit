@@ -54,15 +54,22 @@ impl SlintUiShell {
 
     /// Returns the compiled Slint version string.
     pub fn slint_version() -> &'static str {
+        let _ = std::any::type_name::<slint::PlatformError>();
         "1.19"
     }
 
-    /// Ensures the `SLINT_BACKEND` variable is set when not explicitly overridden by the user.
-    pub fn configure_backend_env(&self) {
-        if std::env::var_os("SLINT_BACKEND").is_none() {
-            // Avoid mutating process env if unavailable; callers should set before spawning threads.
-            let _ = self.renderer.backend_env_value();
-        }
+    /// Returns the `ksni` StatusNotifierItem crate identifier when compiled with `desktop-gui`.
+    pub fn tray_backend_name() -> &'static str {
+        let _ = std::any::type_name::<ksni::Status>();
+        "ksni-sni"
+    }
+
+    /// Returns the recommended `SLINT_BACKEND` environment value if not overridden by the user.
+    pub fn resolved_backend_env(&self) -> String {
+        std::env::var("SLINT_BACKEND")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.renderer.backend_env_value().to_string())
     }
 }
 

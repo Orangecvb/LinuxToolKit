@@ -1,5 +1,6 @@
 //! End-to-end integration tests for `ltk-daemon` IPC, single-instance lock,
-//! protocol version rejection, module lifecycle, and on-demand worker control.
+//! protocol version rejection, real `search.index` (`inotify` + Tantivy),
+//! server read timeout, and on-demand worker control (zero silent skips).
 
 use ltk_ipc::{
     read_frame, send_request, write_frame, Command, RequestEnvelope, Response, ResponseEnvelope,
@@ -22,9 +23,10 @@ fn worker_bin() -> PathBuf {
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ltk-it-{tag}-{}", std::process::id()));
+    let nonce = ltk_core::random_hex_id().unwrap_or_else(|_| "0".to_string());
+    let dir = std::env::temp_dir().join(format!("ltk-it-{tag}-{nonce}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
     dir
 }
 
@@ -48,9 +50,25 @@ impl Drop for ChildGuard {
 }
 
 #[tokio::test]
-async fn daemon_lifecycle_ipc_concurrency_and_version_rejection() {
+async fn daemon_lifecycle_real_search_module_ipc_concurrency_and_version_rejection() {
     let rt = make_temp_dir("lifecycle");
+    let docs = rt.join("docs");
+    assert!(std::fs::create_dir_all(&docs).is_ok());
+    assert!(std::fs::write(docs.join("hello.md"), "daemon live tantivy search token").is_ok());
+
+    let cfg_path = rt.join("config.toml");
+    let cfg_body = format!(
+        "schema_version = 2\n[search]\nauthorized_roots = [\"{}\"]\nenable_fulltext = true\n",
+        docs.display()
+    );
+    assert!(std::fs::write(&cfg_path, cfg_body).is_ok());
+
     let sock = rt.join("daemon.sock");
+    assert!(
+        worker_bin().exists(),
+        "expected sibling ltk-worker binary at {}",
+        worker_bin().display()
+    );
 
     let child = std::process::Command::new(daemon_bin())
         .args([
@@ -98,7 +116,7 @@ async fn daemon_lifecycle_ipc_concurrency_and_version_rejection() {
         ));
     }
 
-    // 3. Mismatched protocol version must be rejected cleanly.
+    // 3. Mismatched protocol version rejected cleanly.
     if let Ok(mut raw) = UnixStream::connect(&sock).await {
         let bad = RequestEnvelope {
             id: 999,
@@ -110,7 +128,7 @@ async fn daemon_lifecycle_ipc_concurrency_and_version_rejection() {
         assert!(reply.is_err(), "daemon must close/reject mismatched protocol frame");
     }
 
-    // 4. Module dependency & independent start/stop.
+    // 4. Module dependency & real live search module start + Tantivy query over IPC!
     let bad_start = send_request(
         &sock,
         Command::StartModule {
@@ -126,40 +144,61 @@ async fn daemon_lifecycle_ipc_concurrency_and_version_rejection() {
             ..
         })
     ));
-    let start_core = send_request(
-        &sock,
-        Command::StartModule {
-            module_id: "core.health".to_string(),
-        },
-        2_000,
-    )
-    .await;
     assert!(matches!(
-        start_core,
+        send_request(
+            &sock,
+            Command::StartModule {
+                module_id: "core.health".to_string(),
+            },
+            2_000,
+        )
+        .await,
         Ok(ResponseEnvelope {
             response: Response::Ok { .. },
             ..
         })
     ));
-    let start_search = send_request(
-        &sock,
-        Command::StartModule {
-            module_id: "search.index".to_string(),
-        },
-        2_000,
-    )
-    .await;
     assert!(matches!(
-        start_search,
+        send_request(
+            &sock,
+            Command::StartModule {
+                module_id: "search.index".to_string(),
+            },
+            15_000,
+        )
+        .await,
         Ok(ResponseEnvelope {
             response: Response::Ok { .. },
             ..
         })
     ));
 
-    // 5. On-demand worker spawn & clean stop.
-    if worker_bin().exists() {
-        let spawn = send_request(
+    // Query Tantivy full-text over daemon IPC.
+    let search_resp = send_request(
+        &sock,
+        Command::SearchFiles {
+            query: "tantivy".to_string(),
+            mode: "content".to_string(),
+            offset: 0,
+            limit: 10,
+        },
+        5_000,
+    )
+    .await;
+    assert!(
+        matches!(
+            search_resp,
+            Ok(ResponseEnvelope {
+                response: Response::SearchData { ref json },
+                ..
+            }) if json.contains("hello.md")
+        ),
+        "expected daemon live Tantivy search to match hello.md, got: {search_resp:?}"
+    );
+
+    // 5. On-demand worker spawn & clean stop (mandatory, never skipped).
+    assert!(matches!(
+        send_request(
             &sock,
             Command::SpawnWorker {
                 worker_name: "it-worker".to_string(),
@@ -167,35 +206,44 @@ async fn daemon_lifecycle_ipc_concurrency_and_version_rejection() {
             },
             3_000,
         )
-        .await;
-        assert!(matches!(
-            spawn,
-            Ok(ResponseEnvelope {
-                response: Response::Ok { .. },
-                ..
-            })
-        ));
-        let stop_w = send_request(
+        .await,
+        Ok(ResponseEnvelope {
+            response: Response::Ok { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        send_request(
             &sock,
             Command::StopWorker {
                 worker_name: "it-worker".to_string(),
             },
             3_000,
         )
-        .await;
-        assert!(matches!(
-            stop_w,
-            Ok(ResponseEnvelope {
-                response: Response::Ok { .. },
-                ..
-            })
-        ));
-    }
+        .await,
+        Ok(ResponseEnvelope {
+            response: Response::Ok { .. },
+            ..
+        })
+    ));
 
-    // 6. Graceful shutdown removes socket.
-    let shut = send_request(&sock, Command::Shutdown, 2_000).await;
+    // 6. Stop search module cleanly, then shutdown removes socket.
     assert!(matches!(
-        shut,
+        send_request(
+            &sock,
+            Command::StopModule {
+                module_id: "search.index".to_string(),
+            },
+            10_000,
+        )
+        .await,
+        Ok(ResponseEnvelope {
+            response: Response::Ok { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        send_request(&sock, Command::Shutdown, 2_000).await,
         Ok(ResponseEnvelope {
             response: Response::Ok { .. },
             ..

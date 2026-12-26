@@ -1,12 +1,13 @@
-//! Query execution: filename, path, fuzzy subsequence scoring, and bounded content search.
+//! Query execution directly over the compact `FileIndex` arena plus Tantivy full-text routing.
 
 use crate::error::{Result, SearchError};
+use crate::fulltext::FullTextIndex;
 use crate::index::FileIndex;
 use crate::policy::SearchPolicy;
+use crate::safe_open::read_confined_bytes;
 use ltk_core::CancellationToken;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Search matching mode.
@@ -19,7 +20,7 @@ pub enum SearchMode {
     Path,
     /// Ranked fuzzy subsequence match against filename.
     Fuzzy,
-    /// Bounded streaming UTF-8 content search (respects `max_content_bytes`, skips binaries).
+    /// Full-text content search (uses Tantivy persistent index when available).
     Content,
 }
 
@@ -74,14 +75,88 @@ pub struct SearchResult {
     pub elapsed_ms: u64,
 }
 
-/// Computes a fuzzy subsequence match score (`None` if query characters do not match in order).
-pub fn fuzzy_score(needle_lower: &str, haystack_lower: &str) -> Option<i32> {
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len() + 1;
+    let mut i = 0;
+    while i < limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            for j in 1..needle_lower.len() {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation fuzzy subsequence scorer over ASCII-lowercased bytes (`None` if unmatched).
+#[inline]
+pub fn fuzzy_score_bytes(needle_lower: &[u8], haystack: &[u8]) -> Option<i32> {
     if needle_lower.is_empty() {
         return Some(0);
     }
     let mut score = 0i32;
     let mut prev_match: Option<usize> = None;
-    let mut hay_chars = haystack_lower.char_indices().peekable();
+    let mut h_idx = 0usize;
+
+    for &nc in needle_lower {
+        let mut found = None;
+        while h_idx < haystack.len() {
+            if haystack[h_idx].to_ascii_lowercase() == nc {
+                found = Some(h_idx);
+                h_idx += 1;
+                break;
+            }
+            h_idx += 1;
+        }
+        let idx = found?;
+        score += 10;
+        if idx == 0 {
+            score += 15;
+        }
+        if let Some(prev) = prev_match {
+            let step = idx - prev;
+            if step == 1 {
+                score += 12;
+            } else {
+                score -= (step as i32).min(12);
+            }
+        }
+        if idx > 0 && matches!(haystack[idx - 1], b'_' | b'-' | b'.' | b'/' | b' ') {
+            score += 6;
+        }
+        prev_match = Some(idx);
+    }
+    score -= (haystack.len() as i32).min(60) / 3;
+    Some(score)
+}
+
+/// Computes a Unicode-aware fuzzy subsequence match score (`None` if unmatched).
+pub fn fuzzy_score(needle_lower: &str, haystack_lower: &str) -> Option<i32> {
+    if needle_lower.is_ascii() && haystack_lower.is_ascii() {
+        return fuzzy_score_bytes(needle_lower.as_bytes(), haystack_lower.as_bytes());
+    }
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+    let mut hay_chars = haystack_lower.char_indices();
 
     for nc in needle_lower.chars() {
         let mut matched = None;
@@ -99,38 +174,64 @@ pub fn fuzzy_score(needle_lower: &str, haystack_lower: &str) -> Option<i32> {
         if let Some(prev) = prev_match {
             let step = idx.saturating_sub(prev);
             if step == nc.len_utf8() {
-                score += 12; // consecutive bonus
+                score += 12;
             } else {
-                score -= (step as i32).min(12); // penalize wide gaps
+                score -= (step as i32).min(12);
             }
         }
         if let Some(ch_before) = haystack_lower[..idx].chars().next_back() {
             if matches!(ch_before, '_' | '-' | '.' | '/' | ' ') {
-                score += 6; // word boundary bonus
+                score += 6;
             }
         }
         prev_match = Some(idx);
     }
-    // Prefer shorter filenames on ties.
     score -= (haystack_lower.len() as i32).min(60) / 3;
     Some(score)
 }
 
-/// Executes a query against `index` honoring timeout, cancellation, privacy exclusions, and pagination.
+/// Executes a query against `index` (and optional persistent Tantivy `fulltext` index).
 pub fn execute_query(
     index: &FileIndex,
     policy: &SearchPolicy,
     query: &SearchQuery,
     cancel: Option<&CancellationToken>,
 ) -> Result<SearchResult> {
+    execute_query_with_fulltext(index, None, policy, query, cancel)
+}
+
+/// Executes a query, routing `SearchMode::Content` through Tantivy when provided.
+pub fn execute_query_with_fulltext(
+    index: &FileIndex,
+    fulltext: Option<&FullTextIndex>,
+    policy: &SearchPolicy,
+    query: &SearchQuery,
+    cancel: Option<&CancellationToken>,
+) -> Result<SearchResult> {
+    let limit = policy.clamp_limit(query.limit);
+    if query.mode == SearchMode::Content {
+        if let Some(ft) = fulltext {
+            return ft.search(policy, &query.text, query.offset, limit, query.timeout_ms, cancel);
+        }
+    }
+
     let start = Instant::now();
     let deadline = start + Duration::from_millis(query.timeout_ms.max(1));
-    let needle = query.text.to_lowercase();
-    let limit = policy.clamp_limit(query.limit);
-    let mut hits: Vec<SearchHit> = Vec::new();
+    let needle_lower = query.text.to_lowercase();
+    let needle_bytes = needle_lower.as_bytes();
+    let needle_ascii = needle_lower.is_ascii();
+    let (arena, records) = index.raw_slices();
 
-    for (idx, entry) in index.iter().enumerate() {
-        if query.mode == SearchMode::Content || idx & 255 == 0 {
+    // Maintain a bounded top-K window when scanning huge arenas for Filename/Path/Fuzzy.
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut total_matched = 0usize;
+    let keep_max = query.offset.saturating_add(limit).max(1);
+
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.flags & 2 != 0 {
+            continue;
+        }
+        if query.mode == SearchMode::Content || idx & 1023 == 0 {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(SearchError::Cancelled);
             }
@@ -140,78 +241,123 @@ pub fn execute_query(
                 });
             }
         }
-        if !policy.is_within_authorized_roots(&entry.path)
-            || policy.is_excluded(&entry.path)
-            || policy.is_disallowed_network_mount(&entry.path)
+
+        let p_start = rec.path_off as usize;
+        let p_end = p_start + rec.path_len as usize;
+        let Some(path_bytes) = arena.get(p_start..p_end) else {
+            continue;
+        };
+        let n_start = (rec.name_off as usize).min(path_bytes.len());
+        let name_bytes = &path_bytes[n_start..];
+
+        // Fast reject before allocating Path/String!
+        let maybe_score = match query.mode {
+            SearchMode::Filename => {
+                if needle_bytes.is_empty()
+                    || (needle_ascii && contains_ascii_ci(name_bytes, needle_bytes))
+                    || (!needle_ascii
+                        && String::from_utf8_lossy(name_bytes)
+                            .to_lowercase()
+                            .contains(&needle_lower))
+                {
+                    if name_bytes.eq_ignore_ascii_case(needle_bytes) {
+                        Some(200)
+                    } else if name_bytes.len() >= needle_bytes.len()
+                        && name_bytes[..needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+                    {
+                        Some(120)
+                    } else {
+                        Some(60)
+                    }
+                } else {
+                    None
+                }
+            }
+            SearchMode::Path => {
+                if needle_bytes.is_empty()
+                    || (needle_ascii && contains_ascii_ci(path_bytes, needle_bytes))
+                    || (!needle_ascii
+                        && String::from_utf8_lossy(path_bytes)
+                            .to_lowercase()
+                            .contains(&needle_lower))
+                {
+                    Some(50)
+                } else {
+                    None
+                }
+            }
+            SearchMode::Fuzzy => {
+                if needle_ascii && name_bytes.is_ascii() {
+                    fuzzy_score_bytes(needle_bytes, name_bytes)
+                } else {
+                    let name_l = String::from_utf8_lossy(name_bytes).to_lowercase();
+                    fuzzy_score(&needle_lower, &name_l)
+                }
+            }
+            SearchMode::Content => {
+                if rec.is_dir() || rec.size > policy.max_content_bytes as u64 || needle_bytes.is_empty()
+                {
+                    None
+                } else {
+                    Some(100)
+                }
+            }
+        };
+
+        let Some(score) = maybe_score else {
+            continue;
+        };
+
+        let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+        let path = Path::new(path_str);
+        if !policy.is_within_authorized_roots(path)
+            || policy.is_excluded(path)
+            || policy.is_disallowed_network_mount(path)
         {
             continue;
         }
 
-        match query.mode {
-            SearchMode::Filename => {
-                if needle.is_empty() || entry.name_lower.contains(&needle) {
-                    let score = if entry.name_lower == needle {
-                        200
-                    } else if entry.name_lower.starts_with(&needle) {
-                        120
-                    } else {
-                        60
-                    };
-                    hits.push(SearchHit {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        is_dir: entry.is_dir,
-                        size: entry.size,
-                        score,
-                        snippet: None,
-                    });
-                }
+        let snippet = if query.mode == SearchMode::Content {
+            match search_file_content_safe(policy, path, &needle_lower) {
+                Some(s) => Some(s),
+                None => continue,
             }
-            SearchMode::Path => {
-                if needle.is_empty() || entry.path_lower.contains(&needle) {
-                    hits.push(SearchHit {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        is_dir: entry.is_dir,
-                        size: entry.size,
-                        score: 50,
-                        snippet: None,
-                    });
-                }
-            }
-            SearchMode::Fuzzy => {
-                if let Some(score) = fuzzy_score(&needle, &entry.name_lower) {
-                    hits.push(SearchHit {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        is_dir: entry.is_dir,
-                        size: entry.size,
-                        score,
-                        snippet: None,
-                    });
-                }
-            }
-            SearchMode::Content => {
-                if entry.is_dir || entry.size > policy.max_content_bytes as u64 || needle.is_empty()
-                {
-                    continue;
-                }
-                if let Some(snippet) = search_file_content(policy, &entry.path, &needle) {
-                    hits.push(SearchHit {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        is_dir: false,
-                        size: entry.size,
-                        score: 100,
-                        snippet: Some(snippet),
-                    });
-                }
+        } else {
+            None
+        };
+
+        total_matched += 1;
+        // For huge match counts, avoid materializing more than a reasonable top window.
+        if hits.len() < keep_max * 4 {
+            hits.push(SearchHit {
+                path: path.to_path_buf(),
+                name: String::from_utf8_lossy(name_bytes).into_owned(),
+                is_dir: rec.is_dir(),
+                size: rec.size,
+                score,
+                snippet,
+            });
+        } else if let Some((min_pos, min_hit)) = hits
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, h)| h.score)
+        {
+            if score > min_hit.score {
+                hits[min_pos] = SearchHit {
+                    path: path.to_path_buf(),
+                    name: String::from_utf8_lossy(name_bytes).into_owned(),
+                    is_dir: rec.is_dir(),
+                    size: rec.size,
+                    score,
+                    snippet,
+                };
             }
         }
     }
 
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    let total_matched = hits.len();
     let page: Vec<SearchHit> = hits.into_iter().skip(query.offset).take(limit).collect();
     let truncated = query.offset + page.len() < total_matched;
 
@@ -223,30 +369,20 @@ pub fn execute_query(
     })
 }
 
-fn search_file_content(
+fn search_file_content_safe(
     policy: &SearchPolicy,
-    path: &std::path::Path,
+    path: &Path,
     needle_lower: &str,
 ) -> Option<String> {
-    let canon = policy.validate_authorized(path).ok()?;
-    let meta = std::fs::metadata(&canon).ok()?;
-    if !meta.is_file() || meta.len() > policy.max_content_bytes as u64 {
-        return None;
-    }
-    let file = std::fs::File::open(&canon).ok()?;
-    let max_bytes = policy.max_content_bytes;
-    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
-    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    // Skip binary files containing NUL bytes.
-    if buf.contains(&0) {
+    let (_canon, size, buf, _trunc) =
+        read_confined_bytes(policy, path, policy.max_content_bytes).ok()?;
+    if size > policy.max_content_bytes as u64 || buf.contains(&0) {
         return None;
     }
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines() {
         if line.to_lowercase().contains(needle_lower) {
-            let trimmed = line.trim();
-            let snippet = trimmed.chars().take(160).collect::<String>();
-            return Some(snippet);
+            return Some(line.trim().chars().take(160).collect());
         }
     }
     None
@@ -258,7 +394,7 @@ mod tests {
     use ltk_core::PrivacyConfig;
 
     #[test]
-    fn fuzzy_ranks_exact_prefix_and_consecutive_higher() {
+    fn fuzzy_ranks_exact_prefix_and_compact_match_higher() {
         let s1 = fuzzy_score("cfg", "config.toml");
         let s2 = fuzzy_score("cfg", "alpha_c_middle_f_end_g.txt");
         assert!(s1.is_some() && s2.is_some());
@@ -267,7 +403,8 @@ mod tests {
 
     #[test]
     fn content_search_skips_binary_and_respects_size_limit_and_pagination() {
-        let dir = std::env::temp_dir().join(format!("ltk-query-test-{}", std::process::id()));
+        let nonce = ltk_core::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let dir = std::env::temp_dir().join(format!("ltk-query-test-{nonce}"));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         assert!(std::fs::write(dir.join("note1.md"), "hello rustacean world\n").is_ok());
@@ -305,20 +442,10 @@ mod tests {
 
     #[test]
     fn query_respects_cancellation_token() {
-        use ltk_core::module::CancellationSource;
+        use ltk_core::CancellationSource;
         let policy = SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
         let mut idx = FileIndex::new();
-        idx.insert_entry(crate::IndexedEntry {
-            path: PathBuf::from("/tmp/a.txt"),
-            name: "a.txt".to_string(),
-            name_lower: "a.txt".to_string(),
-            path_lower: "/tmp/a.txt".to_string(),
-            size: 1,
-            mtime_secs: 0,
-            is_dir: false,
-            dev: 1,
-            ino: 1,
-        });
+        idx.insert_raw("/tmp/a.txt", false, 1, 0, 1, 1);
         let (src, tok) = CancellationSource::new();
         src.cancel();
         let res = execute_query(

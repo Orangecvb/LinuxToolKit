@@ -13,6 +13,7 @@ clap.workspace = true
 ltk-core.workspace = true
 ltk-ipc.workspace = true
 ltk-platform.workspace = true
+ltk-search.workspace = true
 ltk-ui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

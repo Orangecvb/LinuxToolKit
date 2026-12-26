@@ -1,23 +1,31 @@
-//! CLI and local stdio MCP entry point for LinuxToolKit file search and app launcher.
+//! CLI, XDG launcher, live Tantivy/inotify search, and local stdio MCP entry point.
 
 use clap::{Parser, Subcommand};
-use ltk_core::{PrivacyConfig, RedactingMakeWriter};
+use ltk_core::{AppPaths, PrivacyConfig, RedactingMakeWriter};
 use ltk_search::{
-    execute_query, preview_file, run_stdio_server, scan_desktop_entries, search_desktop_entries,
-    FileIndex, SearchMode, SearchPolicy, SearchQuery,
+    execute_query_with_fulltext, launch_desktop_entry, open_bookmark, preview_file,
+    run_command_item, run_stdio_server, scan_desktop_entries, search_desktop_entries,
+    xdg_application_dirs, BookmarkItem, BookmarkStore, CommandItem, CommandStore, FileIndex,
+    FullTextIndex, LiveSearchService, SearchMode, SearchPolicy, SearchQuery,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Parser)]
-#[command(name = "ltk-search", about = "Local file search, launcher, and stdio MCP server")]
+#[command(name = "ltk-search", about = "Local file search, Tantivy full-text index, launcher, and stdio MCP server")]
 struct Cli {
     /// Authorized root directory (repeatable).
     #[arg(long = "root", global = true)]
     roots: Vec<PathBuf>,
 
-    /// Optional persisted index file path.
+    /// Optional persisted compact index file path.
     #[arg(long, global = true)]
     index_file: Option<PathBuf>,
+
+    /// Optional persistent Tantivy full-text index directory.
+    #[arg(long, global = true)]
+    fulltext_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Cmd,
@@ -25,9 +33,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Scans authorized roots and optionally persists the index atomically.
+    /// Scans authorized roots and persists compact + optional Tantivy indices atomically.
     Index,
-    /// Executes a query across the indexed roots.
+    /// Executes a query across the compact metadata index or persistent Tantivy full-text index.
     Query {
         /// Search text.
         text: String,
@@ -41,7 +49,7 @@ enum Cmd {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
-    /// Lists matching desktop applications (never executes automatically).
+    /// Lists matching XDG desktop applications (deduplicated by desktop ID).
     Apps {
         /// Optional search filter.
         #[arg(default_value = "")]
@@ -50,7 +58,55 @@ enum Cmd {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
-    /// Safely previews a file inside authorized roots.
+    /// Launches an XDG desktop entry by ID (requires `--confirm`).
+    LaunchApp {
+        /// Desktop entry ID.
+        id: String,
+        /// Explicit user authorization flag.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Manages registered commands (`list`, `add`, `remove`, `run`).
+    Commands {
+        /// Action name.
+        action: String,
+        /// Command ID (for add/remove/run).
+        #[arg(long)]
+        id: Option<String>,
+        /// Command title (for add).
+        #[arg(long)]
+        title: Option<String>,
+        /// Executable program (for add).
+        #[arg(long)]
+        program: Option<String>,
+        /// Explicit user authorization flag (for run).
+        #[arg(long)]
+        confirm: bool,
+        /// Store file path override.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Manages quick-launch bookmarks (`list`, `add`, `remove`, `open`).
+    Bookmarks {
+        /// Action name.
+        action: String,
+        /// Bookmark ID (for add/remove/open).
+        #[arg(long)]
+        id: Option<String>,
+        /// Bookmark title (for add).
+        #[arg(long)]
+        title: Option<String>,
+        /// Bookmark URI or path (for add).
+        #[arg(long)]
+        target: Option<String>,
+        /// Explicit user authorization flag (for open).
+        #[arg(long)]
+        confirm: bool,
+        /// Store file path override.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Safely previews a regular file via kernel `openat2`.
     Preview {
         /// Target file path.
         path: PathBuf,
@@ -58,9 +114,13 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         max_bytes: usize,
     },
-    /// Runs local stdio JSON-RPC 2.0 MCP server (no network ports).
-    McpStdio,
-    /// Benchmarks in-memory index footprint and query P50/P95 latency on synthetic entries.
+    /// Runs hardened local stdio JSON-RPC 2.0 MCP server with live `inotify` watcher.
+    McpStdio {
+        /// Disable background `inotify` watching (snapshot mode).
+        #[arg(long)]
+        no_watch: bool,
+    },
+    /// Benchmarks compact in-memory arena index memory & P50/P95 latency.
     BenchIndex {
         /// Number of synthetic entries to populate (e.g. 1000000).
         #[arg(long, default_value_t = 1_000_000)]
@@ -68,12 +128,10 @@ enum Cmd {
     },
 }
 
-fn default_app_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from("/usr/share/applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
-    }
-    dirs
+fn default_state_file(name: &str) -> Result<PathBuf, String> {
+    let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    Ok(paths.state_dir.join(name))
 }
 
 fn load_index(index_file: Option<&PathBuf>, policy: &SearchPolicy) -> Result<FileIndex, String> {
@@ -114,6 +172,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             if let Some(ref path) = cli.index_file {
                 idx.save_atomic(path).map_err(|e| e.to_string())?;
             }
+            if let Some(ref ft_dir) = cli.fulltext_dir {
+                let (ft, _) = FullTextIndex::open_or_recover(ft_dir).map_err(|e| e.to_string())?;
+                let files = idx.regular_file_paths();
+                ft.rebuild_from_paths(&policy, &files, None)
+                    .map_err(|e| e.to_string())?;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
@@ -125,7 +189,6 @@ async fn run(cli: Cli) -> Result<(), String> {
             offset,
             limit,
         } => {
-            let idx = load_index(cli.index_file.as_ref(), &policy)?;
             let parsed_mode = match mode.as_str() {
                 "filename" => SearchMode::Filename,
                 "path" => SearchMode::Path,
@@ -133,8 +196,21 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "content" => SearchMode::Content,
                 other => return Err(format!("invalid search mode: {other}")),
             };
-            let res = execute_query(
+            let idx = load_index(cli.index_file.as_ref(), &policy)?;
+            let ft = if parsed_mode == SearchMode::Content {
+                if let Some(ref dir) = cli.fulltext_dir {
+                    let (ft_idx, _) =
+                        FullTextIndex::open_or_recover(dir).map_err(|e| e.to_string())?;
+                    Some(ft_idx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let res = execute_query_with_fulltext(
                 &idx,
+                ft.as_ref(),
                 &policy,
                 &SearchQuery {
                     text,
@@ -152,12 +228,120 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Cmd::Apps { query, limit } => {
-            let apps = scan_desktop_entries(&default_app_dirs());
+            let apps = scan_desktop_entries(&xdg_application_dirs());
             let matched = search_desktop_entries(&apps, &query, limit);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&matched).map_err(|e| e.to_string())?
             );
+        }
+        Cmd::LaunchApp { id, confirm } => {
+            let apps = scan_desktop_entries(&xdg_application_dirs());
+            let entry = apps
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| format!("unknown desktop entry: {id}"))?;
+            let pid = launch_desktop_entry(entry, confirm).map_err(|e| e.to_string())?;
+            println!("{{\"launched_pid\":{pid}}}");
+        }
+        Cmd::Commands {
+            action,
+            id,
+            title,
+            program,
+            confirm,
+            store,
+        } => {
+            let path = match store {
+                Some(p) => p,
+                None => default_state_file("commands.json")?,
+            };
+            let mut st = CommandStore::load(&path).map_err(|e| e.to_string())?;
+            match action.as_str() {
+                "list" => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+                ),
+                "add" => {
+                    let cid = id.ok_or("missing --id")?;
+                    let ctitle = title.ok_or("missing --title")?;
+                    let cprog = program.ok_or("missing --program")?;
+                    st.upsert(CommandItem {
+                        id: cid,
+                        title: ctitle,
+                        program: cprog,
+                        args: vec![],
+                        requires_confirmation: true,
+                    });
+                    st.save(&path).map_err(|e| e.to_string())?;
+                    println!("{{\"saved\":true}}");
+                }
+                "remove" => {
+                    let cid = id.ok_or("missing --id")?;
+                    st.remove(&cid);
+                    st.save(&path).map_err(|e| e.to_string())?;
+                    println!("{{\"removed\":true}}");
+                }
+                "run" => {
+                    let cid = id.ok_or("missing --id")?;
+                    let item = st
+                        .commands
+                        .get(&cid)
+                        .ok_or_else(|| format!("unknown command: {cid}"))?;
+                    let pid = run_command_item(item, confirm).map_err(|e| e.to_string())?;
+                    println!("{{\"pid\":{pid}}}");
+                }
+                other => return Err(format!("unknown commands action: {other}")),
+            }
+        }
+        Cmd::Bookmarks {
+            action,
+            id,
+            title,
+            target,
+            confirm,
+            store,
+        } => {
+            let path = match store {
+                Some(p) => p,
+                None => default_state_file("bookmarks.json")?,
+            };
+            let mut st = BookmarkStore::load(&path).map_err(|e| e.to_string())?;
+            match action.as_str() {
+                "list" => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+                ),
+                "add" => {
+                    let bid = id.ok_or("missing --id")?;
+                    let btitle = title.ok_or("missing --title")?;
+                    let btarget = target.ok_or("missing --target")?;
+                    st.upsert(BookmarkItem {
+                        id: bid,
+                        title: btitle,
+                        target: btarget,
+                        tags: vec![],
+                    });
+                    st.save(&path).map_err(|e| e.to_string())?;
+                    println!("{{\"saved\":true}}");
+                }
+                "remove" => {
+                    let bid = id.ok_or("missing --id")?;
+                    st.remove(&bid);
+                    st.save(&path).map_err(|e| e.to_string())?;
+                    println!("{{\"removed\":true}}");
+                }
+                "open" => {
+                    let bid = id.ok_or("missing --id")?;
+                    let item = st
+                        .bookmarks
+                        .get(&bid)
+                        .ok_or_else(|| format!("unknown bookmark: {bid}"))?;
+                    let pid = open_bookmark(item, confirm).map_err(|e| e.to_string())?;
+                    println!("{{\"pid\":{pid}}}");
+                }
+                other => return Err(format!("unknown bookmarks action: {other}")),
+            }
         }
         Cmd::Preview { path, max_bytes } => {
             let prev = preview_file(&policy, &path, max_bytes).map_err(|e| e.to_string())?;
@@ -166,12 +350,38 @@ async fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&prev).map_err(|e| e.to_string())?
             );
         }
-        Cmd::McpStdio => {
-            let idx = load_index(cli.index_file.as_ref(), &policy)?;
-            let apps = scan_desktop_entries(&default_app_dirs());
-            run_stdio_server(idx, apps, policy)
+        Cmd::McpStdio { no_watch } => {
+            let apps = Arc::new(scan_desktop_entries(&xdg_application_dirs()));
+            if let (false, Some(idx_file)) = (no_watch, cli.index_file.clone()) {
+                let mut live =
+                    LiveSearchService::start(policy.clone(), idx_file, cli.fulltext_dir.clone())
+                        .map_err(|e| e.to_string())?;
+                let res = run_stdio_server(
+                    Arc::clone(&live.index),
+                    live.fulltext.clone(),
+                    apps,
+                    Arc::new(policy),
+                )
+                .await;
+                live.stop();
+                res.map_err(|e| e.to_string())?;
+            } else {
+                let idx = load_index(cli.index_file.as_ref(), &policy)?;
+                let ft = if let Some(ref dir) = cli.fulltext_dir {
+                    let (f, _) = FullTextIndex::open_or_recover(dir).map_err(|e| e.to_string())?;
+                    Some(Arc::new(f))
+                } else {
+                    None
+                };
+                run_stdio_server(
+                    Arc::new(std::sync::RwLock::new(idx)),
+                    ft,
+                    apps,
+                    Arc::new(policy),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
+            }
         }
         Cmd::BenchIndex { count } => {
             run_bench_index(count)?;
@@ -200,31 +410,23 @@ fn percentile_ms(samples: &mut [u64], pct: usize) -> u64 {
 }
 
 fn run_bench_index(count: usize) -> Result<(), String> {
-    use ltk_search::IndexedEntry;
-    use std::time::Instant;
-
     let bench_root = PathBuf::from("/bench-virtual");
     let policy = SearchPolicy::from_roots(vec![bench_root.clone()], &PrivacyConfig::default());
     let mut idx = FileIndex::new();
+    idx.reserve(0, 0); // compact read-only benchmark skips duplicate HashMap
     let t_build = Instant::now();
     let exts = ["rs", "md", "txt", "toml", "json", "log"];
+    let mut scratch = String::with_capacity(64);
     for i in 0..count {
-        let dir_id = i / 1000;
-        let name = format!("item_{i:07}.{}", exts[i % exts.len()]);
-        let path = bench_root.join(format!("d_{dir_id:04}")).join(&name);
-        let name_lower = name.to_lowercase();
-        let path_lower = path.to_string_lossy().to_lowercase();
-        idx.insert_entry(IndexedEntry {
-            path,
-            name,
-            name_lower,
-            path_lower,
-            size: (i % 65536) as u64,
-            mtime_secs: 1_700_000_000,
-            is_dir: false,
-            dev: 1,
-            ino: i as u64,
-        });
+        scratch.clear();
+        use std::fmt::Write as _;
+        let _ = write!(
+            &mut scratch,
+            "/bench-virtual/d_{:04}/item_{i:07}.{}",
+            i / 1000,
+            exts[i % exts.len()]
+        );
+        idx.push_unchecked_raw(&scratch, false, (i % 65536) as u64, 1_700_000_000, 1, i as u64);
     }
     let build_ms = t_build.elapsed().as_millis() as u64;
     let rss_kb = read_self_mem_kb("Rss:");
@@ -234,13 +436,13 @@ fn run_bench_index(count: usize) -> Result<(), String> {
     let mut path_samples = Vec::with_capacity(10);
     let mut fuzzy_samples = Vec::with_capacity(10);
     for k in 0..10 {
-        let needle = format!("item_00{k}5");
         let t0 = Instant::now();
-        let _ = execute_query(
+        let _ = execute_query_with_fulltext(
             &idx,
+            None,
             &policy,
             &SearchQuery {
-                text: needle.clone(),
+                text: format!("item_00{k}5"),
                 mode: SearchMode::Filename,
                 offset: 0,
                 limit: Some(20),
@@ -252,8 +454,9 @@ fn run_bench_index(count: usize) -> Result<(), String> {
         fn_samples.push(t0.elapsed().as_millis() as u64);
 
         let t1 = Instant::now();
-        let _ = execute_query(
+        let _ = execute_query_with_fulltext(
             &idx,
+            None,
             &policy,
             &SearchQuery {
                 text: format!("d_00{k}"),
@@ -268,8 +471,9 @@ fn run_bench_index(count: usize) -> Result<(), String> {
         path_samples.push(t1.elapsed().as_millis() as u64);
 
         let t2 = Instant::now();
-        let _ = execute_query(
+        let _ = execute_query_with_fulltext(
             &idx,
+            None,
             &policy,
             &SearchQuery {
                 text: format!("it{k}5"),
@@ -285,7 +489,8 @@ fn run_bench_index(count: usize) -> Result<(), String> {
     }
 
     let report = serde_json::json!({
-        "entries": idx.len(),
+        "entries": idx.record_count(),
+        "arena_bytes": idx.arena_bytes(),
         "build_ms": build_ms,
         "rss_kb": rss_kb,
         "pss_kb": pss_kb,
