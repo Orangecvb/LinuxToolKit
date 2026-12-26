@@ -35,7 +35,7 @@ pub fn preview_file(policy: &SearchPolicy, path: &Path, max_bytes: usize) -> Res
         path: canon.clone(),
         source,
     })?;
-    if meta.is_dir() {
+    if !meta.is_file() {
         return Err(SearchError::UnauthorizedPath(canon));
     }
     let cap = max_bytes.clamp(1, policy.max_content_bytes);
@@ -176,10 +176,13 @@ fn handle_tool_call(
                 .unwrap_or_default()
                 .to_string();
             let mode = match args.get("mode").and_then(Value::as_str) {
+                None | Some("filename") => SearchMode::Filename,
                 Some("path") => SearchMode::Path,
                 Some("fuzzy") => SearchMode::Fuzzy,
                 Some("content") => SearchMode::Content,
-                _ => SearchMode::Filename,
+                Some(other) => {
+                    return jsonrpc_error(id, -32602, &format!("invalid search mode: {other}"));
+                }
             };
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args

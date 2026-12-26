@@ -145,9 +145,12 @@ fn strip_field_codes(exec: &str) -> String {
         .join(" ")
 }
 
-/// Scans standard XDG application directories for visible `.desktop` entries.
+/// Scans XDG application directories for visible `.desktop` entries.
+///
+/// Deduplicates by desktop `id`; later directories override earlier ones (so
+/// user `~/.local/share/applications` overrides `/usr/share/applications`).
 pub fn scan_desktop_entries(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-    let mut entries = Vec::new();
+    let mut by_id = std::collections::BTreeMap::new();
     for dir in dirs {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
             continue;
@@ -159,12 +162,13 @@ pub fn scan_desktop_entries(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
                 if let Some(entry) = parse_desktop_entry(&path, &content) {
-                    entries.push(entry);
+                    by_id.insert(entry.id.clone(), entry);
                 }
             }
         }
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut entries: Vec<DesktopEntry> = by_id.into_values().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     entries
 }
 
@@ -228,5 +232,27 @@ Keywords=folder;manager;explore;
             Err(SearchError::ConfirmationRequired(_))
         ));
         assert!(cmd.ensure_authorized(true).is_ok());
+    }
+
+    #[test]
+    fn deduplicates_desktop_entries_with_user_override() {
+        let base = std::env::temp_dir().join(format!("ltk-desk-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys_dir = base.join("sys");
+        let usr_dir = base.join("usr");
+        assert!(std::fs::create_dir_all(&sys_dir).is_ok());
+        assert!(std::fs::create_dir_all(&usr_dir).is_ok());
+
+        let sys_entry = "[Desktop Entry]\nType=Application\nName=Arke System\nExec=arke\n";
+        let usr_entry = "[Desktop Entry]\nType=Application\nName=Arke User\nExec=arke --custom\n";
+        assert!(std::fs::write(sys_dir.join("arke.desktop"), sys_entry).is_ok());
+        assert!(std::fs::write(usr_dir.join("arke.desktop"), usr_entry).is_ok());
+
+        let list = scan_desktop_entries(&[sys_dir, usr_dir]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Arke User");
+        assert_eq!(list[0].exec, "arke --custom");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

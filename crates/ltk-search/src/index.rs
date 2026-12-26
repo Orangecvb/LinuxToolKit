@@ -142,6 +142,11 @@ impl FileIndex {
         self.entries.get(path)
     }
 
+    /// Inserts or replaces an entry directly (used for incremental updates and synthetic benchmarks).
+    pub fn insert_entry(&mut self, entry: IndexedEntry) {
+        self.entries.insert(entry.path.clone(), entry);
+    }
+
     /// Performs a full scan of all authorized roots honoring exclusions, mount boundaries,
     /// symlink-cycle prevention, and cooperative cancellation.
     pub fn scan_roots(
@@ -261,7 +266,7 @@ impl FileIndex {
 
                     if cmeta.is_dir() {
                         stack.push(child_path);
-                    } else {
+                    } else if cmeta.file_type().is_file() {
                         next_entries.insert(
                             child_path.clone(),
                             IndexedEntry::from_path_meta(child_path, &cmeta),
@@ -304,6 +309,9 @@ impl FileIndex {
                     }
                     if let Ok(meta) = std::fs::symlink_metadata(p) {
                         if meta.file_type().is_symlink() && !policy.follow_symlinks {
+                            continue;
+                        }
+                        if !meta.is_dir() && !meta.file_type().is_file() {
                             continue;
                         }
                         self.entries
@@ -411,10 +419,16 @@ impl FileIndex {
         })
     }
 
-    /// Loads the persisted index if valid, otherwise rebuilds atomically from `policy`.
+    /// Loads the persisted index if valid, filters entries against `policy`, or rebuilds atomically.
     pub fn load_or_recover(path: &Path, policy: &SearchPolicy) -> Result<(Self, bool)> {
         if path.exists() {
-            if let Ok(loaded) = Self::load(path) {
+            if let Ok(mut loaded) = Self::load(path) {
+                loaded.entries.retain(|p, _| {
+                    policy.is_within_authorized_roots(p)
+                        && !policy.is_excluded(p)
+                        && !policy.is_disallowed_network_mount(p)
+                });
+                loaded.last_stats.total_entries = loaded.entries.len();
                 return Ok((loaded, false));
             }
         }
@@ -432,7 +446,10 @@ impl FileIndex {
         let mut watcher =
             notify::recommended_watcher(tx).map_err(|e| SearchError::Watcher(e.to_string()))?;
         for root in &policy.authorized_roots {
-            if root.exists() && !policy.is_excluded(root) {
+            if root.exists()
+                && !policy.is_excluded(root)
+                && !policy.is_disallowed_network_mount(root)
+            {
                 watcher
                     .watch(root, RecursiveMode::Recursive)
                     .map_err(|e| SearchError::Watcher(e.to_string()))?;

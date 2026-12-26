@@ -58,7 +58,10 @@ impl SearchPolicy {
         let excluded_dirs = privacy
             .excluded_dirs
             .iter()
-            .map(|p| expand_tilde(p))
+            .map(|p| {
+                let expanded = expand_tilde(p);
+                std::fs::canonicalize(&expanded).unwrap_or(expanded)
+            })
             .collect();
         let network_mounts = detect_network_mounts();
         Self {
@@ -76,6 +79,13 @@ impl SearchPolicy {
     /// Returns `true` if `path` falls inside an excluded sensitive directory.
     pub fn is_excluded(&self, path: &Path) -> bool {
         self.excluded_dirs.iter().any(|ex| path.starts_with(ex))
+    }
+
+    /// Returns `true` if `path` is lexically inside at least one authorized root.
+    pub fn is_within_authorized_roots(&self, path: &Path) -> bool {
+        self.authorized_roots
+            .iter()
+            .any(|root| path.starts_with(root))
     }
 
     /// Returns `true` if `path` lies under a known network mount while disallowed.

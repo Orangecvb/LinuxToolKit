@@ -130,7 +130,7 @@ pub fn execute_query(
     let mut hits: Vec<SearchHit> = Vec::new();
 
     for (idx, entry) in index.iter().enumerate() {
-        if idx & 255 == 0 {
+        if query.mode == SearchMode::Content || idx & 255 == 0 {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(SearchError::Cancelled);
             }
@@ -140,7 +140,10 @@ pub fn execute_query(
                 });
             }
         }
-        if policy.is_excluded(&entry.path) || policy.is_disallowed_network_mount(&entry.path) {
+        if !policy.is_within_authorized_roots(&entry.path)
+            || policy.is_excluded(&entry.path)
+            || policy.is_disallowed_network_mount(&entry.path)
+        {
             continue;
         }
 
@@ -193,9 +196,7 @@ pub fn execute_query(
                 {
                     continue;
                 }
-                if let Some(snippet) =
-                    search_file_content(&entry.path, &needle, policy.max_content_bytes)
-                {
+                if let Some(snippet) = search_file_content(policy, &entry.path, &needle) {
                     hits.push(SearchHit {
                         path: entry.path.clone(),
                         name: entry.name.clone(),
@@ -222,8 +223,18 @@ pub fn execute_query(
     })
 }
 
-fn search_file_content(path: &PathBuf, needle_lower: &str, max_bytes: usize) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+fn search_file_content(
+    policy: &SearchPolicy,
+    path: &std::path::Path,
+    needle_lower: &str,
+) -> Option<String> {
+    let canon = policy.validate_authorized(path).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > policy.max_content_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(&canon).ok()?;
+    let max_bytes = policy.max_content_bytes;
     let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
     file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
     // Skip binary files containing NUL bytes.
@@ -290,5 +301,38 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_respects_cancellation_token() {
+        use ltk_core::module::CancellationSource;
+        let policy = SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
+        let mut idx = FileIndex::new();
+        idx.insert_entry(crate::IndexedEntry {
+            path: PathBuf::from("/tmp/a.txt"),
+            name: "a.txt".to_string(),
+            name_lower: "a.txt".to_string(),
+            path_lower: "/tmp/a.txt".to_string(),
+            size: 1,
+            mtime_secs: 0,
+            is_dir: false,
+            dev: 1,
+            ino: 1,
+        });
+        let (src, tok) = CancellationSource::new();
+        src.cancel();
+        let res = execute_query(
+            &idx,
+            &policy,
+            &SearchQuery {
+                text: "a".to_string(),
+                mode: SearchMode::Filename,
+                offset: 0,
+                limit: Some(10),
+                timeout_ms: 1_000,
+            },
+            Some(&tok),
+        );
+        assert!(matches!(res, Err(SearchError::Cancelled)));
     }
 }

@@ -82,3 +82,49 @@ fn real_stdio_mcp_client_workflow_and_path_traversal_rejection() {
     assert!(status.is_ok_and(|s| s.success()));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn concurrent_stdio_mcp_clients_succeed_without_interference() {
+    let base = std::env::temp_dir().join(format!("ltk-mcp-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("ws");
+    assert!(std::fs::create_dir_all(&root).is_ok());
+    assert!(std::fs::write(root.join("shared.txt"), "concurrent ok").is_ok());
+
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let r = root.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut child = Command::new(bin())
+                .args(["--root", r.to_str().unwrap_or_default(), "mcp-stdio"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut w = child.stdin.take()?;
+            let rd = child.stdout.take()?;
+            let mut reader = BufReader::new(rd);
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/call","params":{{"name":"ltk_search_files","arguments":{{"query":"shared","mode":"filename"}}}}}}"#
+            );
+            writeln!(w, "{req}").ok()?;
+            w.flush().ok()?;
+            let mut resp = String::new();
+            reader.read_line(&mut resp).ok()?;
+            drop(w);
+            let status = child.wait().ok()?;
+            Some((status.success(), resp))
+        }));
+    }
+
+    for h in handles {
+        let out = h.join().ok().flatten();
+        assert!(out.is_some());
+        if let Some((ok, body)) = out {
+            assert!(ok);
+            assert!(body.contains("shared.txt"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
