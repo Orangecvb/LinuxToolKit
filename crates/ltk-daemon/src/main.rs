@@ -1,6 +1,7 @@
 //! Core daemon, real module lifecycle supervisor, hardened IPC server, and CLI control plane.
 
 use clap::{Parser, Subcommand};
+use ltk_clipboard::{ClipboardPolicy, ClipboardRpcRequest, ClipboardService};
 use ltk_core::module::{
     BoxFuture, CancellationToken, Module, ModuleDescriptor, ModuleHealth, ModuleRegistry,
 };
@@ -89,6 +90,8 @@ enum CliCommand {
     Rescan,
     /// Prints structured health status of the live search & full-text index.
     SearchHealth,
+    /// Prints structured health status of the clipboard & text-expansion module.
+    ClipboardHealth,
     /// Spawns an isolated worker process on demand.
     SpawnWorker {
         /// Logical worker name.
@@ -256,11 +259,109 @@ impl Module for LiveSearchModule {
     }
 }
 
+/// Real clipboard history, text-expansion, and encrypted local storage module.
+struct ClipboardModule {
+    state_dir: PathBuf,
+    policy: ClipboardPolicy,
+    service: Arc<StdMutex<Option<ClipboardService>>>,
+}
+
+impl Module for ClipboardModule {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: "clipboard.manager".to_string(),
+            display_name: "Clipboard History & Text Expansion".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            dependencies: vec!["core.health".to_string()],
+            permissions: vec!["clipboard:capability-gated".to_string()],
+            timeout_ms: 10_000,
+        }
+    }
+
+    fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
+        let state_dir = self.state_dir.clone();
+        let policy = self.policy.clone();
+        let slot = Arc::clone(&self.service);
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let svc = ClipboardService::open(&state_dir, policy).map_err(|e| {
+                ltk_core::CoreError::ModuleFailure {
+                    id: "clipboard.manager".to_string(),
+                    action: "start".to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(svc);
+            }
+            Ok(())
+        })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, ltk_core::Result<()>> {
+        let slot = Arc::clone(&self.service);
+        Box::pin(async move {
+            if let Ok(mut guard) = slot.lock() {
+                let _ = guard.take();
+            }
+            Ok(())
+        })
+    }
+
+    fn health(&self) -> BoxFuture<'_, ModuleHealth> {
+        let slot = Arc::clone(&self.service);
+        Box::pin(async move {
+            if let Ok(guard) = slot.lock() {
+                if let Some(ref svc) = *guard {
+                    let h = svc.health_snapshot();
+                    let ok = h.last_error.is_none();
+                    let warn_part = if h.can_monitor {
+                        String::new()
+                    } else {
+                        " monitor=unavailable".to_string()
+                    };
+                    let err_part = h
+                        .last_error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "backend={} active={} recycle={} snippets={} paused={} enc={} lock={}{}{}",
+                        h.backend,
+                        h.active_items,
+                        h.recycle_items,
+                        h.snippet_count,
+                        h.paused,
+                        h.encrypted_at_rest,
+                        h.writer_lock_held,
+                        warn_part,
+                        err_part
+                    );
+                    ModuleHealth { ok, message: msg }
+                } else {
+                    ModuleHealth {
+                        ok: false,
+                        message: "stopped".to_string(),
+                    }
+                }
+            } else {
+                ModuleHealth {
+                    ok: false,
+                    message: "lock_error".to_string(),
+                }
+            }
+        })
+    }
+}
+
 struct DaemonState {
     registry: ModuleRegistry,
     workers: BTreeMap<String, WorkerSupervisor>,
     worker_bin: PathBuf,
     search_service: Arc<StdMutex<Option<LiveSearchService>>>,
+    clipboard_service: Arc<StdMutex<Option<ClipboardService>>>,
     shutdown: Arc<Notify>,
 }
 
@@ -370,6 +471,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         CliCommand::SearchHealth => {
             print_response(send_request(&socket_path, IpcCommand::GetSearchHealth, 5_000).await)
         }
+        CliCommand::ClipboardHealth => {
+            print_response(send_request(&socket_path, IpcCommand::GetClipboardHealth, 5_000).await)
+        }
         CliCommand::SpawnWorker {
             worker_name,
             fail_immediately,
@@ -418,6 +522,9 @@ async fn run_daemon(
 
     let requests_served = Arc::new(AtomicU64::new(0));
     let search_service = Arc::new(StdMutex::new(None));
+    let clipboard_service = Arc::new(StdMutex::new(None));
+    let clipboard_policy =
+        ClipboardPolicy::from_config(&report.config.clipboard, &report.config.privacy);
     let roots: Vec<PathBuf> = report
         .config
         .search
@@ -444,6 +551,13 @@ async fn run_daemon(
         }))
         .map_err(|e| e.to_string())?;
     registry
+        .register(Arc::new(ClipboardModule {
+            state_dir: state_dir.join("clipboard"),
+            policy: clipboard_policy,
+            service: Arc::clone(&clipboard_service),
+        }))
+        .map_err(|e| e.to_string())?;
+    registry
         .validate_dependencies()
         .map_err(|e| e.to_string())?;
 
@@ -464,6 +578,7 @@ async fn run_daemon(
         workers: BTreeMap::new(),
         worker_bin,
         search_service,
+        clipboard_service,
         shutdown: Arc::clone(&shutdown),
     }));
 
@@ -529,6 +644,9 @@ async fn run_daemon(
         if let Some(mut svc) = slot.take() {
             svc.stop();
         }
+    }
+    if let Ok(mut slot) = guard.clipboard_service.lock() {
+        let _ = slot.take();
     }
     drop(guard);
 
@@ -747,6 +865,69 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
                 },
                 Err(message) => Response::Error {
                     code: "health_unavailable".to_string(),
+                    message,
+                },
+            }
+        }
+        IpcCommand::ClipboardCall { request_json } => {
+            let req: ClipboardRpcRequest = match serde_json::from_str(&request_json) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Response::Error {
+                        code: "invalid_request".to_string(),
+                        message: format!("invalid clipboard request JSON: {e}"),
+                    };
+                }
+            };
+            let guard = state.lock().await;
+            let svc_slot = Arc::clone(&guard.clipboard_service);
+            drop(guard);
+            let res = tokio::task::spawn_blocking(move || {
+                if let Ok(slot) = svc_slot.lock() {
+                    if let Some(ref svc) = *slot {
+                        Ok(svc.handle_request(req))
+                    } else {
+                        Err("module 'clipboard.manager' is not running".to_string())
+                    }
+                } else {
+                    Err("clipboard service lock poisoned".to_string())
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("clipboard worker task failed: {e}")));
+            match res {
+                Ok(reply) => Response::ClipboardData {
+                    json: serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string()),
+                },
+                Err(message) => Response::Error {
+                    code: "clipboard_unavailable".to_string(),
+                    message,
+                },
+            }
+        }
+        IpcCommand::GetClipboardHealth => {
+            let guard = state.lock().await;
+            let svc_slot = Arc::clone(&guard.clipboard_service);
+            drop(guard);
+            let res = tokio::task::spawn_blocking(move || {
+                if let Ok(slot) = svc_slot.lock() {
+                    if let Some(ref svc) = *slot {
+                        Ok(svc.health_snapshot())
+                    } else {
+                        Err("module 'clipboard.manager' is not running".to_string())
+                    }
+                } else {
+                    Err("clipboard service lock poisoned".to_string())
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("clipboard health task failed: {e}")));
+            match res {
+                Ok(snap) => Response::ClipboardData {
+                    json: serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+                },
+                Err(message) => Response::Error {
+                    code: "clipboard_health_unavailable".to_string(),
                     message,
                 },
             }

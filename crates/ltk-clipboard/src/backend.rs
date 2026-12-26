@@ -1,0 +1,414 @@
+//! Desktop-capability-aware Linux clipboard backend selection and Wayland global probing.
+
+use crate::error::{ClipboardError, Result};
+use crate::types::BackendKind;
+use ltk_platform::{probe_linux_capabilities, CapabilityState, ClipboardBackend, SessionKind};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SUBPROCESS_OUTPUT: u64 = 4 * 1024 * 1024;
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, QueueHandle};
+
+/// Live probe result describing Wayland/X11/Portal clipboard capabilities.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardBackendProbe {
+    /// Selected backend classification.
+    pub backend_kind: BackendKind,
+    /// Human-readable backend identifier.
+    pub backend_name: String,
+    /// Detected session type (`wayland`, `x11`, `unknown`).
+    pub session_kind: SessionKind,
+    /// Desktop environment string (`XDG_CURRENT_DESKTOP`).
+    pub desktop: Option<String>,
+    /// Whether `zwlr_data_control_manager_v1` is advertised by the Wayland compositor.
+    pub has_wlr_data_control: bool,
+    /// Whether `ext_data_control_manager_v1` is advertised by the Wayland compositor.
+    pub has_ext_data_control: bool,
+    /// Whether `wl-paste` and `wl-copy` helper tools are installed in `PATH`.
+    pub has_wl_clipboard_tools: bool,
+    /// Whether `xclip` is installed in `PATH`.
+    pub has_xclip: bool,
+    /// Whether `xsel` is installed in `PATH`.
+    pub has_xsel: bool,
+    /// Whether `org.freedesktop.portal.Clipboard` is available on the session bus.
+    pub has_portal_clipboard: bool,
+    /// Whether passive background clipboard monitoring is supported without bypassing permissions.
+    pub can_monitor: bool,
+    /// Whether direct daemon-side clipboard read/write is available right now.
+    pub can_direct_io: bool,
+    /// Explicit actionable warning when passive monitoring is unsupported or degraded.
+    pub warning: Option<String>,
+}
+
+struct RegistryProbeState {
+    has_wlr_data_control: bool,
+    has_ext_data_control: bool,
+    probe_ok: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for RegistryProbeState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = event {
+            if interface == "zwlr_data_control_manager_v1" {
+                state.has_wlr_data_control = true;
+            } else if interface == "ext_data_control_manager_v1" {
+                state.has_ext_data_control = true;
+            }
+        }
+    }
+}
+
+/// Probes the live Wayland registry (if `WAYLAND_DISPLAY` is set) for data-control globals.
+fn probe_wayland_data_control() -> (bool, bool, bool) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return (false, false, false);
+    }
+    let Ok(conn) = Connection::connect_to_env() else {
+        return (false, false, false);
+    };
+    let display = conn.display();
+    let mut event_queue = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let _registry = display.get_registry(&qh, ());
+    let mut state = RegistryProbeState {
+        has_wlr_data_control: false,
+        has_ext_data_control: false,
+        probe_ok: true,
+    };
+    if event_queue.roundtrip(&mut state).is_err() {
+        return (false, false, false);
+    }
+    (
+        state.has_wlr_data_control,
+        state.has_ext_data_control,
+        state.probe_ok,
+    )
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        std::fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    })
+}
+
+fn run_with_timeout(prog: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ClipboardError::BackendUnavailable(format!("{prog} spawn failed: {e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+
+    let (stdout_buf, stderr_buf, status) = std::thread::scope(|s| {
+        let out_h = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = stdout_pipe {
+                let _ = p.take(MAX_SUBPROCESS_OUTPUT).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_h = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = stderr_pipe {
+                let _ = p.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        if let (Some(mut w), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+            let _ = w.write_all(bytes);
+            drop(w);
+        }
+
+        let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+        let wait_res = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(ClipboardError::BackendUnavailable(format!(
+                        "{prog} timed out after {}s",
+                        SUBPROCESS_TIMEOUT.as_secs()
+                    )));
+                }
+                Err(e) => {
+                    break Err(ClipboardError::BackendUnavailable(format!(
+                        "{prog} wait failed: {e}"
+                    )));
+                }
+            }
+        };
+
+        let out_b = out_h.join().unwrap_or_default();
+        let err_b = err_h.join().unwrap_or_default();
+        (out_b, err_b, wait_res)
+    });
+
+    let exit = status?;
+    if !exit.success() {
+        let err_txt = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(ClipboardError::BackendUnavailable(if err_txt.is_empty() {
+            format!("{prog} exited with status {exit}")
+        } else {
+            format!("{prog} failed: {err_txt}")
+        }));
+    }
+    Ok(stdout_buf)
+}
+
+/// Probes the live Linux desktop environment and selects the safest honest clipboard backend.
+pub fn probe_clipboard_backend() -> ClipboardBackendProbe {
+    let caps = probe_linux_capabilities();
+    let (has_wlr, has_ext, _wl_ok) = if caps.session_kind == SessionKind::Wayland {
+        probe_wayland_data_control()
+    } else {
+        (false, false, false)
+    };
+    let has_wl_tools = command_in_path("wl-paste") && command_in_path("wl-copy");
+    let has_xclip = command_in_path("xclip");
+    let has_xsel = command_in_path("xsel");
+    let has_portal_clipboard = matches!(caps.portal_clipboard, CapabilityState::Available);
+
+    let (backend_kind, backend_name, can_monitor, can_direct_io, warning) = match caps.session_kind
+    {
+        SessionKind::Wayland => {
+            if (has_wlr || has_ext) && has_wl_tools {
+                (
+                    BackendKind::WlrDataControl,
+                    "wayland-data-control (wl-clipboard)".to_string(),
+                    true,
+                    true,
+                    None,
+                )
+            } else if has_wlr || has_ext {
+                (
+                    BackendKind::ManualOnly,
+                    "wayland-data-control-missing-tools".to_string(),
+                    false,
+                    false,
+                    Some(
+                        "Compositor exposes Wayland data-control, but wl-paste/wl-copy are not installed. \
+                         Passive monitoring is disabled; install wl-clipboard or record items explicitly via CLI/IPC."
+                            .to_string(),
+                    ),
+                )
+            } else if has_portal_clipboard {
+                let desktop = caps.desktop.as_deref().unwrap_or("Wayland compositor");
+                (
+                    BackendKind::PortalSessionRequired,
+                    "xdg-portal-clipboard-session".to_string(),
+                    false,
+                    false,
+                    Some(format!(
+                        "{desktop} does not expose zwlr_data_control_manager_v1 or ext_data_control_manager_v1. \
+                         Passive background clipboard monitoring is unavailable without bypassing compositor security. \
+                         org.freedesktop.portal.Clipboard requires an active user-consented RemoteDesktop/InputCapture session. \
+                         Use explicit record/copy CLI/IPC or focused-window paste."
+                    )),
+                )
+            } else {
+                (
+                    BackendKind::ManualOnly,
+                    "manual-only".to_string(),
+                    false,
+                    false,
+                    Some(
+                        "No Wayland data-control protocol or Clipboard portal is available. \
+                         Passive monitoring is disabled; use explicit CLI/IPC record and query commands."
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        SessionKind::X11 => {
+            if has_xclip {
+                (
+                    BackendKind::X11Selection,
+                    "x11-xclip".to_string(),
+                    true,
+                    true,
+                    None,
+                )
+            } else if has_xsel {
+                (
+                    BackendKind::X11Selection,
+                    "x11-xsel".to_string(),
+                    true,
+                    true,
+                    None,
+                )
+            } else {
+                (
+                    BackendKind::ManualOnly,
+                    "x11-missing-tools".to_string(),
+                    false,
+                    false,
+                    Some(
+                        "X11 session detected, but neither xclip nor xsel is installed. \
+                         Install xclip/xsel for live selection access, or use explicit CLI/IPC recording."
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        SessionKind::Unknown => (
+            BackendKind::ManualOnly,
+            "manual-only".to_string(),
+            false,
+            false,
+            Some(
+                "No graphical Wayland/X11 session detected. Passive clipboard monitoring is unavailable; \
+                 explicit CLI/IPC history and snippet operations remain active."
+                    .to_string(),
+            ),
+        ),
+    };
+
+    ClipboardBackendProbe {
+        backend_kind,
+        backend_name,
+        session_kind: caps.session_kind,
+        desktop: caps.desktop,
+        has_wlr_data_control: has_wlr,
+        has_ext_data_control: has_ext,
+        has_wl_clipboard_tools: has_wl_tools,
+        has_xclip,
+        has_xsel,
+        has_portal_clipboard,
+        can_monitor,
+        can_direct_io,
+        warning,
+    }
+}
+
+/// Active Linux clipboard backend selected from live desktop capability probing.
+#[derive(Debug, Clone)]
+pub struct SelectedClipboardBackend {
+    probe: ClipboardBackendProbe,
+}
+
+impl SelectedClipboardBackend {
+    /// Creates a backend by probing the live session.
+    pub fn auto_detect() -> Self {
+        Self {
+            probe: probe_clipboard_backend(),
+        }
+    }
+
+    /// Creates a backend from an explicit probe snapshot (useful for deterministic unit tests).
+    pub fn from_probe(probe: ClipboardBackendProbe) -> Self {
+        Self { probe }
+    }
+
+    /// Returns the probe snapshot describing active capabilities and warnings.
+    pub fn probe(&self) -> &ClipboardBackendProbe {
+        &self.probe
+    }
+
+    /// Returns the backend classification.
+    pub fn kind(&self) -> BackendKind {
+        self.probe.backend_kind
+    }
+
+    /// Returns the explicit capability warning, if passive monitoring is unavailable.
+    pub fn warning(&self) -> Option<&str> {
+        self.probe.warning.as_deref()
+    }
+
+    /// Reads current UTF-8 text from the desktop clipboard if the active backend permits it.
+    pub fn read_text(&self) -> Result<String> {
+        match self.probe.backend_kind {
+            BackendKind::WlrDataControl => {
+                let bytes = run_with_timeout(
+                    "wl-paste",
+                    &["--no-newline", "--type", "text/plain;charset=utf-8"],
+                    None,
+                )?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            BackendKind::X11Selection => {
+                let (prog, args): (&str, &[&str]) = if self.probe.has_xclip {
+                    ("xclip", &["-selection", "clipboard", "-o"])
+                } else {
+                    ("xsel", &["--clipboard", "--output"])
+                };
+                let bytes = run_with_timeout(prog, args, None)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            BackendKind::PortalSessionRequired | BackendKind::ManualOnly => {
+                Err(ClipboardError::BackendUnavailable(
+                    self.probe
+                        .warning
+                        .clone()
+                        .unwrap_or_else(|| "clipboard backend cannot read passively".to_string()),
+                ))
+            }
+        }
+    }
+
+    /// Writes UTF-8 text to the desktop clipboard if the active backend permits direct writes.
+    pub fn write_text(&self, text: &str) -> Result<()> {
+        let (prog, args): (&str, &[&str]) = match self.probe.backend_kind {
+            BackendKind::WlrDataControl => ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
+            BackendKind::X11Selection if self.probe.has_xclip => {
+                ("xclip", &["-selection", "clipboard", "-i"])
+            }
+            BackendKind::X11Selection => ("xsel", &["--clipboard", "--input"]),
+            BackendKind::PortalSessionRequired | BackendKind::ManualOnly => {
+                return Err(ClipboardError::BackendUnavailable(
+                    self.probe
+                        .warning
+                        .clone()
+                        .unwrap_or_else(|| "clipboard backend cannot write directly".to_string()),
+                ));
+            }
+        };
+
+        let _ = run_with_timeout(prog, args, Some(text.as_bytes()))?;
+        Ok(())
+    }
+}
+
+impl ClipboardBackend for SelectedClipboardBackend {
+    fn name(&self) -> &'static str {
+        match self.probe.backend_kind {
+            BackendKind::WlrDataControl => "wayland-data-control",
+            BackendKind::X11Selection => "x11-selection",
+            BackendKind::PortalSessionRequired => "xdg-portal-clipboard-session",
+            BackendKind::ManualOnly => "manual-only",
+        }
+    }
+
+    fn can_monitor(&self) -> bool {
+        self.probe.can_monitor
+    }
+}

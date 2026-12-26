@@ -304,7 +304,98 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     }
     assert!(mcp.wait().is_ok_and(|s| s.success()));
 
-    // 8. On-demand worker spawn & stop.
+    // 8. Start real `clipboard.manager` module, verify health, IPC record/list via `ltk-clipboard`,
+    //    and verify multi-process writer lock conflict against standalone `ltk-clipboard`.
+    let clip_cli = sibling_bin("ltk-clipboard");
+    assert!(clip_cli.exists(), "expected sibling ltk-clipboard at {}", clip_cli.display());
+    assert!(matches!(
+        send_request(
+            &sock,
+            Command::StartModule {
+                module_id: "clipboard.manager".to_string(),
+            },
+            10_000,
+        )
+        .await,
+        Ok(ResponseEnvelope {
+            response: Response::Ok { .. },
+            ..
+        })
+    ));
+    let clip_health = send_request(&sock, Command::GetClipboardHealth, 3_000).await;
+    assert!(
+        matches!(
+            clip_health,
+            Ok(ResponseEnvelope {
+                response: Response::ClipboardData { ref json },
+                ..
+            }) if json.contains("\"encrypted_at_rest\":true")
+                && json.contains("\"writer_lock_held\":true")
+        ),
+        "expected healthy encrypted clipboard module, got: {clip_health:?}"
+    );
+    let clip_rec = std::process::Command::new(&clip_cli)
+        .args([
+            "--daemon-socket",
+            sock.to_str().unwrap_or_default(),
+            "record-text",
+            "daemon_clipboard_ipc_token",
+            "--source-app",
+            "org.gnome.Terminal",
+        ])
+        .output();
+    assert!(
+        clip_rec
+            .as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("\"recorded\"")),
+        "clipboard record-text via daemon IPC failed: {clip_rec:?}"
+    );
+    let clip_list = std::process::Command::new(&clip_cli)
+        .args([
+            "--daemon-socket",
+            sock.to_str().unwrap_or_default(),
+            "list",
+            "daemon_clipboard_ipc_token",
+        ])
+        .output();
+    assert!(
+        clip_list.as_ref().is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("daemon_clipboard_ipc_token")
+        }),
+        "clipboard list via daemon IPC failed: {clip_list:?}"
+    );
+    let clip_state_dir = rt.join("state").join("clipboard");
+    let clip_conflict = std::process::Command::new(&clip_cli)
+        .args([
+            "--standalone",
+            "--state-dir",
+            clip_state_dir.to_str().unwrap_or_default(),
+            "health",
+        ])
+        .output();
+    assert!(
+        clip_conflict.as_ref().is_ok_and(|o| {
+            !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("lock conflict")
+        }),
+        "standalone ltk-clipboard must fail with lock conflict while daemon owns store: {clip_conflict:?}"
+    );
+    assert!(matches!(
+        send_request(
+            &sock,
+            Command::StopModule {
+                module_id: "clipboard.manager".to_string(),
+            },
+            10_000,
+        )
+        .await,
+        Ok(ResponseEnvelope {
+            response: Response::Ok { .. },
+            ..
+        })
+    ));
+
+    // 9. On-demand worker spawn & stop.
     assert!(matches!(
         send_request(
             &sock,

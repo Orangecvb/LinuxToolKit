@@ -32,6 +32,25 @@ pub fn write_atomic_private(target: &Path, data: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| CoreError::InvalidPath("target path has no parent directory".into()))?;
     ensure_private_dir(parent)?;
+    write_atomic_private_inner(target, parent, data)
+}
+
+/// Atomically writes `data` to `target` using an exclusively created (`O_CREAT|O_EXCL`)
+/// random temp file with mode `0o600`, `fsync`, rename, and parent dir `fsync`.
+///
+/// Unlike [`write_atomic_private`], this helper does **not** alter permissions of
+/// pre-existing parent directories (safe for caller-chosen export paths such as `~/Downloads`).
+pub fn write_atomic_private_file(target: &Path, data: &[u8]) -> Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| CoreError::InvalidPath("target path has no parent directory".into()))?;
+    if !parent.exists() {
+        ensure_private_dir(parent)?;
+    }
+    write_atomic_private_inner(target, parent, data)
+}
+
+fn write_atomic_private_inner(target: &Path, parent: &Path, data: &[u8]) -> Result<()> {
 
     let base_name = target
         .file_name()

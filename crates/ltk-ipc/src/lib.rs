@@ -140,6 +140,13 @@ pub enum Command {
     TriggerRescan,
     /// Returns structured health status for the live search and full-text index.
     GetSearchHealth,
+    /// Executes a clipboard RPC JSON request against `clipboard.manager`.
+    ClipboardCall {
+        /// Serialized `ClipboardRpcRequest` payload.
+        request_json: String,
+    },
+    /// Returns structured health status for `clipboard.manager`.
+    GetClipboardHealth,
     /// Requests graceful daemon shutdown.
     Shutdown,
 }
@@ -186,6 +193,11 @@ pub enum Response {
     },
     /// Raw JSON search result payload from the live index.
     SearchData {
+        /// Serialized JSON result.
+        json: String,
+    },
+    /// Raw JSON clipboard RPC response payload from `clipboard.manager`.
+    ClipboardData {
         /// Serialized JSON result.
         json: String,
     },

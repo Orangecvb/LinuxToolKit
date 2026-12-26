@@ -14,7 +14,8 @@ pub mod single_instance;
 pub mod supervisor;
 
 pub use config::{
-    AppConfig, ConfigStore, GeneralConfig, ModuleConfig, PrivacyConfig, CURRENT_SCHEMA_VERSION,
+    AppConfig, ClipboardConfig, ConfigStore, GeneralConfig, ModuleConfig, PrivacyConfig,
+    CURRENT_SCHEMA_VERSION,
 };
 pub use error::{CoreError, Result};
 pub use module::{
@@ -23,6 +24,6 @@ pub use module::{
 };
 pub use paths::AppPaths;
 pub use redaction::{redact_text, RedactingMakeWriter};
-pub use safe_fs::{random_hex_id, write_atomic_private};
+pub use safe_fs::{random_hex_id, write_atomic_private, write_atomic_private_file};
 pub use single_instance::SingleInstanceLock;
 pub use supervisor::{RestartPolicy, WorkerHandle, WorkerState, WorkerSupervisor};

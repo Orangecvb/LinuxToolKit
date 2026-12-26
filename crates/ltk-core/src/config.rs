@@ -24,6 +24,9 @@ pub struct AppConfig {
     /// File search and live indexing settings.
     #[serde(default)]
     pub search: SearchConfig,
+    /// Clipboard history, text expansion, and encryption settings.
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
     /// Per-module enablement and settings.
     #[serde(default)]
     pub modules: BTreeMap<String, ModuleConfig>,
@@ -36,6 +39,7 @@ impl Default for AppConfig {
             general: GeneralConfig::default(),
             privacy: PrivacyConfig::default(),
             search: SearchConfig::default(),
+            clipboard: ClipboardConfig::default(),
             modules: BTreeMap::new(),
         }
     }
@@ -54,6 +58,66 @@ pub struct SearchConfig {
 
 fn default_true() -> bool {
     true
+}
+
+/// Configuration for the clipboard history and text expansion module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardConfig {
+    /// Maximum active (non-deleted) items stored before evicting oldest non-favorites.
+    #[serde(default = "default_clipboard_max_items")]
+    pub max_items: usize,
+    /// Maximum single item payload size in bytes.
+    #[serde(default = "default_clipboard_max_item_bytes")]
+    pub max_item_bytes: usize,
+    /// Maximum total payload size in bytes across active and recycle-bin items.
+    #[serde(default = "default_clipboard_max_total_bytes")]
+    pub max_total_bytes: usize,
+    /// Retention period for non-favorite active items in days.
+    #[serde(default = "default_clipboard_retention_days")]
+    pub retention_days: u64,
+    /// Retention period for recycle-bin items in days.
+    #[serde(default = "default_clipboard_recycle_days")]
+    pub recycle_retention_days: u64,
+    /// Additional app identifiers excluded from clipboard capture and expansion.
+    #[serde(default)]
+    pub extra_excluded_apps: Vec<String>,
+    /// Whether content flagged as sensitive may be persisted (default false).
+    #[serde(default)]
+    pub store_sensitive: bool,
+    /// Whether persisted clipboard history and snippets are encrypted at rest (default true).
+    #[serde(default = "default_true")]
+    pub encrypted_at_rest: bool,
+}
+
+fn default_clipboard_max_items() -> usize {
+    500
+}
+fn default_clipboard_max_item_bytes() -> usize {
+    4 * 1024 * 1024
+}
+fn default_clipboard_max_total_bytes() -> usize {
+    32 * 1024 * 1024
+}
+fn default_clipboard_retention_days() -> u64 {
+    30
+}
+fn default_clipboard_recycle_days() -> u64 {
+    7
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            max_items: default_clipboard_max_items(),
+            max_item_bytes: default_clipboard_max_item_bytes(),
+            max_total_bytes: default_clipboard_max_total_bytes(),
+            retention_days: default_clipboard_retention_days(),
+            recycle_retention_days: default_clipboard_recycle_days(),
+            extra_excluded_apps: Vec::new(),
+            store_sensitive: false,
+            encrypted_at_rest: true,
+        }
+    }
 }
 
 /// General runtime configuration.

@@ -1,0 +1,962 @@
+//! Unified single-writer `ClipboardService` coordinating persistence, encryption,
+//! privacy guards, history management, snippet expansion, and desktop backend probing.
+
+use crate::backend::{ClipboardBackendProbe, SelectedClipboardBackend};
+use crate::error::{ClipboardError, Result};
+use crate::history::{ClipboardHistory, HistorySnapshot, RecordOutcome};
+use crate::privacy::{PrivacyGuard, SkipReason};
+use crate::security::{
+    load_plaintext_private, quarantine_corrupt_file, save_plaintext_private, KeyProvider,
+    StoreWriterLock,
+};
+use crate::snippets::{ExpansionContext, ExpansionOutcome, Snippet, SnippetEngine};
+use crate::types::{
+    parse_uri_list, unix_now_secs, ClipboardHealth, ClipboardItem, ClipboardPayload,
+    ClipboardPolicy, HistoryQuery, HistorySearchResult,
+};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use ltk_core::write_atomic_private_file;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Filename of the encrypted clipboard state file inside `state_dir`.
+pub const STORE_FILENAME: &str = "clipboard-store.enc.json";
+/// Filename of the plaintext clipboard state file (when encryption is explicitly disabled).
+pub const PLAINTEXT_STORE_FILENAME: &str = "clipboard-store.json";
+/// Filename of the `0o600` symmetric master key.
+pub const KEY_FILENAME: &str = "clipboard.key";
+/// Filename of the exclusive `flock(2)` writer lock.
+pub const LOCK_FILENAME: &str = "clipboard.lock";
+
+/// Combined persisted clipboard + snippet state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    schema_version: u32,
+    paused: bool,
+    excluded_apps: Vec<String>,
+    history: HistorySnapshot,
+    snippets: SnippetEngine,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            paused: false,
+            excluded_apps: Vec::new(),
+            history: HistorySnapshot::default(),
+            snippets: SnippetEngine::new(),
+        }
+    }
+}
+
+struct InnerState {
+    history: ClipboardHistory,
+    snippets: SnippetEngine,
+    last_error: Option<String>,
+}
+
+/// RPC request operations shared between `ltk-daemon` IPC and `ltk-clipboard` CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClipboardRpcRequest {
+    /// Returns live desktop backend capability probe.
+    Probe,
+    /// Returns full structured clipboard health snapshot.
+    Health,
+    /// Records UTF-8 text into clipboard history.
+    RecordText {
+        /// Text content.
+        text: String,
+        /// Optional MIME type.
+        #[serde(default)]
+        mime: Option<String>,
+        /// Optional source app identifier.
+        #[serde(default)]
+        source_app: Option<String>,
+        /// Optional password/secret MIME hint.
+        #[serde(default)]
+        mime_hint: Option<String>,
+    },
+    /// Records bounded base64-encoded image bytes.
+    RecordImage {
+        /// MIME type (e.g. `image/png`).
+        mime: String,
+        /// Base64-encoded raw bytes.
+        data_b64: String,
+        /// Optional width in pixels.
+        #[serde(default)]
+        width: Option<u32>,
+        /// Optional height in pixels.
+        #[serde(default)]
+        height: Option<u32>,
+        /// Optional source app identifier.
+        #[serde(default)]
+        source_app: Option<String>,
+    },
+    /// Records file references from `text/uri-list` or explicit paths.
+    RecordFileRefs {
+        /// Optional raw `text/uri-list` text.
+        #[serde(default)]
+        uri_list: Option<String>,
+        /// Optional explicit file paths.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Optional source app identifier.
+        #[serde(default)]
+        source_app: Option<String>,
+    },
+    /// Captures current text from the live desktop clipboard backend (when permitted).
+    CaptureFromBackend {
+        /// Optional source app identifier.
+        #[serde(default)]
+        source_app: Option<String>,
+    },
+    /// Copies a stored active item's text back to the desktop clipboard backend.
+    CopyBack {
+        /// Item ID.
+        id: u64,
+        /// Explicit opt-in required to copy back an item marked sensitive.
+        #[serde(default)]
+        allow_sensitive: bool,
+    },
+    /// Searches or lists history / recycle-bin entries.
+    Search {
+        /// Query parameters.
+        #[serde(flatten)]
+        query: HistoryQuery,
+    },
+    /// Fetches a single stored item by ID (redacts sensitive items unless `include_sensitive` is true).
+    GetItem {
+        /// Item ID.
+        id: u64,
+        /// Include raw sensitive content when explicitly requested.
+        #[serde(default)]
+        include_sensitive: bool,
+    },
+    /// Marks or unmarks an item as favorite.
+    SetFavorite {
+        /// Item ID.
+        id: u64,
+        /// Favorite state.
+        favorite: bool,
+    },
+    /// Moves an item to the recycle bin.
+    Delete {
+        /// Item ID.
+        id: u64,
+    },
+    /// Restores an item from the recycle bin.
+    Restore {
+        /// Item ID.
+        id: u64,
+    },
+    /// Permanently wipes an item by ID.
+    Purge {
+        /// Item ID.
+        id: u64,
+    },
+    /// Permanently wipes all recycle-bin items.
+    EmptyRecycleBin,
+    /// Clears history (and optionally favorites and rotates encryption key).
+    ClearAll {
+        /// Include favorited items.
+        #[serde(default)]
+        include_favorites: bool,
+        /// Also rotate the at-rest encryption key.
+        #[serde(default)]
+        rotate_key: bool,
+    },
+    /// Pauses clipboard recording and snippet expansion.
+    Pause,
+    /// Resumes clipboard recording and snippet expansion.
+    Resume,
+    /// Adds an app identifier to the exclusion list.
+    ExcludeApp {
+        /// Application ID.
+        app_id: String,
+    },
+    /// Revokes permission for an app: adds to exclusion list and purges all stored items from it.
+    RevokeApp {
+        /// Application ID.
+        app_id: String,
+    },
+    /// Lists excluded app patterns.
+    ListExcludedApps,
+    /// Exports history and snippets to a private `0o600` JSON file.
+    Export {
+        /// Output file path.
+        output_path: PathBuf,
+        /// Whether to include sensitive items (defaults to false).
+        #[serde(default)]
+        include_sensitive: bool,
+        /// Whether to include recycle-bin items.
+        #[serde(default)]
+        include_deleted: bool,
+    },
+    /// Inserts or updates a text-expansion snippet.
+    UpsertSnippet {
+        /// Snippet definition.
+        snippet: Snippet,
+    },
+    /// Removes a snippet by ID.
+    RemoveSnippet {
+        /// Snippet ID.
+        id: String,
+    },
+    /// Lists all snippets.
+    ListSnippets,
+    /// Clears all snippets.
+    ClearSnippets,
+    /// Evaluates text expansion against the input buffer and context.
+    Expand {
+        /// Input buffer ending near the cursor.
+        input: String,
+        /// Evaluation context (target app, password flag, IME preedit flag, confirmation flag).
+        #[serde(default)]
+        context: ExpansionContext,
+    },
+}
+
+/// Structured RPC response emitted by `ClipboardService`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipboardRpcResponse {
+    /// Capability probe snapshot.
+    Probe(ClipboardBackendProbe),
+    /// Health snapshot.
+    Health(ClipboardHealth),
+    /// Item recorded or deduplicated.
+    Recorded(RecordOutcome),
+    /// Capture skipped by privacy guard or pause state.
+    Skipped {
+        /// Blocking reason.
+        reason: SkipReason,
+    },
+    /// Paginated history search result.
+    History(HistorySearchResult),
+    /// Single item payload.
+    Item(ClipboardItem),
+    /// Generic count acknowledgement (deleted/purged/cleared/exported).
+    Count {
+        /// Affected item count.
+        count: usize,
+        /// Human-readable message.
+        message: String,
+    },
+    /// Generic acknowledgement.
+    Ok {
+        /// Human-readable status note.
+        message: String,
+    },
+    /// Configured excluded apps.
+    ExcludedApps {
+        /// Normalized app exclusion list.
+        apps: Vec<String>,
+    },
+    /// Snippet list.
+    Snippets {
+        /// Stored snippets.
+        snippets: Vec<Snippet>,
+    },
+    /// Snippet expansion result.
+    Expansion(ExpansionOutcome),
+    /// Error response.
+    Error {
+        /// Stable error code.
+        code: String,
+        /// Redacted error detail.
+        message: String,
+    },
+}
+
+/// Thread-safe, single-writer clipboard & text-expansion service.
+pub struct ClipboardService {
+    store_path: PathBuf,
+    policy: ClipboardPolicy,
+    privacy: PrivacyGuard,
+    backend: SelectedClipboardBackend,
+    key_provider: Option<RwLock<KeyProvider>>,
+    _writer_lock: StoreWriterLock,
+    inner: Arc<RwLock<InnerState>>,
+}
+
+impl ClipboardService {
+    /// Opens or initializes a clipboard store under `state_dir`, acquiring an exclusive
+    /// `flock(2)` writer lock and decrypting persisted state if encryption is enabled.
+    pub fn open(state_dir: &Path, policy: ClipboardPolicy) -> Result<Self> {
+        Self::open_with_backend(state_dir, policy, SelectedClipboardBackend::auto_detect())
+    }
+
+    /// Opens a store with an explicit backend (intended for deterministic tests).
+    pub fn open_with_backend(
+        state_dir: &Path,
+        policy: ClipboardPolicy,
+        backend: SelectedClipboardBackend,
+    ) -> Result<Self> {
+        ltk_core::paths::ensure_private_dir(state_dir)?;
+        let lock_path = state_dir.join(LOCK_FILENAME);
+        let writer_lock = StoreWriterLock::acquire(&lock_path)?;
+
+        let store_path = if policy.encrypted_at_rest {
+            state_dir.join(STORE_FILENAME)
+        } else {
+            state_dir.join(PLAINTEXT_STORE_FILENAME)
+        };
+
+        let key_provider = if policy.encrypted_at_rest {
+            Some(RwLock::new(KeyProvider::load_or_create(
+                &state_dir.join(KEY_FILENAME),
+            )?))
+        } else {
+            None
+        };
+
+        let privacy = PrivacyGuard::new(policy.excluded_apps.clone(), policy.store_sensitive);
+        let mut last_error: Option<String> = None;
+
+        let loaded_bytes = if let Some(ref kp_lock) = key_provider {
+            let kp = kp_lock
+                .read()
+                .map_err(|_| ClipboardError::LockPoisoned("key_provider".to_string()))?;
+            match kp.load_encrypted(&store_path) {
+                Ok(opt) => opt,
+                Err(ClipboardError::PermissionDenied(msg)) => {
+                    return Err(ClipboardError::PermissionDenied(msg));
+                }
+                Err(err @ ClipboardError::Io { .. }) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    let msg = format!("encrypted store load failed, quarantining: {err}");
+                    tracing::warn!(error = %msg);
+                    if store_path.exists() {
+                        if let Ok(q) = quarantine_corrupt_file(&store_path) {
+                            last_error = Some(format!(
+                                "{msg} (quarantined at {})",
+                                q.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("corrupt")
+                            ));
+                        } else {
+                            last_error = Some(msg);
+                        }
+                    } else {
+                        last_error = Some(msg);
+                    }
+                    None
+                }
+            }
+        } else {
+            match load_plaintext_private(&store_path) {
+                Ok(opt) => opt,
+                Err(ClipboardError::PermissionDenied(msg)) => {
+                    return Err(ClipboardError::PermissionDenied(msg));
+                }
+                Err(err @ ClipboardError::Io { .. }) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    let msg = format!("plaintext store load failed, quarantining: {err}");
+                    tracing::warn!(error = %msg);
+                    if store_path.exists() {
+                        if let Ok(q) = quarantine_corrupt_file(&store_path) {
+                            last_error = Some(format!(
+                                "{msg} (quarantined at {})",
+                                q.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("corrupt")
+                            ));
+                        } else {
+                            last_error = Some(msg);
+                        }
+                    } else {
+                        last_error = Some(msg);
+                    }
+                    None
+                }
+            }
+        };
+
+        let state = match loaded_bytes {
+            Some(raw) => match serde_json::from_slice::<PersistedState>(&raw) {
+                Ok(ps) => ps,
+                Err(err) => {
+                    let msg = format!("corrupt store JSON, quarantining: {err}");
+                    tracing::warn!(error = %msg);
+                    if store_path.exists() {
+                        let _ = quarantine_corrupt_file(&store_path);
+                    }
+                    last_error = Some(msg);
+                    PersistedState::default()
+                }
+            },
+            None => PersistedState::default(),
+        };
+
+        privacy.set_paused(state.paused);
+        for app in state.excluded_apps {
+            privacy.exclude_app(&app);
+        }
+
+        let mut history = ClipboardHistory::from_snapshot(state.history);
+        history.enforce_limits(&policy, unix_now_secs());
+
+        Ok(Self {
+            store_path,
+            policy,
+            privacy,
+            backend,
+            key_provider,
+            _writer_lock: writer_lock,
+            inner: Arc::new(RwLock::new(InnerState {
+                history,
+                snippets: state.snippets,
+                last_error,
+            })),
+        })
+    }
+
+    /// Serializes the current in-memory state into a zeroizing buffer.
+    fn snapshot_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+        let ps = PersistedState {
+            schema_version: 1,
+            paused: self.privacy.is_paused(),
+            excluded_apps: self.privacy.excluded_apps(),
+            history: guard.history.to_snapshot(),
+            snippets: guard.snippets.clone(),
+        };
+        Ok(Zeroizing::new(serde_json::to_vec(&ps)?))
+    }
+
+    /// Persists current state atomically using ChaCha20-Poly1305 (when enabled) and `0o600` mode.
+    fn persist(&self) -> Result<()> {
+        let payload = self.snapshot_bytes()?;
+        let res = if let Some(ref kp_lock) = self.key_provider {
+            let kp = kp_lock
+                .read()
+                .map_err(|_| ClipboardError::LockPoisoned("key_provider".to_string()))?;
+            kp.save_encrypted(&self.store_path, &payload)
+        } else {
+            save_plaintext_private(&self.store_path, &payload)
+        };
+
+        if let Ok(mut guard) = self.inner.write() {
+            match &res {
+                Ok(()) => guard.last_error = None,
+                Err(e) => guard.last_error = Some(e.to_string()),
+            }
+        }
+        res
+    }
+
+    /// Returns a live health and capability snapshot.
+    pub fn health_snapshot(&self) -> ClipboardHealth {
+        let probe = self.backend.probe();
+        let (active_items, recycle_items, favorites, total_bytes, snippet_count, last_error) =
+            self.inner
+                .read()
+                .map(|g| {
+                    let (a, r, f, b) = g.history.stats();
+                    (a, r, f, b, g.snippets.list().len(), g.last_error.clone())
+                })
+                .unwrap_or((0, 0, 0, 0, 0, Some("state lock poisoned".to_string())));
+
+        let key_backend = self
+            .key_provider
+            .as_ref()
+            .and_then(|kp| kp.read().ok().map(|k| k.backend_label().to_string()))
+            .unwrap_or_else(|| "none".to_string());
+
+        ClipboardHealth {
+            backend: probe.backend_name.clone(),
+            backend_kind: probe.backend_kind,
+            can_monitor: probe.can_monitor,
+            warning: probe.warning.clone(),
+            paused: self.privacy.is_paused(),
+            active_items,
+            recycle_items,
+            favorites,
+            total_bytes,
+            snippet_count,
+            encrypted_at_rest: self.policy.encrypted_at_rest,
+            key_backend,
+            writer_lock_held: true,
+            excluded_apps_count: self.privacy.excluded_apps().len(),
+            last_error,
+        }
+    }
+
+    /// Executes an RPC request and returns a structured RPC response.
+    pub fn handle_request(&self, req: ClipboardRpcRequest) -> ClipboardRpcResponse {
+        match self.handle_request_inner(req) {
+            Ok(resp) => resp,
+            Err(err) => ClipboardRpcResponse::Error {
+                code: error_code(&err).to_string(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn handle_request_inner(&self, req: ClipboardRpcRequest) -> Result<ClipboardRpcResponse> {
+        match req {
+            ClipboardRpcRequest::Probe => {
+                Ok(ClipboardRpcResponse::Probe(self.backend.probe().clone()))
+            }
+            ClipboardRpcRequest::Health => Ok(ClipboardRpcResponse::Health(self.health_snapshot())),
+            ClipboardRpcRequest::RecordText {
+                text,
+                mime,
+                source_app,
+                mime_hint,
+            } => {
+                let payload = ClipboardPayload::Text {
+                    text,
+                    mime: mime.unwrap_or_else(|| "text/plain;charset=utf-8".to_string()),
+                };
+                self.record_payload(payload, source_app, mime_hint)
+            }
+            ClipboardRpcRequest::RecordImage {
+                mime,
+                data_b64,
+                width,
+                height,
+                source_app,
+            } => {
+                let mime_trimmed = mime.trim();
+                if !mime_trimmed.starts_with("image/") || mime_trimmed.len() > 128 {
+                    return Err(ClipboardError::InvalidInput(format!(
+                        "invalid image MIME type: '{mime_trimmed}'"
+                    )));
+                }
+                let max_b64_len = (self.policy.max_item_bytes / 3).saturating_mul(4).saturating_add(4);
+                if data_b64.len() > max_b64_len {
+                    return Err(ClipboardError::CapacityExceeded(format!(
+                        "encoded image size {} exceeds policy limit",
+                        data_b64.len()
+                    )));
+                }
+                let decoded = BASE64
+                    .decode(data_b64.as_bytes())
+                    .map_err(|e| ClipboardError::InvalidInput(format!("invalid image base64: {e}")))?;
+                let byte_len = decoded.len();
+                if byte_len.saturating_add(mime_trimmed.len()) > self.policy.max_item_bytes {
+                    return Err(ClipboardError::CapacityExceeded(format!(
+                        "decoded image size {byte_len} exceeds max_item_bytes {}",
+                        self.policy.max_item_bytes
+                    )));
+                }
+                let payload = ClipboardPayload::Image {
+                    mime: mime_trimmed.to_string(),
+                    width,
+                    height,
+                    data_b64,
+                    byte_len,
+                };
+                self.record_payload(payload, source_app, None)
+            }
+            ClipboardRpcRequest::RecordFileRefs {
+                uri_list,
+                paths,
+                source_app,
+            } => {
+                let (mut parsed_paths, uris) = uri_list
+                    .as_deref()
+                    .map(parse_uri_list)
+                    .unwrap_or_default();
+                for p in paths {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !parsed_paths.iter().any(|e| e == trimmed) {
+                        parsed_paths.push(trimmed.to_string());
+                    }
+                }
+                if parsed_paths.is_empty() && uris.is_empty() {
+                    return Err(ClipboardError::InvalidInput(
+                        "file_refs payload cannot be empty".to_string(),
+                    ));
+                }
+                let payload = ClipboardPayload::FileRefs {
+                    paths: parsed_paths,
+                    uris,
+                };
+                self.record_payload(payload, source_app, None)
+            }
+            ClipboardRpcRequest::CaptureFromBackend { source_app } => {
+                let text = self.backend.read_text()?;
+                let payload = ClipboardPayload::Text {
+                    text,
+                    mime: "text/plain;charset=utf-8".to_string(),
+                };
+                self.record_payload(payload, source_app, None)
+            }
+            ClipboardRpcRequest::CopyBack {
+                id,
+                allow_sensitive,
+            } => {
+                let text = {
+                    let guard = self
+                        .inner
+                        .read()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    let item = guard
+                        .history
+                        .get(id)
+                        .ok_or_else(|| ClipboardError::NotFound(format!("clipboard item {id}")))?;
+                    if item.deleted_at.is_some() {
+                        return Err(ClipboardError::NotFound(format!(
+                            "clipboard item {id} is in the recycle bin; restore it before copying back"
+                        )));
+                    }
+                    if item.is_sensitive && !allow_sensitive {
+                        return Err(ClipboardError::PrivacyBlocked(format!(
+                            "item {id} is marked sensitive; pass allow_sensitive=true to copy back"
+                        )));
+                    }
+                    let raw = match &item.payload {
+                        ClipboardPayload::Text { text, .. } => text.clone(),
+                        ClipboardPayload::FileRefs { paths, uris } => {
+                            if !uris.is_empty() {
+                                uris.join("\n")
+                            } else {
+                                paths.join("\n")
+                            }
+                        }
+                        ClipboardPayload::Image { .. } => {
+                            return Err(ClipboardError::InvalidInput(
+                                "direct text copy-back does not support image payloads".to_string(),
+                            ));
+                        }
+                    };
+                    Zeroizing::new(raw)
+                };
+                self.backend.write_text(&text)?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("copied item {id} back to clipboard"),
+                })
+            }
+            ClipboardRpcRequest::Search { query } => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                Ok(ClipboardRpcResponse::History(guard.history.search(&query)))
+            }
+            ClipboardRpcRequest::GetItem {
+                id,
+                include_sensitive,
+            } => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                let mut item = guard
+                    .history
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| ClipboardError::NotFound(format!("clipboard item {id}")))?;
+                if item.is_sensitive && !include_sensitive {
+                    item.wipe();
+                    item.preview = "[SENSITIVE REDACTED]".to_string();
+                }
+                Ok(ClipboardRpcResponse::Item(item))
+            }
+            ClipboardRpcRequest::SetFavorite { id, favorite } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.set_favorite(id, favorite)?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} favorite={favorite}"),
+                })
+            }
+            ClipboardRpcRequest::Delete { id } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.soft_delete(id, unix_now_secs())?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} moved to recycle bin"),
+                })
+            }
+            ClipboardRpcRequest::Restore { id } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.restore(id, unix_now_secs())?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} restored"),
+                })
+            }
+            ClipboardRpcRequest::Purge { id } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.purge(id)?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} permanently wiped"),
+                })
+            }
+            ClipboardRpcRequest::EmptyRecycleBin => {
+                let count = {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.empty_recycle_bin()
+                };
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Count {
+                    count,
+                    message: format!("emptied {count} item(s) from recycle bin"),
+                })
+            }
+            ClipboardRpcRequest::ClearAll {
+                include_favorites,
+                rotate_key,
+            } => {
+                let count = {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.clear_all(include_favorites)
+                };
+                if rotate_key {
+                    if let Some(ref kp_lock) = self.key_provider {
+                        let payload = self.snapshot_bytes()?;
+                        let mut kp = kp_lock.write().map_err(|_| {
+                            ClipboardError::LockPoisoned("key_provider".to_string())
+                        })?;
+                        let res = kp.rotate_and_save(&self.store_path, &payload);
+                        if let Ok(mut guard) = self.inner.write() {
+                            match &res {
+                                Ok(()) => guard.last_error = None,
+                                Err(e) => guard.last_error = Some(e.to_string()),
+                            }
+                        }
+                        res?;
+                    } else {
+                        self.persist()?;
+                    }
+                } else {
+                    self.persist()?;
+                }
+                Ok(ClipboardRpcResponse::Count {
+                    count,
+                    message: format!("cleared {count} item(s) (rotate_key={rotate_key})"),
+                })
+            }
+            ClipboardRpcRequest::Pause => {
+                self.privacy.set_paused(true);
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: "clipboard recording and expansion paused".to_string(),
+                })
+            }
+            ClipboardRpcRequest::Resume => {
+                self.privacy.set_paused(false);
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: "clipboard recording and expansion resumed".to_string(),
+                })
+            }
+            ClipboardRpcRequest::ExcludeApp { app_id } => {
+                if app_id.trim().is_empty() {
+                    return Err(ClipboardError::InvalidInput(
+                        "app_id cannot be empty".to_string(),
+                    ));
+                }
+                self.privacy.exclude_app(&app_id);
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("excluded app '{app_id}'"),
+                })
+            }
+            ClipboardRpcRequest::RevokeApp { app_id } => {
+                if app_id.trim().is_empty() {
+                    return Err(ClipboardError::InvalidInput(
+                        "app_id cannot be empty".to_string(),
+                    ));
+                }
+                self.privacy.exclude_app(&app_id);
+                let count = {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.purge_by_app(&app_id)
+                };
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Count {
+                    count,
+                    message: format!("revoked '{app_id}' and purged {count} item(s)"),
+                })
+            }
+            ClipboardRpcRequest::ListExcludedApps => Ok(ClipboardRpcResponse::ExcludedApps {
+                apps: self.privacy.excluded_apps(),
+            }),
+            ClipboardRpcRequest::Export {
+                output_path,
+                include_sensitive,
+                include_deleted,
+            } => {
+                let (items, snippets) = {
+                    let guard = self
+                        .inner
+                        .read()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    (
+                        guard
+                            .history
+                            .export_items(include_sensitive, include_deleted),
+                        guard.snippets.list().to_vec(),
+                    )
+                };
+                let count = items.len();
+                let doc = serde_json::json!({
+                    "schema_version": 1,
+                    "exported_at": unix_now_secs(),
+                    "include_sensitive": include_sensitive,
+                    "items": items,
+                    "snippets": snippets,
+                });
+                let mut bytes = serde_json::to_vec_pretty(&doc)?;
+                write_atomic_private_file(&output_path, &bytes)?;
+                bytes.zeroize();
+                Ok(ClipboardRpcResponse::Count {
+                    count,
+                    message: format!("exported {count} item(s) to {}", output_path.display()),
+                })
+            }
+            ClipboardRpcRequest::UpsertSnippet { snippet } => {
+                let id = snippet.id.clone();
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.snippets.upsert(snippet, &self.policy)?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("saved snippet '{id}'"),
+                })
+            }
+            ClipboardRpcRequest::RemoveSnippet { id } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.snippets.remove(&id)?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("removed snippet '{id}'"),
+                })
+            }
+            ClipboardRpcRequest::ListSnippets => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                Ok(ClipboardRpcResponse::Snippets {
+                    snippets: guard.snippets.list().to_vec(),
+                })
+            }
+            ClipboardRpcRequest::ClearSnippets => {
+                let count = {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.snippets.clear()
+                };
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Count {
+                    count,
+                    message: format!("cleared {count} snippet(s)"),
+                })
+            }
+            ClipboardRpcRequest::Expand { input, context } => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                let safe_clip = guard.history.latest_safe_text();
+                let outcome = guard
+                    .snippets
+                    .expand(&input, &context, &self.privacy, safe_clip);
+                Ok(ClipboardRpcResponse::Expansion(outcome))
+            }
+        }
+    }
+
+    fn record_payload(
+        &self,
+        payload: ClipboardPayload,
+        source_app: Option<String>,
+        mime_hint: Option<String>,
+    ) -> Result<ClipboardRpcResponse> {
+        let (skip, is_sensitive) =
+            self.privacy
+                .evaluate_capture(source_app.as_deref(), mime_hint.as_deref(), &payload);
+        if let Some(reason) = skip {
+            return Ok(ClipboardRpcResponse::Skipped { reason });
+        }
+        let outcome = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+            guard
+                .history
+                .record_now(payload, source_app, is_sensitive, &self.policy)?
+        };
+        self.persist()?;
+        Ok(ClipboardRpcResponse::Recorded(outcome))
+    }
+}
+
+fn error_code(err: &ClipboardError) -> &'static str {
+    match err {
+        ClipboardError::Io { .. } => "io_error",
+        ClipboardError::Codec(_) => "codec_error",
+        ClipboardError::LockConflict(_) => "lock_conflict",
+        ClipboardError::BackendUnavailable(_) => "backend_unavailable",
+        ClipboardError::PermissionDenied(_) => "permission_denied",
+        ClipboardError::PrivacyBlocked(_) => "privacy_blocked",
+        ClipboardError::Paused => "paused",
+        ClipboardError::NotFound(_) => "not_found",
+        ClipboardError::CapacityExceeded(_) => "capacity_exceeded",
+        ClipboardError::InvalidInput(_) => "invalid_input",
+        ClipboardError::Regex(_) => "invalid_regex",
+        ClipboardError::Crypto(_) => "crypto_error",
+        ClipboardError::Core(_) => "core_error",
+        ClipboardError::Ipc(_) => "ipc_error",
+        ClipboardError::LockPoisoned(_) => "lock_poisoned",
+    }
+}
