@@ -37,9 +37,21 @@
 | 悬浮与多窗口 | 原生多窗口与弹窗支持 | 支持多窗口与自绘浮层 |
 | 开发头依赖（本机实测） | 编译桌面后端需 `libxkbcommon-dev`、`libfontconfig-dev`、`libfreetype-dev` 等 `-dev` 包 | 同上，且重依赖 GPU/Vulkan 栈 |
 
+## Slint 原生 Wayland 实测数据（GNOME Shell 46.0）
+
+- 版本与特征：`slint 1.19.1`（`backend-winit-wayland`、`renderer-femtovg`、`renderer-software`、`accessibility`）。
+- 必需系统开发头：`libfontconfig-dev`、`libfreetype-dev`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libxcb-xfixes0-dev`、`libxcb-shape0-dev`、`libxcb-randr0-dev`、`libxcb-icccm4-dev`、`libpipewire-0.3-dev`（即使设置 `RUST_FONTCONFIG_DLOPEN=1`，`fontique 0.12.0` 仍直接引用 `fontconfig_sys::Fc*`）。
+- 后端协议确认：两种渲染器均加载 `libwayland-client.so.0.22.0`、`libxkbcommon.so.0.0.0`、`libfontconfig.so.1.12.1`、`libfreetype.so.6.20.1`，通过原生 Wayland 会话运行并可响应 `SIGTERM` 干净退出。
+
+| 渲染后端 | `RSS` | `PSS` | `Private_Dirty` | 加载 GPU/EGL |
+|---|---:|---:|---:|---|
+| `femtovg`（默认 GPU） | `150,780 KiB` | `101,894 KiB` | `87,664 KiB` | 是（`libEGL.so.1`、`/dev/dri/renderD128`） |
+| `winit-software`（纯软渲染） | `49,188 KiB` | `39,697 KiB` | `5,428 KiB` | 否 |
+
 ## 选型结论
 
-- 主 UI 框架：**Slint**（`GPL-3.0-only` 许可完全匹配、内置多窗口与托盘语义、低空闲开销后端可选）。
+- 主 UI 框架：**Slint**（`GPL-3.0-only` 许可完全匹配、内置多窗口与托盘语义、低空闲开销软件渲染后端可用）。
+- 默认轻量面板策略：优先使用 `software` 渲染后端（`Private_Dirty` 约 `5.4 MiB`），高帧率画布/图像标注场景按需切换 `femtovg`。
 - 托盘辅助：`ksni`（`Unlicense`，纯 Rust D-Bus SNI）。
 - Portal 客户端：`ashpd` / `zbus`（`MIT`，纯 Rust D-Bus，无 `libdbus-1-dev` 依赖）。
-- 当前编译边界：`ltk-core`、`ltk-ipc`、`ltk-platform`、`ltk-ui`（抽象层）、`ltk-worker`、`ltk-daemon` 均可在不安装额外系统 `-dev` 包的情况下构建运行；GUI 渲染端需具备 `libxkbcommon-dev`、`libfontconfig-dev`、`libfreetype-dev` 等开发头文件后启用独立 `slint` 后端验证真实窗口、IME 与多屏表现。
+- 交互待验项：`fcitx5` 中文候选框定位、双屏 `HDMI-1 (1x)` / `eDP-1 (2x)` 跨屏缩放拖拽、系统托盘菜单与浮层表现须在真实桌面会话中人工确认。
