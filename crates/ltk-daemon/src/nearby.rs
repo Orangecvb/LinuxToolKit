@@ -2,8 +2,8 @@
 
 use clap::{Subcommand, ValueEnum};
 use ltk_core::{
-    AppPaths, CancellationSource, CancellationToken, ConfigStore, KeepNetworkAuthorization,
-    SingleInstanceLock,
+    write_atomic_private, AppPaths, CancellationSource, CancellationToken, ConfigStore,
+    KeepNetworkAuthorization, SingleInstanceLock,
 };
 use ltk_nearby::{
     enabled_vendor_set, scan_mta_peers, AdvMode, HotspotBand, JournalStore, NearbyService,
@@ -286,6 +286,27 @@ fn is_valid_uuid(value: &str) -> bool {
         })
 }
 
+/// Recovers any unfinished NetworkManager transaction left by an interrupted session before a new
+/// session starts. Returns an error if resources could not be released safely.
+fn recover_pending_network(state_dir: &std::path::Path) -> Result<(), String> {
+    let store = JournalStore::new(state_dir);
+    let mut exec = NmRollbackExec;
+    let result = store
+        .rollback_idempotent(&mut exec)
+        .map_err(|e| e.to_string())?;
+    if let Some(journal) = result {
+        if matches!(journal.state, ltk_nearby::TxState::NeedsManualRecovery) {
+            return Err(format!(
+                "unfinished nearby network transaction could not be recovered: {}",
+                journal
+                    .note
+                    .unwrap_or_else(|| "manual recovery required".into())
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl NetworkRollbackExecutor for NmRollbackExec {
     fn remove_owned(&mut self, resource: &OwnedResource) -> ltk_nearby::Result<()> {
         let Some(uuid) = resource.uuid.as_deref() else {
@@ -345,6 +366,29 @@ pub(crate) struct SendRequest<'a> {
     pub hotspot_band: HotspotBand,
     pub cancel: &'a CancellationToken,
     pub progress: Option<Arc<AtomicU64>>,
+    /// Whether the user previously chose "remember" authorisation for the keep-network helper.
+    pub remember_auth: bool,
+}
+
+fn remember_rule_marker(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("nearby").join("polkit_rule_v2")
+}
+
+fn mark_remember_rule_installed(state_dir: &std::path::Path) -> Result<(), String> {
+    let path = remember_rule_marker(state_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_atomic_private(&path, b"v2\n").map_err(|e| e.to_string())
+}
+
+fn clear_remember_rule_marker(state_dir: &std::path::Path) {
+    let path = remember_rule_marker(state_dir);
+    if let Err(err) = std::fs::remove_file(&path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %err, "failed to clear remembered polkit rule marker");
+        }
+    }
 }
 
 pub(crate) async fn send_files(
@@ -355,6 +399,7 @@ pub(crate) async fn send_files(
 ) -> Result<(), String> {
     let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
         .map_err(|error| error.to_string())?;
+    recover_pending_network(state_dir)?;
     let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
     let mut go = ltk_nearby::create_p2p_go_session_with_band(
         NetworkSessionOptions {
@@ -458,8 +503,8 @@ async fn send_over_link(
     .map_err(|e| e.to_string())
 }
 
-const KEEP_NETWORK_START_TIMEOUT: Duration = Duration::from_secs(30);
-const KEEP_NETWORK_STOP_TIMEOUT: Duration = Duration::from_secs(25);
+const KEEP_NETWORK_START_TIMEOUT: Duration = Duration::from_secs(180);
+const KEEP_NETWORK_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Sends through an independent Wi-Fi Direct group owner created by the privileged helper
 /// (`ltk-nearby-helper` via `pkexec`), leaving the current Wi-Fi connection untouched.
@@ -471,9 +516,30 @@ pub(crate) async fn send_files_keep_network(
 ) -> Result<(), String> {
     let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
         .map_err(|error| error.to_string())?;
+    recover_pending_network(state_dir)?;
     let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
-    let (helper, group) =
-        KeepNetHelper::spawn(request.hotspot_band.frequency_mhz(), request.cancel).await?;
+    let (helper, group) = KeepNetHelper::spawn(
+        request.hotspot_band.frequency_mhz(),
+        request.cancel,
+        &session_id,
+    )
+    .await?;
+    if request.remember_auth && !group.polkit_rule_current {
+        // The helper ran (after an explicit pkexec prompt) but the per-user rule is missing or
+        // stale (e.g. removed by an administrator or an interrupted upgrade). Repair it once so
+        // the remembered preference becomes passwordless again.
+        let repair = match run_privileged_helper_action("install-polkit-rule").await {
+            Ok(()) => mark_remember_rule_installed(state_dir),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = repair {
+            let cleanup = helper.shutdown().await;
+            return Err(match cleanup {
+                Ok(()) => err,
+                Err(cleanup_err) => format!("{err}; helper teardown error: {cleanup_err}"),
+            });
+        }
+    }
     event(serde_json::json!({
         "event": "p2p_go_ready",
         "interface": group.group_ifname,
@@ -512,6 +578,7 @@ impl KeepNetHelper {
     async fn spawn(
         frequency_mhz: u32,
         cancel: &CancellationToken,
+        session_id: &str,
     ) -> Result<(Self, PreparedP2pGroup), String> {
         use tokio::io::AsyncBufReadExt;
 
@@ -527,6 +594,8 @@ impl KeepNetHelper {
             .arg("keep-network")
             .arg("--frequency-mhz")
             .arg(frequency_mhz.to_string())
+            .arg("--session-id")
+            .arg(session_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -559,8 +628,9 @@ impl KeepNetHelper {
             let mut detail = String::new();
             if let Some(mut pipe) = stderr.take() {
                 use tokio::io::AsyncReadExt;
-                let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read_to_string(&mut detail))
-                    .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), pipe.read_to_string(&mut detail))
+                        .await;
             }
             let detail = detail.trim();
             return Err(if detail.is_empty() {
@@ -612,57 +682,58 @@ fn effective_uid_is_root() -> bool {
         == Some(0)
 }
 
+/// Resolves the trusted installed transfer helper. Development/testing builds must install the
+/// helper to `/usr/bin` (root-owned, non-user-writable); user-writable build paths are never
+/// passed to `pkexec`, and environment overrides are not honoured.
 fn helper_binary_path() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("LTK_NEARBY_HELPER") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "LTK_NEARBY_HELPER does not point to a file: {}",
-            path.display()
-        ));
+    let installed = PathBuf::from("/usr/bin/ltk-nearby-helper");
+    if is_regular_file_nofollow(&installed) {
+        return Ok(installed);
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate the current executable: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "current executable has no directory".to_string())?;
-    let candidate = dir.join("ltk-nearby-helper");
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(format!(
-            "privileged helper not found next to ltk-daemon: {}",
-            candidate.display()
-        ))
+    Err("privileged helper /usr/bin/ltk-nearby-helper is not installed as a regular file; install the LinuxToolKit package".into())
+}
+
+/// Resolves the administrative helper (rule install/removal always requires administrator auth).
+fn admin_binary_path() -> Result<PathBuf, String> {
+    let installed = PathBuf::from("/usr/bin/ltk-nearby-admin");
+    if is_regular_file_nofollow(&installed) {
+        return Ok(installed);
     }
+    Err("privileged helper /usr/bin/ltk-nearby-admin is not installed as a regular file; install the LinuxToolKit package".into())
+}
+
+fn is_regular_file_nofollow(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 /// Runs a one-shot administrative helper action (`install-polkit-rule` / `remove-polkit-rule`).
+/// This always uses `ltk-nearby-admin`, which is never covered by the remembered transfer rule,
+/// so managing authorisation retains an explicit administrator authentication prompt.
 async fn run_privileged_helper_action(action: &str) -> Result<(), String> {
-    let helper_path = helper_binary_path()?;
+    let admin_path = admin_binary_path()?;
     let mut command = if effective_uid_is_root() {
-        tokio::process::Command::new(&helper_path)
+        tokio::process::Command::new(&admin_path)
     } else {
         let mut command = tokio::process::Command::new("/usr/bin/pkexec");
-        command.arg(&helper_path);
+        command.arg(&admin_path);
         command
     };
-    let output = command
-        .arg(action)
-        .output()
+    command.arg(action).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(300), command.output())
         .await
-        .map_err(|e| format!("failed to start ltk-nearby-helper: {e}"))?;
+        .map_err(|_| "timed out waiting for administrator authorisation".to_string())?
+        .map_err(|e| format!("failed to start ltk-nearby-admin: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let message = stderr.trim();
     Err(if message.is_empty() {
-        format!("ltk-nearby-helper {action} failed with {}", output.status)
+        format!("ltk-nearby-admin {action} failed with {}", output.status)
     } else {
-        format!("ltk-nearby-helper {action} failed: {message}")
+        format!("ltk-nearby-admin {action} failed: {message}")
     })
 }
 
@@ -676,6 +747,9 @@ struct PreparedP2pGroup {
     /// Optional kernel interface name of the group owner (reported by `ltk-nearby-helper`).
     #[serde(default)]
     group_ifname: Option<String>,
+    /// Whether the current caller's per-user polkit rule is present and current-safe.
+    #[serde(default)]
+    polkit_rule_current: bool,
 }
 
 impl PreparedP2pGroup {
@@ -859,6 +933,7 @@ pub(crate) async fn dispatch(
             let mut cancel = interrupt.cancel.clone();
             let _lock = SingleInstanceLock::acquire(paths.state_dir.join("nearby/network.lock"))
                 .map_err(|err| err.to_string())?;
+            recover_pending_network(&paths.state_dir)?;
             let dest = expand_home(&cfg.nearby.download_dir);
             std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
             let display_name = name.unwrap_or_else(|| cfg.nearby.device_name.clone());
@@ -1021,6 +1096,8 @@ pub(crate) async fn dispatch(
                         hotspot_band: hotspot_band.into(),
                         cancel: &cancel,
                         progress: None,
+                        remember_auth: cfg.nearby.keep_network_auth
+                            == KeepNetworkAuthorization::Remember,
                     },
                     |event| println!("{event}"),
                 )
@@ -1038,6 +1115,7 @@ pub(crate) async fn dispatch(
                         hotspot_band: hotspot_band.into(),
                         cancel: &cancel,
                         progress: None,
+                        remember_auth: false,
                     },
                     |event| println!("{event}"),
                 )
@@ -1067,6 +1145,7 @@ pub(crate) async fn dispatch(
                 hotspot_band: HotspotBand::default(),
                 cancel: &interrupt.cancel,
                 progress: None,
+                remember_auth: false,
             };
             send_over_link(
                 &session,
@@ -1144,15 +1223,23 @@ pub(crate) async fn dispatch(
             match target {
                 KeepNetworkAuthorization::Remember => {
                     run_privileged_helper_action("install-polkit-rule").await?;
-                }
-                KeepNetworkAuthorization::Prompt => {
-                    if cfg.nearby.keep_network_auth == KeepNetworkAuthorization::Remember {
-                        run_privileged_helper_action("remove-polkit-rule").await?;
+                    mark_remember_rule_installed(&paths.state_dir)?;
+                    cfg.nearby.keep_network_auth = target;
+                    if let Err(err) = store.save(&cfg) {
+                        clear_remember_rule_marker(&paths.state_dir);
+                        let _ = run_privileged_helper_action("remove-polkit-rule").await;
+                        return Err(format!("cannot persist keep_network_auth setting: {err}"));
                     }
                 }
+                KeepNetworkAuthorization::Prompt => {
+                    // Always attempt removal: an older shared rule may still be active even when
+                    // the local configuration already says "prompt".
+                    run_privileged_helper_action("remove-polkit-rule").await?;
+                    clear_remember_rule_marker(&paths.state_dir);
+                    cfg.nearby.keep_network_auth = target;
+                    store.save(&cfg).map_err(|e| e.to_string())?;
+                }
             }
-            cfg.nearby.keep_network_auth = target;
-            store.save(&cfg).map_err(|e| e.to_string())?;
             println!("{}", serde_json::json!({ "keep_network_auth": target }));
             Ok(())
         }
@@ -1202,6 +1289,16 @@ pub(crate) async fn dispatch(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
             );
+            if let Some(journal) = result {
+                if matches!(journal.state, ltk_nearby::TxState::NeedsManualRecovery) {
+                    return Err(format!(
+                        "nearby network recovery incomplete: {}",
+                        journal
+                            .note
+                            .unwrap_or_else(|| "manual recovery required".into())
+                    ));
+                }
+            }
             Ok(())
         }
         Command::InstallNautilusScript { daemon_bin } => {

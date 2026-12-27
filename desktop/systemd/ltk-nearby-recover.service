@@ -1,0 +1,12 @@
+[Unit]
+Description=LinuxToolKit nearby helper stale-session recovery
+Documentation=file:///usr/share/doc/linuxtoolkit/architecture.md
+After=dbus.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ltk-nearby-helper recover
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

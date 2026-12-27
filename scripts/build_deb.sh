@@ -9,40 +9,99 @@ if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([~+-][0-9A-Za-z.
   echo "invalid package version: $VERSION" >&2
   exit 1
 fi
-ARCH="amd64"
+if [ -z "$OUT_DIR" ] || [ "$OUT_DIR" = "/" ]; then
+  echo "refusing unsafe output directory: '$OUT_DIR'" >&2
+  exit 1
+fi
+ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
+if ! printf '%s' "$ARCH" | grep -Eq '^[a-z0-9][a-z0-9-]*$'; then
+  echo "cannot determine Debian architecture" >&2
+  exit 1
+fi
 PKG_NAME="linuxtoolkit"
-STAGE="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}"
-DEB_FILE="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"
+DEB_NAME="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper; do
-  if [ ! -x "$bin" ]; then
-    echo "missing release binary: $bin (run cargo build --workspace --release --offline first)" >&2
+for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin; do
+  if [ ! -f "$bin" ] || [ ! -x "$bin" ] || [ -L "$bin" ]; then
+    echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline first)" >&2
+    exit 1
+  fi
+done
+for required in LICENSE README.md docs/architecture.md \
+  desktop/polkit/50-linuxtoolkit-nearby-helper.rules \
+  desktop/systemd/ltk-nearby-recover.service \
+  desktop/systemd/ltk-nearby-recover.timer \
+  desktop/gnome/linuxtoolkit@linuxtoolkit.local/metadata.json; do
+  if [ ! -f "$required" ]; then
+    echo "missing packaging input: $required" >&2
     exit 1
   fi
 done
 
-rm -rf "$STAGE" "$DEB_FILE"
+mkdir -p -- "$OUT_DIR"
+OUT_DIR_REAL="$(realpath -m -- "$OUT_DIR")"
+if [ "$OUT_DIR_REAL" = "/" ] || [ ! -d "$OUT_DIR_REAL" ]; then
+  echo "invalid output directory: $OUT_DIR_REAL" >&2
+  exit 1
+fi
+DEB_FILE="${OUT_DIR_REAL}/${DEB_NAME}"
+if [ -L "$DEB_FILE" ] || [ -L "${DEB_FILE}.sha256" ]; then
+  echo "refusing symlinked package output: $DEB_FILE" >&2
+  exit 1
+fi
+
+# Serialise concurrent builds targeting the same output directory.
+LOCK_FILE="${OUT_DIR_REAL}/.ltk-build.lock"
+if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+  echo "refusing unsafe build lock path: $LOCK_FILE" >&2
+  exit 1
+fi
+exec 9>"$LOCK_FILE"
+if ! flock -w 120 9; then
+  echo "timed out waiting for another package build in $OUT_DIR_REAL" >&2
+  exit 1
+fi
+
+# Unique private staging dir and temporary outputs per invocation: concurrent builds cannot
+# collide or clean each other, and the .deb is written outside the staging tree.
+STAGE="$(mktemp -d "${OUT_DIR_REAL}/.${PKG_NAME}-stage.XXXXXX")"
+chmod 0755 "$STAGE"
+TMP_DEB=""
+TMP_SHA=""
+cleanup() {
+  if [ -n "${STAGE:-}" ]; then rm -rf -- "${STAGE:?}"; fi
+  if [ -n "${TMP_DEB:-}" ]; then rm -f -- "${TMP_DEB:?}"; fi
+  if [ -n "${TMP_SHA:-}" ]; then rm -f -- "${TMP_SHA:?}"; fi
+}
+trap cleanup EXIT
+TMP_DEB="$(mktemp "${OUT_DIR_REAL}/.${PKG_NAME}-deb.XXXXXX")"
+TMP_SHA="$(mktemp "${OUT_DIR_REAL}/.${PKG_NAME}-sha.XXXXXX")"
+
 mkdir -p \
   "${STAGE}/DEBIAN" \
   "${STAGE}/usr/bin" \
   "${STAGE}/usr/share/doc/${PKG_NAME}" \
-  "${STAGE}/usr/share/${PKG_NAME}/gnome-extension"
+  "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" \
+  "${STAGE}/usr/share/${PKG_NAME}/polkit" \
+  "${STAGE}/usr/lib/systemd/system"
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
 install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
+install -m 0755 target/release/ltk-nearby-admin "${STAGE}/usr/bin/ltk-nearby-admin"
 install -m 0644 LICENSE "${STAGE}/usr/share/doc/${PKG_NAME}/LICENSE"
 install -m 0644 README.md "${STAGE}/usr/share/doc/${PKG_NAME}/README.md"
 install -m 0644 docs/architecture.md "${STAGE}/usr/share/doc/${PKG_NAME}/architecture.md"
-mkdir -p "${STAGE}/usr/share/${PKG_NAME}/polkit"
 install -m 0644 desktop/polkit/50-linuxtoolkit-nearby-helper.rules "${STAGE}/usr/share/${PKG_NAME}/polkit/50-linuxtoolkit-nearby-helper.rules"
-cp -r desktop/gnome/linuxtoolkit@linuxtoolkit.local "${STAGE}/usr/share/${PKG_NAME}/gnome-extension/"
+install -m 0644 desktop/systemd/ltk-nearby-recover.service "${STAGE}/usr/lib/systemd/system/ltk-nearby-recover.service"
+install -m 0644 desktop/systemd/ltk-nearby-recover.timer "${STAGE}/usr/lib/systemd/system/ltk-nearby-recover.timer"
+cp -R desktop/gnome/linuxtoolkit@linuxtoolkit.local "${STAGE}/usr/share/${PKG_NAME}/gnome-extension/"
 find "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" -type d -exec chmod 0755 {} +
 find "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" -type f -exec chmod 0644 {} +
 
 INSTALLED_SIZE=$(du -sk "$STAGE" | awk '{print $1}')
 
-cat > "${STAGE}/DEBIAN/control" <<EOF
+cat > "${STAGE}/DEBIAN/control" <<PKGCTL
 Package: ${PKG_NAME}
 Version: ${VERSION}
 Section: utils
@@ -50,17 +109,80 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.35), network-manager, bluez, pkexec, dnsmasq-base
+Depends: libc6 (>= 2.35), network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd
 Description: Pure-Rust native Linux efficiency toolkit
  Modular Linux-native productivity suite featuring file search, clipboard
  history, screenshot/OCR/translation, media recording, optional GNOME Shell 46
  bridge extension, DAG workflow automation, unified v3 settings, and
  cross-vendor MTA nearby sharing core. Optional GNOME extension is staged under
  /usr/share/linuxtoolkit/gnome-extension and never enabled silently.
-EOF
+PKGCTL
 
-dpkg-deb --root-owner-group --build "$STAGE" "$DEB_FILE"
-(cd "$OUT_DIR" && sha256sum "$(basename "$DEB_FILE")" > "$(basename "$DEB_FILE").sha256")
+cat > "${STAGE}/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now ltk-nearby-recover.timer >/dev/null 2>&1 || true
+  systemctl start --no-block ltk-nearby-recover.service >/dev/null 2>&1 || true
+fi
+exit 0
+POSTINST
+
+cat > "${STAGE}/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ]; then
+  # Verify recovery first so a failure leaves the timer and remembered rules intact.
+  if [ -x /usr/bin/ltk-nearby-helper ]; then
+    if ! /usr/bin/ltk-nearby-helper recover --require-clean >/dev/null 2>&1; then
+      sleep 2
+      if ! /usr/bin/ltk-nearby-helper recover --require-clean >/dev/null 2>&1; then
+        echo "LinuxToolKit: an active nearby keep-network session or unowned P2P resource blocks safe removal; finish the transfer or run 'sudo ltk-nearby-helper recover' first." >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now ltk-nearby-recover.timer >/dev/null 2>&1 || true
+    systemctl stop ltk-nearby-recover.service >/dev/null 2>&1 || true
+  fi
+  if [ -x /usr/bin/ltk-nearby-admin ]; then
+    /usr/bin/ltk-nearby-admin remove-polkit-rule --all >/dev/null 2>&1 || true
+  fi
+fi
+exit 0
+PRERM
+
+cat > "${STAGE}/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  POLICY="/etc/dbus-1/system.d/zz-ltk-nearby-keepnet.conf"
+  if [ -f "$POLICY" ] && [ ! -L "$POLICY" ] &&
+     grep -q 'send_destination="fi.w1.wpa_supplicant1"' "$POLICY" 2>/dev/null &&
+     grep -q 'send_member="RemoveInterface"' "$POLICY" 2>/dev/null; then
+    rm -- "$POLICY" || true
+    if [ -d /run/systemd/system ]; then
+      systemctl reload dbus >/dev/null 2>&1 || true
+    fi
+  fi
+  rmdir /run/ltk-nearby-helper 2>/dev/null || true
+fi
+exit 0
+POSTRM
+
+chmod 0755 "${STAGE}/DEBIAN/postinst" "${STAGE}/DEBIAN/prerm" "${STAGE}/DEBIAN/postrm"
+
+dpkg-deb --root-owner-group --build "$STAGE" "$TMP_DEB" >/dev/null
+chmod 0644 "$TMP_DEB"
+DEB_HASH="$(sha256sum "$TMP_DEB" | awk '{print $1}')"
+printf '%s  %s\n' "$DEB_HASH" "$DEB_NAME" > "$TMP_SHA"
+chmod 0644 "$TMP_SHA"
+mv -f -- "$TMP_DEB" "$DEB_FILE"
+TMP_DEB=""
+mv -f -- "$TMP_SHA" "${DEB_FILE}.sha256"
+TMP_SHA=""
 echo "BUILT: ${DEB_FILE}"
 ls -lh "$DEB_FILE"
 cat "${DEB_FILE}.sha256"

@@ -77,9 +77,30 @@ pub struct NetworkTransactionJournal {
     pub owned_resources: Vec<OwnedResource>,
     /// Last updated RFC 3339 timestamp.
     pub updated_at: String,
+    /// Kernel boot ID at transaction start (prevents rebooting into stale baseline restores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// Real UID that started the transaction (informational ownership record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_uid: Option<u32>,
     /// Diagnostic or recovery failure message (redacted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+fn current_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn current_real_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|uid| uid.parse::<u32>().ok())
 }
 
 /// Trait implemented by real NetworkManager/D-Bus rollback executors and unit-test mocks.
@@ -171,6 +192,8 @@ impl JournalStore {
             baseline,
             owned_resources: Vec::new(),
             updated_at: Utc::now().to_rfc3339(),
+            boot_id: current_boot_id(),
+            caller_uid: current_real_uid(),
             note: None,
         };
         self.save(&journal)?;
@@ -221,18 +244,32 @@ impl JournalStore {
             }
         }
 
-        let baseline_ok = match exec.verify_baseline(&journal.baseline) {
-            Ok(ok) => ok,
-            Err(err) => {
-                errors.push(err.to_string());
-                false
+        let same_boot = journal
+            .boot_id
+            .as_deref()
+            .is_none_or(|recorded| current_boot_id().as_deref() == Some(recorded));
+        let baseline_ok = if same_boot {
+            match exec.verify_baseline(&journal.baseline) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    errors.push(err.to_string());
+                    false
+                }
             }
+        } else {
+            // Across a reboot the old baseline connection may no longer be appropriate; only
+            // remove transaction-owned resources and never activate a stale connection.
+            true
         };
 
         if errors.is_empty() && baseline_ok {
             journal.state = TxState::Restored;
             journal.owned_resources.clear();
-            journal.note = Some("session resources released and baseline verified".into());
+            journal.note = Some(if same_boot {
+                "session resources released and baseline verified".into()
+            } else {
+                "previous-boot session resources released; baseline restore skipped".into()
+            });
         } else {
             journal.state = TxState::NeedsManualRecovery;
             journal.note = Some(if errors.is_empty() {
@@ -255,6 +292,7 @@ mod tests {
     struct FakeExec {
         removed: Vec<String>,
         baseline_ok: bool,
+        baseline_calls: usize,
     }
 
     impl NetworkRollbackExecutor for FakeExec {
@@ -266,6 +304,7 @@ mod tests {
         }
 
         fn verify_baseline(&mut self, _baseline: &NetworkBaseline) -> Result<bool> {
+            self.baseline_calls += 1;
             Ok(self.baseline_ok)
         }
     }
@@ -306,6 +345,7 @@ mod tests {
         let mut exec = FakeExec {
             removed: Vec::new(),
             baseline_ok: true,
+            baseline_calls: 0,
         };
         let done = store.rollback_idempotent(&mut exec)?;
         assert_eq!(done.as_ref().map(|j| j.state), Some(TxState::Restored));
@@ -319,6 +359,52 @@ mod tests {
         assert_eq!(done2.as_ref().map(|j| j.state), Some(TxState::Restored));
         assert_eq!(exec.removed.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn previous_boot_journal_never_restores_stale_baseline() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ltk-nearby-net-boot-{}-{}",
+            std::process::id(),
+            random_hex_id()?
+        ));
+        let store = JournalStore::new(&dir);
+        let mut journal = NetworkTransactionJournal {
+            schema_version: 1,
+            session_id: "old-boot-session".into(),
+            state: TxState::Created,
+            baseline: NetworkBaseline {
+                wifi_interface: Some("wlp0s20f3".into()),
+                active_connection_uuid: Some("f0d04723-06d1-4e9e-9900-4816d3f8f19a".into()),
+                active_connection_path: None,
+                active_connection_name: None,
+                supports_concurrent_p2p: false,
+                had_default_route: true,
+                captured_at: Utc::now().to_rfc3339(),
+            },
+            owned_resources: vec![OwnedResource {
+                kind: "nm_connection".into(),
+                uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+                dbus_path: None,
+            }],
+            updated_at: Utc::now().to_rfc3339(),
+            boot_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            caller_uid: Some(1000),
+            note: None,
+        };
+        store.save(&journal)?;
+        let mut exec = FakeExec {
+            removed: Vec::new(),
+            baseline_ok: false,
+            baseline_calls: 0,
+        };
+        let done = store.rollback_idempotent(&mut exec)?;
+        assert_eq!(done.as_ref().map(|j| j.state), Some(TxState::Restored));
+        assert_eq!(exec.baseline_calls, 0);
+        assert_eq!(exec.removed.len(), 1);
+        journal.state = TxState::Restored;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

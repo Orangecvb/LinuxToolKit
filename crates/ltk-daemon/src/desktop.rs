@@ -58,7 +58,11 @@ fn service_unit_content(exe: &Path) -> Result<String, String> {
     let exe = exe
         .to_str()
         .ok_or_else(|| "executable path is not valid UTF-8".to_string())?;
-    if exe.is_empty() || exe.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+    if exe.is_empty()
+        || exe
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
         return Err("executable path contains characters that are unsafe in a systemd unit".into());
     }
     Ok(format!(

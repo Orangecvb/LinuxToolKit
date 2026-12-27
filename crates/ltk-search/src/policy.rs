@@ -40,7 +40,9 @@ const NETWORK_FS_TYPES: &[&str] = &[
 ];
 
 /// Filesystem types commonly used by removable external storage.
-const REMOVABLE_FS_TYPES: &[&str] = &["vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "iso9660", "udf"];
+const REMOVABLE_FS_TYPES: &[&str] = &[
+    "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "iso9660", "udf",
+];
 
 /// Snapshot of system mount entries used to detect local/removable/network mount transitions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,7 +152,10 @@ impl SearchPolicy {
             hasher.update(e);
         }
 
-        hasher.update([u8::from(self.allow_network_mounts), u8::from(self.follow_symlinks)]);
+        hasher.update([
+            u8::from(self.allow_network_mounts),
+            u8::from(self.follow_symlinks),
+        ]);
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
         for b in digest {
@@ -169,7 +174,10 @@ impl SearchPolicy {
         {
             return RootMountState::NetworkSkipped;
         }
-        if mounts.removable_mounts.iter().any(|mp| root.starts_with(mp))
+        if mounts
+            .removable_mounts
+            .iter()
+            .any(|mp| root.starts_with(mp))
             || root.starts_with("/media")
             || root.starts_with("/run/media")
         {
@@ -299,7 +307,10 @@ pub fn parse_mount_snapshot(raw: &str) -> MountSnapshot {
         }
 
         // Ignore noisy virtual per-container overlay/proc entries when unneeded? Keep real devices + network + removable.
-        if !matches!(fs_type.as_str(), "proc" | "sysfs" | "cgroup2" | "debugfs" | "tracefs" | "securityfs") {
+        if !matches!(
+            fs_type.as_str(),
+            "proc" | "sysfs" | "cgroup2" | "debugfs" | "tracefs" | "securityfs"
+        ) {
             entries.insert((mount_point, source, fs_type));
         }
     }
@@ -360,7 +371,9 @@ mod tests {
         let snap = parse_mount_snapshot(sample);
         assert!(snap.network_mounts.contains(&PathBuf::from("/mnt/my nas")));
         assert!(snap.network_mounts.contains(&PathBuf::from("/media/smb")));
-        assert!(snap.network_mounts.contains(&PathBuf::from("/home/u/cloud")));
+        assert!(snap
+            .network_mounts
+            .contains(&PathBuf::from("/home/u/cloud")));
         assert!(!snap.network_mounts.contains(&PathBuf::from("/")));
         assert!(snap
             .removable_mounts

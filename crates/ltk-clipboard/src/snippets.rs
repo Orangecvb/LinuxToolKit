@@ -260,10 +260,14 @@ impl SnippetEngine {
 
 fn validate_snippet(snippet: &Snippet, policy: &ClipboardPolicy) -> Result<()> {
     if snippet.id.trim().is_empty() {
-        return Err(ClipboardError::InvalidInput("snippet id cannot be empty".to_string()));
+        return Err(ClipboardError::InvalidInput(
+            "snippet id cannot be empty".to_string(),
+        ));
     }
     if snippet.name.trim().is_empty() {
-        return Err(ClipboardError::InvalidInput("snippet name cannot be empty".to_string()));
+        return Err(ClipboardError::InvalidInput(
+            "snippet name cannot be empty".to_string(),
+        ));
     }
     if snippet.template.len() > policy.max_snippet_bytes {
         return Err(ClipboardError::CapacityExceeded(format!(
@@ -381,13 +385,43 @@ fn is_word_boundary(input: &str, start_byte: usize, trigger: &str) -> bool {
 }
 
 fn is_leader_symbol(c: char) -> bool {
-    matches!(c, ';' | ':' | '/' | '\\' | '!' | '@' | '#' | '$' | ',' | '.' | '；' | '：' | '！' | '、' | '。')
+    matches!(
+        c,
+        ';' | ':'
+            | '/'
+            | '\\'
+            | '!'
+            | '@'
+            | '#'
+            | '$'
+            | ','
+            | '.'
+            | '；'
+            | '：'
+            | '！'
+            | '、'
+            | '。'
+    )
 }
 
 fn is_cjk_punctuation(c: char) -> bool {
     matches!(
         c,
-        '，' | '。' | '；' | '：' | '！' | '？' | '、' | '（' | '）' | '【' | '】' | '「' | '」' | '《' | '》' | '　'
+        '，' | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '「'
+            | '」'
+            | '《'
+            | '》'
+            | '　'
     )
 }
 

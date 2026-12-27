@@ -202,10 +202,11 @@ mod tests {
         assert!(std::os::unix::fs::symlink(&base, &sym_dir).is_ok());
         // Named pipe (FIFO) must never hang openat2.
         let fifo = root.join("pipe.fifo");
-        let mkfifo_status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status();
-        assert!(mkfifo_status.is_ok_and(|s| s.success()), "mkfifo must be available");
+        let mkfifo_status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(
+            mkfifo_status.is_ok_and(|s| s.success()),
+            "mkfifo must be available"
+        );
 
         let privacy = PrivacyConfig {
             excluded_dirs: vec![secret.to_string_lossy().to_string()],

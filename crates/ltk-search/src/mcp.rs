@@ -142,9 +142,15 @@ pub fn handle_jsonrpc_line_full(
         ),
         "ping" => jsonrpc_ok(resp_id, json!({})),
         "tools/list" => jsonrpc_ok(resp_id, tools_list_payload()),
-        "tools/call" => {
-            handle_tool_call(resp_id, parsed.get("params"), index, fulltext, apps, policy, cancel)
-        }
+        "tools/call" => handle_tool_call(
+            resp_id,
+            parsed.get("params"),
+            index,
+            fulltext,
+            apps,
+            policy,
+            cancel,
+        ),
         _ => jsonrpc_error(resp_id, -32601, &format!("method not found: {method}")),
     };
     Some(reply)
@@ -312,9 +318,11 @@ fn handle_tool_call(
                     -32003,
                     &format!("unauthorized path rejected: {}", p.display()),
                 ),
-                Err(SearchError::ExcludedPath(p)) => {
-                    jsonrpc_error(id, -32003, &format!("excluded path rejected: {}", p.display()))
-                }
+                Err(SearchError::ExcludedPath(p)) => jsonrpc_error(
+                    id,
+                    -32003,
+                    &format!("excluded path rejected: {}", p.display()),
+                ),
                 Err(err) => jsonrpc_error(id, -32000, &err.to_string()),
             }
         }
@@ -435,8 +443,7 @@ async fn run_stdio_backend(
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(tokio::io::stdin());
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let inflight: Arc<Mutex<HashMap<String, InflightEntry>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let inflight: Arc<Mutex<HashMap<String, InflightEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS));
     let seq_counter = Arc::new(AtomicU64::new(1));
     let mut join_set = tokio::task::JoinSet::new();
@@ -529,7 +536,10 @@ async fn run_stdio_backend(
             );
             drop(map);
 
-            let timeout_ms = parsed_opt.as_ref().map(extract_timeout_ms).unwrap_or(DEFAULT_CALL_TIMEOUT_MS);
+            let timeout_ms = parsed_opt
+                .as_ref()
+                .map(extract_timeout_ms)
+                .unwrap_or(DEFAULT_CALL_TIMEOUT_MS);
             let backend_ref = Arc::clone(&backend_arc);
             let apps_ref = Arc::clone(&apps);
             let pol_ref = Arc::clone(&policy);
@@ -647,9 +657,7 @@ async fn run_stdio_backend(
             entry.cancel.cancel();
         }
     }
-    let drain = async {
-        while join_set.join_next().await.is_some() {}
-    };
+    let drain = async { while join_set.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, drain).await;
     Ok(())
 }
@@ -744,9 +752,11 @@ async fn handle_ipc_request(
                         IpcResponse::Error { message, .. } => jsonrpc_error(id, -32000, &message),
                         _ => jsonrpc_error(id, -32603, "unexpected daemon IPC response"),
                     },
-                    Err(ltk_ipc::IpcError::Timeout { timeout_ms }) => {
-                        jsonrpc_error(id, -32001, &format!("daemon timed out after {timeout_ms}ms"))
-                    }
+                    Err(ltk_ipc::IpcError::Timeout { timeout_ms }) => jsonrpc_error(
+                        id,
+                        -32001,
+                        &format!("daemon timed out after {timeout_ms}ms"),
+                    ),
                     Err(err) => jsonrpc_error(id, -32000, &format!("daemon IPC error: {err}")),
                 });
             }

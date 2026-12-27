@@ -290,9 +290,8 @@ pub fn bind_private_socket(path: &Path) -> Result<UnixListener> {
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
-    chmod(path, Mode::RUSR | Mode::WUSR).map_err(|errno| {
-        IpcError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
-    })?;
+    chmod(path, Mode::RUSR | Mode::WUSR)
+        .map_err(|errno| IpcError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error())))?;
     Ok(listener)
 }
 
@@ -331,9 +330,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             command: Command::Ping,
         };
-        write_frame(&mut client, PROTOCOL_VERSION, &req)
-            .await
-            .ok();
+        write_frame(&mut client, PROTOCOL_VERSION, &req).await.ok();
         let decoded: std::result::Result<RequestEnvelope, IpcError> =
             read_frame(&mut server, PROTOCOL_VERSION).await;
         assert!(decoded.is_ok());
@@ -366,7 +363,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_magic_and_oversized_length() {
         let (mut client, mut server) = duplex(4096);
-        assert!(client.write_all(b"NOPE\x00\x01\x00\x00\x00\x02{}").await.is_ok());
+        assert!(client
+            .write_all(b"NOPE\x00\x01\x00\x00\x00\x02{}")
+            .await
+            .is_ok());
         let res: Result<RequestEnvelope> = read_frame(&mut server, PROTOCOL_VERSION).await;
         assert!(matches!(res, Err(IpcError::InvalidMagic)));
 

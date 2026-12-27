@@ -19,8 +19,8 @@ pub use backup::{
     BackupManifest, DataRemovalMode, DataRemovalPlan, RestoreConflictPolicy, RestoreReport,
 };
 pub use config::{
-    validate_accelerator, AppConfig, ClipboardConfig, ConfigStore, GeneralConfig, ModuleConfig,
-    KeepNetworkAuthorization, NearbyConfig, PrivacyConfig, TrayConfig, TrustedDevice,
+    validate_accelerator, AppConfig, ClipboardConfig, ConfigStore, GeneralConfig,
+    KeepNetworkAuthorization, ModuleConfig, NearbyConfig, PrivacyConfig, TrayConfig, TrustedDevice,
     CURRENT_SCHEMA_VERSION,
 };
 pub use error::{CoreError, Result};

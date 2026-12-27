@@ -8,7 +8,9 @@
 
 use crate::error::{Result, SearchError};
 use crate::fulltext::FullTextIndex;
-use crate::policy::{detect_mount_snapshot, os_path_bytes, path_from_os_bytes, RootMountState, SearchPolicy};
+use crate::policy::{
+    detect_mount_snapshot, os_path_bytes, path_from_os_bytes, RootMountState, SearchPolicy,
+};
 use ltk_core::paths::ensure_private_dir;
 use ltk_core::{random_hex_id, write_atomic_private, CancellationToken};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -554,7 +556,14 @@ impl FileIndex {
                 stats.offline_roots.push(root.clone());
                 continue;
             }
-            Self::scan_subtree_into(&mut next, root, policy, &mut visited_dirs, &mut stats, cancel)?;
+            Self::scan_subtree_into(
+                &mut next,
+                root,
+                policy,
+                &mut visited_dirs,
+                &mut stats,
+                cancel,
+            )?;
         }
 
         stats.total_entries = next.len();
@@ -743,10 +752,7 @@ impl FileIndex {
 
     /// Returns all currently indexed regular file paths (for full-text rebuilds).
     pub fn regular_file_paths(&self) -> Vec<PathBuf> {
-        self.iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| e.path)
-            .collect()
+        self.iter().filter(|e| !e.is_dir).map(|e| e.path).collect()
     }
 
     /// Applies a single `notify` event, recursively scanning newly created/moved-in directories
@@ -1041,7 +1047,11 @@ fn quarantine_file(path: &Path) -> Result<PathBuf> {
         .and_then(|n| n.to_str())
         .unwrap_or("index.json");
     let nonce = random_hex_id().map_err(|e| SearchError::FullText(e.to_string()))?;
-    let dest = parent.join(format!(".{name}.corrupt-{}-{}", now_epoch_secs(), &nonce[..12]));
+    let dest = parent.join(format!(
+        ".{name}.corrupt-{}-{}",
+        now_epoch_secs(),
+        &nonce[..12]
+    ));
     std::fs::rename(path, &dest).map_err(|source| SearchError::Io {
         path: path.to_path_buf(),
         source,
@@ -1171,7 +1181,10 @@ impl LiveSearchService {
                 if policy_changed {
                     let purged = ft.purge_unauthorized(&policy)?;
                     if purged > 0 {
-                        tracing::info!(purged, "purged unauthorized Tantivy docs after policy change");
+                        tracing::info!(
+                            purged,
+                            "purged unauthorized Tantivy docs after policy change"
+                        );
                     }
                 }
                 if !ft_upserts.is_empty() || !ft_removals.is_empty() {
@@ -1207,15 +1220,7 @@ impl LiveSearchService {
             .name("ltk-search-watcher".to_string())
             .spawn(move || {
                 watcher_loop(
-                    watcher,
-                    rx,
-                    bg_stop,
-                    bg_idx,
-                    bg_ft,
-                    bg_health,
-                    bg_policy,
-                    bg_file,
-                    mounts,
+                    watcher, rx, bg_stop, bg_idx, bg_ft, bg_health, bg_policy, bg_file, mounts,
                 );
             })
             .map_err(|e| SearchError::Watcher(format!("spawn watcher thread failed: {e}")))?;
@@ -1234,15 +1239,12 @@ impl LiveSearchService {
 
     /// Returns a snapshot of the current health status.
     pub fn health_snapshot(&self) -> IndexHealthStatus {
-        self.health
-            .read()
-            .map(|h| h.clone())
-            .unwrap_or_else(|_| {
-                let mut h = IndexHealthStatus::new(self.policy.fingerprint());
-                h.state = IndexHealthState::Failed;
-                h.last_error = Some("health lock poisoned".to_string());
-                h
-            })
+        self.health.read().map(|h| h.clone()).unwrap_or_else(|_| {
+            let mut h = IndexHealthStatus::new(self.policy.fingerprint());
+            h.state = IndexHealthState::Failed;
+            h.last_error = Some("health lock poisoned".to_string());
+            h
+        })
     }
 
     /// Triggers an immediate full rescan of authorized roots and syncs both indices to disk.
@@ -1250,7 +1252,13 @@ impl LiveSearchService {
         if let Ok(mut h) = self.health.write() {
             h.state = IndexHealthState::Recovering;
         }
-        let res = perform_rescan(&self.index, &self.fulltext, &self.health, &self.policy, &self.index_file);
+        let res = perform_rescan(
+            &self.index,
+            &self.fulltext,
+            &self.health,
+            &self.policy,
+            &self.index_file,
+        );
         match res {
             Ok(stats) => Ok(stats),
             Err(err) => {
@@ -1354,7 +1362,8 @@ fn watcher_loop(
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "inotify watcher error; triggering rescan");
-                if let Err(rerr) = perform_rescan(&index, &fulltext, &health, &policy, &index_file) {
+                if let Err(rerr) = perform_rescan(&index, &fulltext, &health, &policy, &index_file)
+                {
                     if let Ok(mut h) = health.write() {
                         h.record_error(format!("rescan after watcher error failed: {rerr}"), true);
                     }
@@ -1414,7 +1423,10 @@ fn watcher_loop(
                         }
                         Err(err) => {
                             if let Ok(mut h) = health.write() {
-                                h.record_error(format!("fulltext incremental update failed: {err}"), true);
+                                h.record_error(
+                                    format!("fulltext incremental update failed: {err}"),
+                                    true,
+                                );
                             }
                         }
                     }
@@ -1575,7 +1587,8 @@ mod tests {
             ..PrivacyConfig::default()
         };
         let wide_policy = SearchPolicy::from_roots(vec![root.clone(), other.clone()], &privacy);
-        let narrow_policy = SearchPolicy::from_roots(vec![root.clone(), base.join("offline")], &privacy);
+        let narrow_policy =
+            SearchPolicy::from_roots(vec![root.clone(), base.join("offline")], &privacy);
 
         let mut idx = FileIndex::new();
         assert!(idx.scan_roots(&wide_policy, None).is_ok());
@@ -1622,14 +1635,20 @@ mod tests {
         let f_keep = root.join("keep.txt");
         let f_mod = root.join("mod.txt");
         let f_del = root.join("del.txt");
-        let non_utf8 = root.join(std::ffi::OsString::from_vec(b"latin_\xff_file.txt".to_vec()));
+        let non_utf8 = root.join(std::ffi::OsString::from_vec(
+            b"latin_\xff_file.txt".to_vec(),
+        ));
         assert!(std::fs::write(&f_keep, "keep unchanged token").is_ok());
         assert!(std::fs::write(&f_mod, "oldversion").is_ok());
         assert!(std::fs::write(&f_del, "willbedeleted").is_ok());
         assert!(std::fs::write(&non_utf8, "rawbytesmarker").is_ok());
 
         let policy = SearchPolicy::from_roots(vec![root.clone()], &PrivacyConfig::default());
-        let mut svc = match LiveSearchService::start(policy.clone(), idx_file.clone(), Some(ft_dir.clone())) {
+        let mut svc = match LiveSearchService::start(
+            policy.clone(),
+            idx_file.clone(),
+            Some(ft_dir.clone()),
+        ) {
             Ok(s) => s,
             Err(e) => panic!("start 1 failed: {e}"),
         };
@@ -1664,10 +1683,18 @@ mod tests {
             assert!(guard.get(&non_utf8).is_some());
         }
         if let Some(ref ft) = svc2.fulltext {
-            assert!(ft.search(&policy, "offlineaddtoken", 0, 5, 2_000, None).is_ok_and(|r| r.total_matched == 1));
-            assert!(ft.search(&policy, "newversion", 0, 5, 2_000, None).is_ok_and(|r| r.total_matched == 1));
-            assert!(ft.search(&policy, "oldversion", 0, 5, 2_000, None).is_ok_and(|r| r.total_matched == 0));
-            assert!(ft.search(&policy, "willbedeleted", 0, 5, 2_000, None).is_ok_and(|r| r.total_matched == 0));
+            assert!(ft
+                .search(&policy, "offlineaddtoken", 0, 5, 2_000, None)
+                .is_ok_and(|r| r.total_matched == 1));
+            assert!(ft
+                .search(&policy, "newversion", 0, 5, 2_000, None)
+                .is_ok_and(|r| r.total_matched == 1));
+            assert!(ft
+                .search(&policy, "oldversion", 0, 5, 2_000, None)
+                .is_ok_and(|r| r.total_matched == 0));
+            assert!(ft
+                .search(&policy, "willbedeleted", 0, 5, 2_000, None)
+                .is_ok_and(|r| r.total_matched == 0));
         }
 
         svc2.stop();
@@ -1683,7 +1710,8 @@ mod tests {
         assert!(std::fs::create_dir_all(&root).is_ok());
 
         let policy = SearchPolicy::from_roots(vec![root.clone()], &PrivacyConfig::default());
-        let mut svc = match LiveSearchService::start(policy.clone(), idx_file.clone(), Some(ft_dir)) {
+        let mut svc = match LiveSearchService::start(policy.clone(), idx_file.clone(), Some(ft_dir))
+        {
             Ok(s) => s,
             Err(err) => panic!("LiveSearchService::start failed: {err}"),
         };
@@ -1729,7 +1757,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(mv_ok, "dir rename must purge old nested file from metadata and Tantivy");
+        assert!(
+            mv_ok,
+            "dir rename must purge old nested file from metadata and Tantivy"
+        );
 
         // Remove entire directory and verify Tantivy drops the nested file completely!
         assert!(std::fs::remove_dir_all(&moved_sub).is_ok());
@@ -1746,7 +1777,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(del_ok, "dir deletion must remove nested regular files from Tantivy");
+        assert!(
+            del_ok,
+            "dir deletion must remove nested regular files from Tantivy"
+        );
 
         // Overflow Rescan flag check.
         let mut ev = Event::new(EventKind::Modify(ModifyKind::Any));

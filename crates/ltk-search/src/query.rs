@@ -225,7 +225,14 @@ pub fn execute_query_with_fulltext(
     if query.mode == SearchMode::Content {
         let _ = validate_fulltext_query(&query.text)?;
         if let Some(ft) = fulltext {
-            return ft.search(policy, &query.text, safe_offset, limit, query.timeout_ms, cancel);
+            return ft.search(
+                policy,
+                &query.text,
+                safe_offset,
+                limit,
+                query.timeout_ms,
+                cancel,
+            );
         }
     }
 
@@ -354,10 +361,8 @@ pub fn execute_query_with_fulltext(
                 score,
                 snippet,
             });
-        } else if let Some((min_pos, min_hit)) = hits
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, h)| h.score)
+        } else if let Some((min_pos, min_hit)) =
+            hits.iter().enumerate().min_by_key(|(_, h)| h.score)
         {
             if score > min_hit.score {
                 hits[min_pos] = SearchHit {
@@ -460,7 +465,8 @@ mod tests {
     #[test]
     fn query_respects_cancellation_token_and_length_cap() {
         use ltk_core::CancellationSource;
-        let policy = SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
+        let policy =
+            SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
         let mut idx = FileIndex::new();
         idx.insert_raw("/tmp/a.txt", false, 1, 0, 1, 1);
         let (src, tok) = CancellationSource::new();

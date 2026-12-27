@@ -110,8 +110,13 @@ fn hardened_stdio_mcp_same_session_concurrency_validation_and_recovery() {
             }
         }
 
-        assert_eq!(replies[&1]["result"]["serverInfo"]["name"], "linuxtoolkit-search");
-        assert!(replies[&2]["result"]["tools"].as_array().is_some_and(|a| a.len() == 3));
+        assert_eq!(
+            replies[&1]["result"]["serverInfo"]["name"],
+            "linuxtoolkit-search"
+        );
+        assert!(replies[&2]["result"]["tools"]
+            .as_array()
+            .is_some_and(|a| a.len() == 3));
         assert!(replies[&3]["result"]["content"][0]["text"]
             .as_str()
             .is_some_and(|s| s.contains("notes.md")));
@@ -162,7 +167,10 @@ fn stdio_mcp_handles_cancel_timeout_duplicate_ids_concurrency_flood_and_disconne
         let mut tout_buf = String::new();
         assert!(reader.read_line(&mut tout_buf).is_ok());
         let tout_val: Value = serde_json::from_str(&tout_buf).unwrap_or(Value::Null);
-        assert_eq!(tout_val["id"], 101, "timeout must correlate exact request id");
+        assert_eq!(
+            tout_val["id"], 101,
+            "timeout must correlate exact request id"
+        );
         assert_eq!(tout_val["error"]["code"], -32001, "got: {tout_val}");
 
         // 2. Active cancel via `notifications/cancelled` + duplicate in-flight ID check.
@@ -222,7 +230,11 @@ fn stdio_mcp_handles_cancel_timeout_duplicate_ids_concurrency_flood_and_disconne
                 flood_replies.insert(id, v);
             }
         }
-        assert_eq!(flood_replies.len(), flood_ids.len(), "every request ID must receive exactly one response");
+        assert_eq!(
+            flood_replies.len(),
+            flood_ids.len(),
+            "every request ID must receive exactly one response"
+        );
         let overloaded = flood_replies
             .values()
             .filter(|v| v["error"]["code"] == -32004)
@@ -246,7 +258,10 @@ fn stdio_mcp_handles_cancel_timeout_duplicate_ids_concurrency_flood_and_disconne
     let t_close = Instant::now();
     drop(stdin);
     let status = child.wait();
-    assert!(status.is_ok_and(|s| s.success()), "server must exit cleanly on EOF disconnect");
+    assert!(
+        status.is_ok_and(|s| s.success()),
+        "server must exit cleanly on EOF disconnect"
+    );
     assert!(
         t_close.elapsed() < Duration::from_secs(4),
         "shutdown drain exceeded bounded grace window: {:?}",

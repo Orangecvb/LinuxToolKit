@@ -544,6 +544,10 @@ const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_MAX_NAME_BYTES: usize = 1024;
 const ZIP_MAX_EXTRA_BYTES: usize = 4096;
 const ZIP_TASK_BUFFER_BYTES: usize = 128 * 1024;
+/// Maximum number of ZIP records (including directories) accepted in one streamed archive.
+const ZIP_MAX_ENTRIES: usize = 4096;
+/// Extra compressed bytes allowed for ZIP headers/descriptors above the uncompressed quota.
+const ZIP_MAX_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
 
 fn zip_stream_err(msg: impl Into<String>) -> NearbyError {
     NearbyError::Protocol(format!("ZIP stream parse error: {}", msg.into()))
@@ -969,12 +973,19 @@ fn stream_zip_entry_body<R: io::BufRead>(
 struct CountingReader<R> {
     inner: R,
     bytes: u64,
+    limit: u64,
 }
 
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.bytes = self.bytes.saturating_add(n as u64);
+        if self.bytes > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP stream exceeded the bounded compressed-size limit",
+            ));
+        }
         Ok(n)
     }
 }
@@ -986,13 +997,16 @@ fn extract_zip_stream<R: Read>(
     max_total_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<ReceivedFileReceipt>> {
+    let compressed_limit = max_total_bytes.saturating_add(ZIP_MAX_OVERHEAD_BYTES);
     let counting = CountingReader {
         inner: reader,
         bytes: 0,
+        limit: compressed_limit,
     };
     let mut reader = io::BufReader::with_capacity(ZIP_TASK_BUFFER_BYTES, counting);
     let mut receipts = Vec::new();
     let mut total_uncompressed = 0u64;
+    let mut entries_seen = 0usize;
 
     loop {
         if cancel.is_cancelled() {
@@ -1001,6 +1015,12 @@ fn extract_zip_stream<R: Read>(
         let Some(header) = read_next_zip_entry_header(&mut reader)? else {
             break;
         };
+        entries_seen = entries_seen.saturating_add(1);
+        if entries_seen > ZIP_MAX_ENTRIES {
+            return Err(NearbyError::FileSafety(format!(
+                "archive exceeded the maximum of {ZIP_MAX_ENTRIES} ZIP entries"
+            )));
+        }
         if header.is_dir {
             if header.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 {
                 return Err(zip_stream_err(
@@ -2099,6 +2119,53 @@ mod tests {
     use super::*;
     use crate::transfer::hash_file_streaming;
     use ltk_core::{random_hex_id, CancellationSource};
+
+    #[test]
+    fn counting_reader_enforces_compressed_byte_limit() {
+        let mut reader = CountingReader {
+            inner: io::Cursor::new(vec![7_u8; 128]),
+            bytes: 0,
+            limit: 64,
+        };
+        let mut sink = [0_u8; 128];
+        let err = match reader.read(&mut sink) {
+            Ok(_) => panic!("read past the compressed limit must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn extract_zip_stream_rejects_excessive_entry_count() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "ltk-nearby-zip-cap-{}-{}",
+            std::process::id(),
+            random_hex_id()?
+        ));
+        std::fs::create_dir_all(&root).map_err(|e| NearbyError::Io(e.to_string()))?;
+        let mut archive = Vec::new();
+        for index in 0..=ZIP_MAX_ENTRIES {
+            let name = format!("d{index}/");
+            let name_bytes = name.as_bytes();
+            archive.extend_from_slice(&ZIP_LOCAL_HEADER_SIG.to_le_bytes());
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
+            archive.extend_from_slice(&ZIP_METHOD_STORED.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(name_bytes);
+        }
+        let (_, cancel) = CancellationSource::new();
+        let result = extract_zip_stream(io::Cursor::new(archive), &root, 64 * 1024 * 1024, &cancel);
+        assert!(matches!(result, Err(NearbyError::FileSafety(_))));
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 
     #[test]
     fn sanitizes_zip_entry_names_and_rejects_traversal() {

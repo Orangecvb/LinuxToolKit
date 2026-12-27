@@ -45,8 +45,9 @@ impl BleEcdhKeypair {
         let secret = SecretKey::from_bytes((&seed).into()).map_err(|_| {
             seed.zeroize();
             NearbyError::Security("failed to derive valid P-256 secret key".into())
-        })?;
+        });
         seed.zeroize();
+        let secret = secret?;
         let pub_key = secret.public_key();
         let spki = pub_key
             .to_public_key_der()

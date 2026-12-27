@@ -25,12 +25,9 @@ fn open_nofollow_read(path: &Path) -> Result<Option<File>> {
     {
         Ok(f) => Ok(Some(f)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-            Err(ClipboardError::PermissionDenied(format!(
-                "refusing symlink file: {}",
-                path.display()
-            )))
-        }
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => Err(
+            ClipboardError::PermissionDenied(format!("refusing symlink file: {}", path.display())),
+        ),
         Err(source) => Err(ClipboardError::Io {
             path: path.to_path_buf(),
             source,
@@ -142,16 +139,16 @@ impl KeyProvider {
         let key_bytes = match open_nofollow_read(key_path)? {
             Some(mut file) => {
                 let mut raw = Zeroizing::new(String::new());
-                file.read_to_string(&mut raw).map_err(|source| ClipboardError::Io {
-                    path: key_path.to_path_buf(),
-                    source,
-                })?;
+                file.read_to_string(&mut raw)
+                    .map_err(|source| ClipboardError::Io {
+                        path: key_path.to_path_buf(),
+                        source,
+                    })?;
                 let trimmed = Zeroizing::new(raw.trim().to_string());
-                let decoded = Zeroizing::new(
-                    BASE64
-                        .decode(trimmed.as_bytes())
-                        .map_err(|e| ClipboardError::Crypto(format!("invalid key encoding: {e}")))?,
-                );
+                let decoded =
+                    Zeroizing::new(BASE64.decode(trimmed.as_bytes()).map_err(|e| {
+                        ClipboardError::Crypto(format!("invalid key encoding: {e}"))
+                    })?);
                 if decoded.len() != 32 {
                     return Err(ClipboardError::Crypto(format!(
                         "invalid key length: expected 32 bytes, got {}",
@@ -215,10 +212,11 @@ impl KeyProvider {
             return Ok(None);
         };
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw).map_err(|err| ClipboardError::Io {
-            path: source.to_path_buf(),
-            source: err,
-        })?;
+        file.read_to_end(&mut raw)
+            .map_err(|err| ClipboardError::Io {
+                path: source.to_path_buf(),
+                source: err,
+            })?;
         let env: SecureEnvelope = serde_json::from_slice(&raw)?;
         if env.version != ENVELOPE_VERSION || env.cipher != "chacha20poly1305" {
             return Err(ClipboardError::Crypto(format!(
@@ -231,7 +229,9 @@ impl KeyProvider {
             .decode(env.nonce_b64.as_bytes())
             .map_err(|e| ClipboardError::Crypto(format!("invalid nonce base64: {e}")))?;
         if nonce_vec.len() != 12 {
-            return Err(ClipboardError::Crypto("invalid AEAD nonce length".to_string()));
+            return Err(ClipboardError::Crypto(
+                "invalid AEAD nonce length".to_string(),
+            ));
         }
         let ciphertext = BASE64
             .decode(env.ciphertext_b64.as_bytes())
@@ -239,13 +239,11 @@ impl KeyProvider {
 
         let cipher = ChaCha20Poly1305::new((&*self.key).into());
         let nonce = Nonce::from_slice(&nonce_vec);
-        let plaintext = cipher
-            .decrypt(nonce, ciphertext.as_slice())
-            .map_err(|_| {
-                ClipboardError::Crypto(
-                    "AEAD decryption failed (corrupt store or mismatched key)".to_string(),
-                )
-            })?;
+        let plaintext = cipher.decrypt(nonce, ciphertext.as_slice()).map_err(|_| {
+            ClipboardError::Crypto(
+                "AEAD decryption failed (corrupt store or mismatched key)".to_string(),
+            )
+        })?;
         Ok(Some(Zeroizing::new(plaintext)))
     }
 
@@ -302,9 +300,10 @@ pub fn load_plaintext_private(source: &Path) -> Result<Option<Zeroizing<Vec<u8>>
         return Ok(None);
     };
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(|err| ClipboardError::Io {
-        path: source.to_path_buf(),
-        source: err,
-    })?;
+    file.read_to_end(&mut raw)
+        .map_err(|err| ClipboardError::Io {
+            path: source.to_path_buf(),
+            source: err,
+        })?;
     Ok(Some(Zeroizing::new(raw)))
 }

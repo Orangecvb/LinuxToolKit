@@ -194,7 +194,8 @@ impl FullTextIndex {
         }
 
         let (schema, f_path, f_path_bytes, f_name, f_body, f_size) = Self::build_schema();
-        let mmap_dir = MmapDirectory::open(dir).map_err(|e| classify_tantivy_open_err(dir, &e.to_string()))?;
+        let mmap_dir =
+            MmapDirectory::open(dir).map_err(|e| classify_tantivy_open_err(dir, &e.to_string()))?;
         let index = Index::open_or_create(mmap_dir, schema)
             .map_err(|e| classify_tantivy_open_err(dir, &e.to_string()))?;
         let reader = index
@@ -295,7 +296,9 @@ impl FullTextIndex {
         paths: &[PathBuf],
         cancel: Option<&CancellationToken>,
     ) -> Result<usize> {
-        Ok(self.rebuild_from_paths_stats(policy, paths, cancel)?.indexed)
+        Ok(self
+            .rebuild_from_paths_stats(policy, paths, cancel)?
+            .indexed)
     }
 
     /// Rebuilds the index and returns detailed indexed/skipped/error counts.
@@ -366,13 +369,14 @@ impl FullTextIndex {
             let doc: TantivyDocument = searcher
                 .doc(addr)
                 .map_err(|e| SearchError::FullText(format!("purge doc read failed: {e}")))?;
-            let path_bytes = if let Some(b) = doc.get_first(self.f_path_bytes).and_then(|v| v.as_bytes()) {
-                b.to_vec()
-            } else if let Some(s) = doc.get_first(self.f_path).and_then(|v| v.as_str()) {
-                s.as_bytes().to_vec()
-            } else {
-                continue;
-            };
+            let path_bytes =
+                if let Some(b) = doc.get_first(self.f_path_bytes).and_then(|v| v.as_bytes()) {
+                    b.to_vec()
+                } else if let Some(s) = doc.get_first(self.f_path).and_then(|v| v.as_str()) {
+                    s.as_bytes().to_vec()
+                } else {
+                    continue;
+                };
             let path = path_from_os_bytes(&path_bytes);
             if !policy.is_within_authorized_roots(&path)
                 || policy.is_excluded(&path)
@@ -433,7 +437,9 @@ impl FullTextIndex {
 
         // Expanding window ensures revoked/excluded high-score docs never starve authorized pages,
         // while staying strictly bounded by MAX_FULLTEXT_CANDIDATES.
-        let mut window = target_needed.saturating_mul(2).clamp(256, MAX_FULLTEXT_CANDIDATES);
+        let mut window = target_needed
+            .saturating_mul(2)
+            .clamp(256, MAX_FULLTEXT_CANDIDATES);
         let mut filtered: Vec<SearchHit> = Vec::new();
         let total_is_exact;
 
@@ -465,15 +471,14 @@ impl FullTextIndex {
                         continue;
                     }
                 };
-                let path = if let Some(b) =
-                    doc.get_first(self.f_path_bytes).and_then(|v| v.as_bytes())
-                {
-                    path_from_os_bytes(b)
-                } else if let Some(s) = doc.get_first(self.f_path).and_then(|v| v.as_str()) {
-                    PathBuf::from(s)
-                } else {
-                    continue;
-                };
+                let path =
+                    if let Some(b) = doc.get_first(self.f_path_bytes).and_then(|v| v.as_bytes()) {
+                        path_from_os_bytes(b)
+                    } else if let Some(s) = doc.get_first(self.f_path).and_then(|v| v.as_str()) {
+                        PathBuf::from(s)
+                    } else {
+                        continue;
+                    };
                 if !policy.is_within_authorized_roots(&path)
                     || policy.is_excluded(&path)
                     || policy.is_disallowed_network_mount(&path)
@@ -594,7 +599,9 @@ impl FullTextIndex {
                 self.f_body => body,
                 self.f_size => size,
             ))
-            .map_err(|e| SearchError::FullText(format!("add_document failed for {}: {e}", canon.display())))?;
+            .map_err(|e| {
+                SearchError::FullText(format!("add_document failed for {}: {e}", canon.display()))
+            })?;
         Ok(true)
     }
 }
@@ -632,7 +639,10 @@ fn classify_tantivy_open_err(dir: &Path, msg: &str) -> SearchError {
     let lower = msg.to_lowercase();
     if lower.contains("lock") || lower.contains("busy") || lower.contains("already acquired") {
         SearchError::IndexLockConflict(dir.to_path_buf())
-    } else if lower.contains("permission denied") || lower.contains("eacces") || lower.contains("eperm") {
+    } else if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+    {
         SearchError::PermissionDenied {
             path: dir.to_path_buf(),
             source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg.to_string()),
@@ -780,7 +790,10 @@ mod tests {
         let locked_parent = base.join("locked_parent");
         assert!(std::fs::create_dir_all(&locked_parent).is_ok());
         let nested = locked_parent.join("idx");
-        assert!(std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).is_ok());
+        assert!(
+            std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000))
+                .is_ok()
+        );
         if rustix::process::geteuid().as_raw() != 0 {
             assert!(matches!(
                 FullTextIndex::open_or_recover(&nested),
@@ -864,7 +877,10 @@ mod tests {
         assert!(filtered.is_ok_and(|r| r.total_matched == 31 && r.total_is_exact && r.truncated));
 
         let purged = ft.purge_unauthorized(&narrow);
-        assert!(matches!(purged, Ok(2)), "expected 2 purged docs, got {purged:?}");
+        assert!(
+            matches!(purged, Ok(2)),
+            "expected 2 purged docs, got {purged:?}"
+        );
         assert_eq!(ft.doc_count(), 31);
 
         // Delete non-UTF-8 file cleanly using raw path bytes.

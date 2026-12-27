@@ -244,7 +244,18 @@ fn strip_field_codes(exec: &str) -> String {
         .filter(|tok| {
             !matches!(
                 *tok,
-                "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+                "%f" | "%F"
+                    | "%u"
+                    | "%U"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%v"
+                    | "%m"
             )
         })
         .collect::<Vec<_>>()
@@ -370,7 +381,10 @@ Exec=nautilus --new-window %U
 Icon=org.gnome.Nautilus
 Keywords=folder;manager;explore;
 "#;
-        let parsed = parse_desktop_entry(Path::new("/usr/share/applications/nautilus.desktop"), sample);
+        let parsed = parse_desktop_entry(
+            Path::new("/usr/share/applications/nautilus.desktop"),
+            sample,
+        );
         assert!(parsed.is_some());
         if let Some(e) = parsed {
             assert_eq!(e.name, "Files");
@@ -423,7 +437,10 @@ Keywords=folder;manager;explore;
         });
         assert!(cmds.save(&cmd_path).is_ok());
         let loaded_c = CommandStore::load(&cmd_path);
-        assert!(loaded_c.is_ok_and(|s| s.commands.get("c1").is_some_and(|c| c.requires_confirmation)));
+        assert!(loaded_c.is_ok_and(|s| s
+            .commands
+            .get("c1")
+            .is_some_and(|c| c.requires_confirmation)));
 
         let mut bms = BookmarkStore::default();
         bms.upsert(BookmarkItem {

@@ -5,7 +5,10 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "ltk-worker", about = "Isolated worker process for LinuxToolKit")]
+#[command(
+    name = "ltk-worker",
+    about = "Isolated worker process for LinuxToolKit"
+)]
 struct Cli {
     /// Logical worker name.
     #[arg(long, default_value = "generic")]

@@ -1,7 +1,10 @@
 //! File selection and send jobs for the existing GNOME desktop service.
 
 use crate::nearby::{send_files, send_files_keep_network, SendRequest};
-use ltk_core::{read_file_bounded_nofollow, AppConfig, AppPaths, CancellationSource, NearbyConfig};
+use ltk_core::{
+    read_file_bounded_nofollow, AppConfig, AppPaths, CancellationSource, KeepNetworkAuthorization,
+    NearbyConfig,
+};
 use ltk_nearby::{
     enabled_vendor_set, scan_mta_peers, stage_files_for_send, DiscoveredPeer, HotspotBand,
     StagedSendFile,
@@ -267,7 +270,9 @@ impl NearbyDesktop {
         let cfg = config(&self.paths.config_file())?;
         require_enabled(&cfg)?;
         if !desktop_send_allowed(&cfg) {
-            tracing::warn!("desktop nearby send denied: nearby switch/keep-network settings are off");
+            tracing::warn!(
+                "desktop nearby send denied: nearby switch/keep-network settings are off"
+            );
             return Err(fdo::Error::AccessDenied(
                 "enable single-NIC switching and native compatibility, or desktop keep-network, in Nearby settings".into(),
             ));
@@ -316,13 +321,12 @@ impl NearbyDesktop {
                 }
                 let keep_network = cfg.desktop_keep_network;
                 let mut on_event = |event: serde_json::Value| {
-                    let phase = if event["event"] == "p2p_ap_ready"
-                        || event["event"] == "p2p_go_ready"
-                    {
-                        2
-                    } else {
-                        3
-                    };
+                    let phase =
+                        if event["event"] == "p2p_ap_ready" || event["event"] == "p2p_go_ready" {
+                            2
+                        } else {
+                            3
+                        };
                     task_phase.store(phase, Ordering::Relaxed);
                 };
                 let request = SendRequest {
@@ -334,6 +338,7 @@ impl NearbyDesktop {
                     hotspot_band: HotspotBand::default(),
                     cancel: &token,
                     progress: Some(task_progress),
+                    remember_auth: cfg.keep_network_auth == KeepNetworkAuthorization::Remember,
                 };
                 if keep_network {
                     send_files_keep_network(
@@ -344,13 +349,7 @@ impl NearbyDesktop {
                     )
                     .await
                 } else {
-                    send_files(
-                        &controller.paths.state_dir,
-                        current,
-                        request,
-                        &mut on_event,
-                    )
-                    .await
+                    send_files(&controller.paths.state_dir, current, request, &mut on_event).await
                 }
             };
             let mut task = std::pin::pin!(task);

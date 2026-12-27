@@ -10,8 +10,10 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+rustix.workspace = true
 
 [lints]
 workspace = true

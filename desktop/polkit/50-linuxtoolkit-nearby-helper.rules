@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Managed by LinuxToolKit ltk-nearby-helper
 //
-// LinuxToolKit: allow members of the "sudo" group to start the restricted
-// keep-network nearby helper through pkexec without an interactive password.
-// The helper (crates/ltk-nearby-helper) accepts only one fixed command and
-// fixed parameters; it never takes paths, addresses or credentials from the
-// caller. Install with:
-//   sudo install -m 0644 desktop/polkit/50-linuxtoolkit-nearby-helper.rules /etc/polkit-1/rules.d/
+// TEMPLATE ONLY — do not copy verbatim. LinuxToolKit generates the real per-user rule with:
+//   ltk-daemon nearby keep-network-auth remember
+// (which runs `pkexec /usr/bin/ltk-nearby-admin install-polkit-rule` with administrator
+// authentication and writes
+// /etc/polkit-1/rules.d/50-linuxtoolkit-nearby-helper-<your account>.rules containing
+// subject.user == "<your account>"). Replace CHANGE_ME only if you install it by hand.
+// The rule covers only the restricted transfer helper /usr/bin/ltk-nearby-helper;
+// administrative actions use /usr/bin/ltk-nearby-admin and always require authentication.
 polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.policykit.exec" &&
         action.lookup("program") == "/usr/bin/ltk-nearby-helper" &&
-        subject.isInGroup("sudo")) {
+        subject.user == "CHANGE_ME" &&
+        subject.local && subject.active) {
         return polkit.Result.YES;
     }
 });
