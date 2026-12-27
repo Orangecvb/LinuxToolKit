@@ -23,15 +23,8 @@ pub(crate) struct Options {
     /// New private UTF-8 file. A grid produces TSV.
     #[arg(short, long)]
     output: PathBuf,
-    /// Trusted Tesseract executable.
-    #[arg(long, default_value = "/usr/bin/tesseract")]
-    engine: PathBuf,
-    /// Directory containing verified .traineddata files.
-    #[arg(long, default_value = "/usr/share/tesseract-ocr/5/tessdata")]
-    tessdata: PathBuf,
-    /// Repeat for multiple languages. Use NAME=SHA256 for additional trusted models.
-    #[arg(long = "lang", num_args = 1)]
-    languages: Vec<String>,
+    #[command(flatten)]
+    source: Source,
     /// Region x,y,width,height in source pixels.
     #[arg(long)]
     crop: Option<raster::Crop>,
@@ -41,6 +34,19 @@ pub(crate) struct Options {
     /// Total recognition deadline in seconds.
     #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u64).range(1..=120))]
     timeout: u64,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct Source {
+    /// Trusted Tesseract executable.
+    #[arg(long, default_value = "/usr/bin/tesseract")]
+    engine: PathBuf,
+    /// Directory containing verified .traineddata files.
+    #[arg(long, default_value = "/usr/share/tesseract-ocr/5/tessdata")]
+    tessdata: PathBuf,
+    /// Repeat for multiple languages. Use NAME=SHA256 for additional trusted models.
+    #[arg(long = "lang", num_args = 1)]
+    languages: Vec<String>,
 }
 
 fn parse_grid(value: &str) -> std::result::Result<(u32, u32), &'static str> {
@@ -72,7 +78,7 @@ fn model(spec: &str) -> Result<(&str, &str)> {
     Ok((name, pin))
 }
 
-fn prepare(options: &Options, dest: &Path) -> Result<String> {
+fn prepare(options: &Source, dest: &Path) -> Result<String> {
     if options.languages.len() > 4 {
         return Err("at most four OCR languages".into());
     }
@@ -95,6 +101,7 @@ fn prepare(options: &Options, dest: &Path) -> Result<String> {
 }
 
 struct Worker<'a> {
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
     engine: &'a Path,
     models: &'a Path,
     languages: String,
@@ -104,25 +111,39 @@ struct Worker<'a> {
 impl Worker<'_> {
     fn check(&self) -> Result<()> {
         super::check_cancelled()?;
+        if self
+            .stop
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("translation cancelled".into());
+        }
         if tokio::time::Instant::now() >= self.deadline {
             return Err("OCR timed out".into());
         }
         Ok(())
     }
     async fn text(&self, img: &RgbImage) -> Result<String> {
+        self.invoke(img, false).await
+    }
+
+    async fn invoke(&self, img: &RgbImage, tsv: bool) -> Result<String> {
         self.check()?;
         let mut png = Cursor::new(Vec::new());
         img.write_to(&mut png, ImageFormat::Png)?;
         self.check()?;
-        let mut child = tokio::process::Command::new(self.engine)
-            .env_clear()
+        let mut cmd = tokio::process::Command::new(self.engine);
+        cmd.env_clear()
             .env("OMP_THREAD_LIMIT", "1")
             .env("LC_ALL", "C")
             .arg("stdin")
             .arg("stdout")
             .arg("--tessdata-dir")
             .arg(self.models)
-            .args(["-l", &self.languages, "--psm", "6"])
+            .args(["-l", &self.languages, "--psm", if tsv { "11" } else { "6" }]);
+        if tsv {
+            cmd.args(["-c", "tessedit_create_tsv=1"]);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -193,23 +214,48 @@ fn safe_cell(text: &str) -> String {
     value
 }
 
-pub(crate) fn run(mut options: Options) -> Result<()> {
-    let (runtime, cancelled) = super::interruptible_runtime()?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout);
+fn prepare_source(options: &mut Source) -> Result<(tempfile::TempDir, String)> {
     if options.languages.is_empty() {
         options.languages = vec!["chi_sim".into(), "eng".into()];
     }
-    let img = raster::crop(raster::load(&options.input)?, options.crop)?;
     let models = tempfile::Builder::new()
         .prefix("ltk-ocr-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let engine = options.engine.canonicalize()?;
-    let worker = Worker {
-        deadline,
-        engine: &engine,
+    options.engine = options.engine.canonicalize()?;
+    let languages = prepare(options, models.path())?;
+    Ok((models, languages))
+}
+
+pub(crate) async fn tsv(
+    source: &mut Source,
+    img: &RgbImage,
+    deadline: tokio::time::Instant,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<String> {
+    let (models, languages) = prepare_source(source)?;
+    Worker {
+        stop: Some(stop),
+        engine: &source.engine,
         models: models.path(),
-        languages: prepare(&options, models.path())?,
+        languages,
+        deadline,
+    }
+    .invoke(img, true)
+    .await
+}
+
+pub(crate) fn run(mut options: Options) -> Result<()> {
+    let (runtime, cancelled) = super::interruptible_runtime()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout);
+    let img = raster::crop(raster::load(&options.input)?, options.crop)?;
+    let (models, languages) = prepare_source(&mut options.source)?;
+    let worker = Worker {
+        stop: None,
+        engine: &options.source.engine,
+        models: models.path(),
+        languages,
+        deadline,
     };
     worker.check()?;
     let result = runtime.block_on(async {
@@ -263,15 +309,10 @@ mod tests {
     fn verify_before_copy() -> Result<()> {
         let src = tempfile::tempdir()?;
         let dst = tempfile::tempdir()?;
-        let mut options = Options {
-            input: PathBuf::new(),
-            output: PathBuf::new(),
+        let mut options = Source {
             engine: PathBuf::new(),
             tessdata: src.path().to_owned(),
             languages: vec!["eng".into()],
-            crop: None,
-            grid: None,
-            timeout: 1,
         };
         let file = "eng.traineddata";
         std::fs::write(src.path().join(file), b"test")?;

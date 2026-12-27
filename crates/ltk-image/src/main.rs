@@ -4,6 +4,7 @@ mod edit;
 mod ocr;
 mod portal;
 mod raster;
+mod translate;
 #[cfg(feature = "desktop-gui")]
 mod view;
 use clap::{Parser, Subcommand};
@@ -30,6 +31,8 @@ enum Command {
     Probe,
     /// Recognize a local image or regular table offline using Tesseract 5.
     Ocr(ocr::Options),
+    /// Translate text or overlay translated lines on a local screenshot.
+    Translate(Box<translate::Options>),
     /// Print active GNOME screens in input order, without device identifiers.
     Layout,
     /// Combine individually authorized full-screen files using GNOME geometry.
@@ -113,6 +116,7 @@ fn main() -> Result<()> {
     let choose = matches!(command, Command::ChooseDesktop { .. });
     let (mut img, options) = match command {
         Command::Ocr(options) => return ocr::run(options),
+        Command::Translate(options) => return translate::run(*options),
         #[cfg(feature = "desktop-gui")]
         Command::Preview { input } => return view::show(&input),
         Command::Layout => {

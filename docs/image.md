@@ -67,3 +67,35 @@ target/release/ltk-image ocr table.png --grid 3x2 --timeout 45 -o cells.tsv
 默认按一个文本块识别。`--grid 行数x列数` 对裁剪后的图像等分，按行逐格识别并导出 UTF-8 TSV，最多 64 格。适合无合并单元格的等宽等高表格，不自动推断表格结构。单元格换行和制表符折叠为空格，可能被表格软件解释为公式的前缀加单引号。结果限制 1 MiB，文件私有且拒绝覆盖。默认超时 30 秒，可配置 1 至 120 秒。Ctrl+C 或超时会停止工作进程，取消在同步图像处理步骤结束时生效。
 
 `scripts/measure_ocr.py` 使用 Pillow 和 Noto Sans CJK 生成固定的中英文、混排、区域及规则表格样本。传入新建目录路径、`--engine` 和 `--tessdata` 后，每项运行三轮，记录耗时、子进程 CPU 时间、非空白字符编辑距离和整段匹配结果。
+
+## 翻译工作台
+
+`ltk-image translate` 在同一套命令行参数下支持文本文件、截图和 Slint 工作台。默认英译中，语言方向用 `--from` 与 `--to` 设置。桌面版使用 `cargo build --locked -p ltk-image --features desktop-gui` 构建。默认跟随系统配色，也可以用 `--theme light` 或 `--theme dark` 仅切换本次工作台。
+
+### 本地翻译
+
+准备可信的 Argos Translate CLI 与所需语言方向的本地模型。工具不下载模型。默认从 XDG 用户数据目录下的 `argos-translate/packages` 加载，可通过 `--packages` 指定其他目录。以下命令假定 `argos-translate` 已在 PATH 中。
+
+```bash
+ARGOS="$(command -v argos-translate)"
+target/debug/ltk-image translate --workbench --local "$ARGOS" -o translation.txt
+target/debug/ltk-image translate notes.txt --local "$ARGOS" --glossary terms.tsv -o notes-zh.txt
+target/debug/ltk-image translate screen.png --image --lang eng --local "$ARGOS" --workbench -o screen-zh.png
+```
+
+工作台允许编辑左侧文本，执行翻译后在右侧对照。指定 `-o` 后可用“保存结果”写入新文件，未指定时只预览。命令行模式直接写入指定文件。输出默认为私有权限并拒绝覆盖。修改原文后需重新翻译。
+
+`--image` 在本地调用 Tesseract 获取文字框，按行翻译并在框内以白底深色字绘制，导出扁平化 PNG。识别语言用 `--lang` 指定，模型和程序参数沿用 OCR 命令。默认字体为 Droid Sans Fallback，另用 DejaVu Sans 补全字形，可通过 `--font` 指定可信 TrueType 字体。文字过长、字号过小或缺字时会中止。未识别内容仍保留在原位置，输出不能用于隐私脱敏。
+
+### 术语与边界
+
+术语表使用 UTF-8 TSV，每行依次为原词、一个制表符、指定译法；文件不超过 128 KiB，最多 512 项。区分大小写，优先匹配最长原词，英文检查单词边界。匹配结果和纯数字、标点片段在本机直接拼回。同批重复片段只翻译一次。分段会减少上下文，建议把固定短语整体写入术语表。文本限 16 KiB、512 行，截图限 128 个文字框。每次最多翻译 128 个不同片段，在线最多 32 个。
+
+### 在线授权和失败回退
+
+默认不联网。在线调用需要指定接口并显式传入 `--allow-network`。工作台还需要点击“同意发送文本并翻译”。本地 OCR 的未匹配文本也属于发送内容，请先检查图片是否包含敏感信息。原图、文件路径和术语表不会作为请求上传。
+
+- `--endpoint` 接收 LibreTranslate 兼容的完整翻译地址。工具通过系统 `/usr/bin/curl` 发送表单 POST，只接受 HTTPS 或字面回环地址 `127.0.0.1` / `[::1]` 上的 HTTP，不跟随跳转。地址不得带用户名、密码、查询或片段。使用 `--key-file` 读取私有的单行密钥文件，推荐权限 0600。不要把密钥写入命令行或地址。
+- `--mymemory` 使用 MyMemory 公共 GET 接口，单个片段最多 500 字节。文字出现在查询参数中，服务端可能记录，仅适用于明确允许公开的文本。
+- 同时指定在线接口与 `--local` 时优先在线。在线最多占剩余时间的一半，失败时由本地模型重新处理整批，状态栏或标准错误标明回退。未指定本地后端时直接报错。本地失败不会自动发送到网络。
+- `--timeout` 默认为 45 秒，可设为 1 至 180 秒。可按 Ctrl+C 或点击“取消”。同步解码、渲染步骤结束后检查取消。取消不能撤回已经发送的请求。外部可执行文件须可信，工作进程不提供系统级网络沙箱。
