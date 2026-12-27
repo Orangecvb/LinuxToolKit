@@ -2,6 +2,8 @@
 
 mod automation;
 mod desktop;
+mod nearby;
+mod settings;
 mod tray;
 mod tray_render;
 mod tray_watcher;
@@ -55,6 +57,10 @@ struct Cli {
     /// Override config file path.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Optional portable root directory (isolates config/data/cache/state/runtime under one path).
+    #[arg(long, global = true)]
+    portable: Option<PathBuf>,
 
     #[command(subcommand)]
     command: CliCommand,
@@ -143,6 +149,16 @@ enum CliCommand {
     Todo {
         #[command(subcommand)]
         command: automation::TodoCommand,
+    },
+    /// Unified settings, migration, backup/restore, data removal, and desktop compatibility matrix.
+    Settings {
+        #[command(subcommand)]
+        command: settings::Command,
+    },
+    /// Cross-vendor MTA nearby sharing (vivo, OPPO, OnePlus, realme, Xiaomi, Honor, etc.).
+    Nearby {
+        #[command(subcommand)]
+        command: nearby::Command,
     },
 }
 
@@ -427,19 +443,24 @@ struct DaemonState {
     shutdown: Arc<Notify>,
 }
 
-fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+fn resolve_paths(cli: &Cli) -> Result<(AppPaths, PathBuf, PathBuf, PathBuf, PathBuf), String> {
     if let Some(ref rt) = cli.runtime_dir {
+        let paths = AppPaths::from_root(rt);
         let cfg = cli.config.clone().unwrap_or_else(|| rt.join("config.toml"));
         let sock = rt.join("daemon.sock");
         let lock = rt.join("daemon.lock");
         let state_dir = rt.join("state");
-        return Ok((cfg, sock, lock, state_dir));
+        return Ok((paths, cfg, sock, lock, state_dir));
     }
 
-    let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+    let paths =
+        AppPaths::resolve_with_portable(cli.portable.as_deref()).map_err(|e| e.to_string())?;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let cfg = cli.config.clone().unwrap_or_else(|| paths.config_file());
-    Ok((cfg, paths.socket_path(), paths.lock_path(), paths.state_dir))
+    let sock = paths.socket_path();
+    let lock = paths.lock_path();
+    let state_dir = paths.state_dir.clone();
+    Ok((paths, cfg, sock, lock, state_dir))
 }
 
 fn default_worker_bin() -> PathBuf {
@@ -473,18 +494,35 @@ async fn main() {
 }
 
 async fn dispatch(cli: Cli) -> Result<(), String> {
+    let override_config = cli.config.clone();
+    let portable_opt = cli.portable.clone();
     match cli.command {
         CliCommand::Window { command } => return window::dispatch(command).await,
         CliCommand::Tray { command } => return tray::dispatch(command).await,
         CliCommand::Desktop { command } => return desktop::dispatch(command).await,
-        CliCommand::Automation { command } => return automation::dispatch_automation(command).await,
+        CliCommand::Automation { command } => {
+            return automation::dispatch_automation(command).await
+        }
         CliCommand::Todo { command } => return automation::dispatch_todo(command).await,
+        CliCommand::Settings { command } => {
+            return settings::dispatch(command, override_config.as_ref(), portable_opt.as_ref());
+        }
+        CliCommand::Nearby { command } => {
+            return nearby::dispatch(command, override_config.as_ref(), portable_opt.as_ref())
+                .await;
+        }
         _ => {}
     }
 
     if matches!(cli.command, CliCommand::ProbePlatform) {
+        let caps = probe_linux_capabilities();
+        let bundled = {
+            let candidate = PathBuf::from("desktop/gnome/linuxtoolkit@linuxtoolkit.local");
+            candidate.is_dir().then_some(candidate)
+        };
         let payload = serde_json::json!({
-            "platform": probe_linux_capabilities(),
+            "platform": &caps,
+            "compatibility": ltk_platform::build_compatibility_report(&caps, bundled.as_deref()),
             "ui_selection": current_ui_selection(),
         });
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
@@ -492,11 +530,12 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
-    let (config_path, socket_path, lock_path, state_dir) = resolve_paths(&cli)?;
+    let (app_paths, config_path, socket_path, lock_path, state_dir) = resolve_paths(&cli)?;
 
     match cli.command {
         CliCommand::Run { worker_bin } => {
             run_daemon(
+                app_paths,
                 config_path,
                 socket_path,
                 lock_path,
@@ -569,7 +608,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         | CliCommand::Tray { .. }
         | CliCommand::Desktop { .. }
         | CliCommand::Automation { .. }
-        | CliCommand::Todo { .. } => Ok(()),
+        | CliCommand::Todo { .. }
+        | CliCommand::Settings { .. }
+        | CliCommand::Nearby { .. } => Ok(()),
     }
 }
 
@@ -581,6 +622,7 @@ fn print_response(res: ltk_ipc::Result<ResponseEnvelope>) -> Result<(), String> 
 }
 
 async fn run_daemon(
+    app_paths: AppPaths,
     config_path: PathBuf,
     socket_path: PathBuf,
     lock_path: PathBuf,
@@ -631,6 +673,13 @@ async fn run_daemon(
             policy: clipboard_policy,
             service: Arc::clone(&clipboard_service),
         }))
+        .map_err(|e| e.to_string())?;
+    let nearby_service = Arc::new(ltk_nearby::NearbyService::new(
+        app_paths,
+        report.config.nearby.clone(),
+    ));
+    registry
+        .register(Arc::new(ltk_nearby::NearbyModule::new(nearby_service)))
         .map_err(|e| e.to_string())?;
     registry
         .validate_dependencies()

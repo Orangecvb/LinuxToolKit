@@ -4,11 +4,11 @@ use crate::tray::WATCHER_PATH;
 use crate::tray_render;
 use crate::tray_watcher::{claim_name, Watcher};
 use clap::Subcommand;
-use ltk_core::{write_atomic_private, AppPaths, SingleInstanceLock};
+use ltk_core::{
+    read_file_bounded_nofollow, write_atomic_private, AppPaths, ConfigStore, SingleInstanceLock,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
@@ -313,26 +313,39 @@ fn failed(error: impl std::fmt::Display) -> fdo::Error {
 }
 
 fn load(path: &Path) -> Result<Settings, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-        Err(error) => return Err(error.to_string()),
+    let Some(contents) = read_file_bounded_nofollow(path, MAX_CONFIG).map_err(|e| e.to_string())?
+    else {
+        return Ok(Settings::default());
     };
-    let mut contents = Vec::new();
-    file.take(MAX_CONFIG + 1)
-        .read_to_end(&mut contents)
-        .map_err(|error| error.to_string())?;
-    if contents.len() as u64 > MAX_CONFIG {
-        return Err("desktop configuration is too large".into());
-    }
-    let settings: Settings =
-        serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
+    parse_and_validate_settings(&contents)
+}
+
+pub(crate) fn validate_settings_bytes(raw: &[u8]) -> Result<serde_json::Value, String> {
+    let settings = parse_and_validate_settings(raw)?;
+    serde_json::to_value(&settings).map_err(|e| e.to_string())
+}
+
+fn parse_and_validate_settings(contents: &[u8]) -> Result<Settings, String> {
+    let settings: Settings = serde_json::from_slice(contents).map_err(|error| error.to_string())?;
     settings.validate()?;
     Ok(settings)
 }
 
+fn read_nearby_config_readonly(path: &Path) -> ltk_core::NearbyConfig {
+    let Ok(Some(bytes)) = read_file_bounded_nofollow(path, 1024 * 1024) else {
+        return ltk_core::NearbyConfig::default();
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return ltk_core::NearbyConfig::default();
+    };
+    toml::from_str::<ltk_core::AppConfig>(raw)
+        .map(|cfg| cfg.nearby)
+        .unwrap_or_default()
+}
+
 struct Desktop {
     config: PathBuf,
+    app_config_path: PathBuf,
     state: Mutex<State>,
     watcher: Option<Watcher>,
     tray_reads: Semaphore,
@@ -580,9 +593,10 @@ impl Desktop {
     async fn input_stopped(signal: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     fn nearby(&self) -> fdo::Result<String> {
+        let cfg = read_nearby_config_readonly(&self.app_config_path);
         serde_json::to_string(&Nearby {
-            available: false,
-            visible: false,
+            available: cfg.enabled,
+            visible: cfg.enabled && cfg.visible,
             devices: Vec::new(),
             requests: Vec::new(),
             transfers: Vec::new(),
@@ -593,16 +607,55 @@ impl Desktop {
     #[zbus(signal)]
     async fn nearby_changed(signal: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
 
-    fn nearby_command(&self, action: &str, transfer: &str) -> fdo::Result<()> {
+    async fn nearby_command(
+        &self,
+        action: &str,
+        transfer: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        require_shell(connection, &header).await?;
         if !matches!(action, "show" | "hide" | "accept" | "reject" | "cancel")
             || matches!(action, "show" | "hide") != transfer.is_empty()
             || (!transfer.is_empty() && !valid_id(transfer))
         {
             return Err(invalid("invalid nearby action"));
         }
-        Err(fdo::Error::NotSupported(
-            "native nearby sharing is not available".into(),
-        ))
+        match action {
+            "show" | "hide" => {
+                let path = self.app_config_path.clone();
+                let show = action == "show";
+                let payload = tokio::task::spawn_blocking(move || -> fdo::Result<String> {
+                    let store = ConfigStore::new(&path);
+                    let mut cfg = store.load().map_err(failed)?.config;
+                    if !cfg.nearby.enabled {
+                        return Err(fdo::Error::NotSupported(
+                            "nearby sharing module is disabled; enable via `ltk-daemon nearby enable`".into(),
+                        ));
+                    }
+                    cfg.nearby.visible = show;
+                    store.save(&cfg).map_err(failed)?;
+                    serde_json::to_string(&Nearby {
+                        available: cfg.nearby.enabled,
+                        visible: cfg.nearby.enabled && cfg.nearby.visible,
+                        devices: Vec::new(),
+                        requests: Vec::new(),
+                        transfers: Vec::new(),
+                    })
+                    .map_err(failed)
+                })
+                .await
+                .map_err(failed)??;
+                Self::nearby_changed(&signal, &payload)
+                    .await
+                    .map_err(failed)?;
+                Ok(())
+            }
+            _ => Err(fdo::Error::NotSupported(
+                "no active phone transfer session; full MTA TLS/WSS transport awaits live device acceptance".into(),
+            )),
+        }
     }
 }
 
@@ -682,6 +735,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
             let watcher = bounded_tray.then(Watcher::default);
             let service = Desktop {
                 config,
+                app_config_path: paths.config_file(),
                 watcher: watcher.clone(),
                 tray_reads: Semaphore::new(6),
                 state: Mutex::new(State {

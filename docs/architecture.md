@@ -19,9 +19,10 @@
 
 ## 配置格式与迁移
 
-- 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`（当前 `schema_version = 2`）。
-- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）及 `[modules.*]`。
-- 旧版（v1）先生成带 SHA-256 短哈希的 `config.v1.<hash>.bak.toml` 备份，再迁移写入 v2；损坏或未来版本拒绝覆盖原文件。
+- 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`（当前 `schema_version = 3`），支持 `--portable <abs_dir>` / `LTK_PORTABLE_DIR` 隔离便携模式。
+- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）、`[clipboard]`、`[tray]`（默认 `sync_enabled = false`）、`[nearby]`（默认 `enabled = false`、`visible = false`、`auto_accept = false`、`allow_single_nic_disconnect = false`、`allow_legacy_compat_mode = false`）、`[shortcuts]`（语法校验与冲突检测）及 `[modules.*]`。
+- 读取采用 `O_NOFOLLOW` + `O_NONBLOCK` + post-open `fstat` 与上限读取。旧版（v1/v2）先生成带 SHA-256 短哈希的 `config.v{1,2}.<hash>.bak.toml` 备份，再无损迁移写入 v3；损坏、符号链接或未来版本拒绝覆盖原文件。
+- 统一备份/恢复与卸载清理通过 `ltk-daemon settings` 暴露：`show`、`compat`、`module`、`shortcut`、`set-general`、`backup`、`restore --conflict {skip|overwrite|keep_both|fail}`、`delete-data --mode {keep_all|delete_cache|delete_data_keep_config|delete_all} [--confirm]`、`tray-export` 与 `tray-import`（复用 `desktop::Settings` 完整校验并备份旧文件）。备份恢复强制白名单相对路径、逐级非符号链接校验与失败回滚。
 
 ## IPC 帧协议与服务端保护
 
@@ -112,6 +113,16 @@ ltk-daemon todo plan "- 紧急修复构建\n- 编写测试并归档"
 - 权限预览在执行前计算风险等级与缺失授权。网络、文件写入、命令执行均默认拒绝，须同时显式授权白名单与 `--confirm-dangerous`；文件写入拒绝 `..`、符号链接与敏感排除目录（如 `~/.ssh`），命令执行直传 argv 不经 shell；P7 离线运行器禁止直接发起原始网络请求。
 - 可选纯 Rust Lua 子集沙箱移除 `os`、`io`、`package`、`debug`、`require`、`load`/`loadstring`、`dofile`、`getmetatable`/`setmetatable`、`_G` 等逃逸面，并强制步数、调用深度、字符串长度、表项数、内存估算及超时/取消上限；`ctx.log` 自动脱敏。
 - 待办数据保存于 `$XDG_DATA_HOME/linuxtoolkit/automation/todos.json`（`0o600`），保留 RFC 3339 显式时区偏移；重复规则支持日/周/月（月末夹紧）/年并保持提醒提前量；导入支持 `skip`/`overwrite`/`keep_both`/`keep_newer`/`fail` 冲突策略；离线规划仅输出草案供人工确认，不联网、不自动写入或执行外部操作。
+
+## 跨品牌 MTA 原生互传与桌面兼容
+
+`ltk-nearby`（模块 ID：`nearby.mta`，`GPL-3.0-only` 纯 Rust 独立实现，不引用或链接 `cattysend`/MITNC-1.1 源码）提供多品牌互传联盟（MTA）协议核心与 Linux 能力探测：
+
+- **多品牌支持**：内置 `vivo` / `iQOO`（OriginOS）、`OPPO` / `OnePlus` / `realme`（ColorOS / OxygenOS / realme UI）、`Xiaomi` / `Redmi` / `POCO`（HyperOS / MIUI）、`Honor`（MagicOS）、`Meizu`（Flyme）、`Lenovo` 及通用 `generic_mta` 配置；识别 MTA v1（`0x3331` / `0x9955`）与 v2（`0x3333` / `0x3334`）UUID。`LocalSend`、`Quick Share`、`AirDrop` 仅保留未实现适配器占位，不替代 MTA。
+- **状态机与安全模型**：Sans-I/O 状态机严格约束阶段顺序、单调序号与有界 FIFO 防重放窗口，拒绝未经版本协商的请求、降级与非法文件名；默认拒绝未校验身份的遗留对端，可信自动接收要求已校验的 SHA-256 指纹与全局/逐设备双重开关；PSKs 与传输密钥使用 `zeroize`，日志/历史/探测报告脱敏 MAC 与完整目录路径。
+- **传输与网络回滚**：有界流式接收强制 `O_NOFOLLOW`、非符号链接目录、`0o600` 无覆盖原子发布（重名自动加 `(n)`）、ZIP 膨胀率与配额限制、取消清理及 SHA-256 校验。Wi-Fi Direct 事务日志持久化于 `$XDG_STATE_HOME/linuxtoolkit/nearby/network_journal.json`（`0o600`，不存明文 PSK），单网卡并发未确认时拒绝断网；回滚仅按严格校验的 UUID 删除本会话创建资源，幂等处理已删资源。
+- **控制平面与右键入口**：`ltk-daemon nearby {status,probe,vendors,scan,enable,disable,visible,trust-list,trust-revoke,history,clear-history,recover,install-nautilus-script,uninstall-nautilus-script}`。Nautilus 右键采用可选、可逆的用户级 `~/.local/share/nautilus/scripts/`；`desktop.rs::nearby_command` 校验 `org.gnome.Shell` 调用方，默认关闭。
+- **兼容矩阵与当前边界**：`ltk-daemon settings compat` 如实标记 GNOME Wayland、KDE Wayland 与 X11 能力，并对比捆绑与已安装扩展版本、记录 `ubuntu-appindicators` 共存状态；未实测桌面与尚未完成实机 TLS/WSS 线协议互通的部分均如实标注。
 
 ## 日志脱敏
 

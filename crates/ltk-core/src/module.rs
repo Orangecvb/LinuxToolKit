@@ -327,8 +327,7 @@ impl ModuleRegistry {
             .entries
             .iter()
             .filter(|(_, e)| {
-                e.state == ModuleState::Running
-                    && e.descriptor.dependencies.iter().any(|d| d == id)
+                e.state == ModuleState::Running && e.descriptor.dependencies.iter().any(|d| d == id)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -541,7 +540,9 @@ mod tests {
     #[tokio::test]
     async fn enforces_dependency_order_and_isolation() {
         let mut reg = ModuleRegistry::new();
-        assert!(reg.register(Arc::new(DummyModule::new("core_svc", vec![]))).is_ok());
+        assert!(reg
+            .register(Arc::new(DummyModule::new("core_svc", vec![])))
+            .is_ok());
         assert!(reg
             .register(Arc::new(DummyModule::new("search", vec!["core_svc"])))
             .is_ok());
@@ -566,8 +567,12 @@ mod tests {
     #[tokio::test]
     async fn detects_cycle_and_redacts_failure() {
         let mut reg = ModuleRegistry::new();
-        assert!(reg.register(Arc::new(DummyModule::new("a", vec!["b"]))).is_ok());
-        assert!(reg.register(Arc::new(DummyModule::new("b", vec!["a"]))).is_ok());
+        assert!(reg
+            .register(Arc::new(DummyModule::new("a", vec!["b"])))
+            .is_ok());
+        assert!(reg
+            .register(Arc::new(DummyModule::new("b", vec!["a"])))
+            .is_ok());
         assert!(matches!(
             reg.validate_dependencies(),
             Err(CoreError::InvalidDependency(_))

@@ -16,6 +16,7 @@ ltk-automation.workspace = true
 ltk-clipboard.workspace = true
 ltk-core.workspace = true
 ltk-ipc.workspace = true
+ltk-nearby.workspace = true
 ltk-platform.workspace = true
 ltk-search.workspace = true
 ltk-ui.workspace = true
@@ -23,6 +24,7 @@ png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }

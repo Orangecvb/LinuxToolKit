@@ -1,5 +1,11 @@
 //! Platform abstraction traits and live Linux/GNOME Wayland capability probing.
 
+pub mod compat;
+pub use compat::{
+    build_compatibility_report, probe_gnome_extension, read_extension_version, CompatibilityEntry,
+    CompatibilityReport, ExtensionVersionStatus, MatrixSupport,
+};
+
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 use thiserror::Error;
@@ -143,7 +149,12 @@ pub fn probe_linux_capabilities() -> PlatformCapabilities {
     let gnome_shell_version = cmd_stdout("gnome-shell", &["--version"]);
 
     let mut ime_env = Vec::new();
-    for key in ["GTK_IM_MODULE", "QT_IM_MODULE", "SDL_IM_MODULE", "XMODIFIERS"] {
+    for key in [
+        "GTK_IM_MODULE",
+        "QT_IM_MODULE",
+        "SDL_IM_MODULE",
+        "XMODIFIERS",
+    ] {
         if let Some(val) = non_empty_env(key) {
             ime_env.push(format!("{key}={val}"));
         }

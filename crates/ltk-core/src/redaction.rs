@@ -131,7 +131,8 @@ mod tests {
 
     #[test]
     fn redacts_pem_block() {
-        let pem = "start -----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY----- end";
+        let pem =
+            "start -----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY----- end";
         let out = redact_text(pem);
         assert!(!out.contains("MIIE"));
         assert!(out.contains("[REDACTED_PRIVATE_KEY]"));

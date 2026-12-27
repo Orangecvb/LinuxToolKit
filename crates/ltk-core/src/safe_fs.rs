@@ -3,7 +3,7 @@
 use crate::error::{CoreError, Result};
 use crate::paths::ensure_private_dir;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -20,6 +20,90 @@ pub fn random_hex_id() -> Result<String> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
+}
+
+/// Safely reads a regular file without following a final symlink (`O_NOFOLLOW`) and caps bytes read.
+///
+/// Returns `Ok(None)` when the file does not exist. Rejects symlinks, directories, FIFOs, and
+/// files larger than `max_bytes`.
+pub fn read_file_bounded_nofollow(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidPath(format!(
+                    "refusing to read symlink: {}",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CoreError::InvalidPath(format!(
+                    "refusing to read non-regular file: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|errno| CoreError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+    })?;
+    let file = File::from(fd);
+    let fmeta = file.metadata().map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !fmeta.file_type().is_file() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to read non-regular file: {}",
+            path.display()
+        )));
+    }
+    let mut out = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut out)
+        .map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if out.len() as u64 > max_bytes {
+        return Err(CoreError::InvalidPath(format!(
+            "file exceeds maximum allowed size ({max_bytes} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(Some(out))
+}
+
+/// Computes the lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Atomically writes `data` to `target` using an exclusively created (`O_CREAT|O_EXCL`)
@@ -51,7 +135,6 @@ pub fn write_atomic_private_file(target: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn write_atomic_private_inner(target: &Path, parent: &Path, data: &[u8]) -> Result<()> {
-
     let base_name = target
         .file_name()
         .and_then(|n| n.to_str())

@@ -3101,10 +3101,12 @@ dependencies = [
 name = "ltk-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "getrandom 0.4.4",
  "regex",
  "rustix 1.1.7",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.24",
  "tokio",
@@ -3123,6 +3125,7 @@ dependencies = [
  "ltk-clipboard",
  "ltk-core",
  "ltk-ipc",
+ "ltk-nearby",
  "ltk-platform",
  "ltk-search",
  "ltk-ui",
@@ -3130,6 +3133,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
  "zbus 5.19.0",
@@ -3169,6 +3173,24 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
+]
+
+[[package]]
+name = "ltk-nearby"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.4",
+ "ltk-core",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]

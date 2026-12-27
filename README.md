@@ -15,6 +15,7 @@
 - [翻译工作台](docs/image.md#翻译工作台)
 - [GNOME 窗口与快捷键](docs/architecture.md#gnome-窗口与快捷键)
 - [自动化与任务管理](docs/architecture.md#自动化与任务管理)
+- [跨品牌 MTA 原生互传与桌面兼容](docs/architecture.md#跨品牌-mta-原生互传与桌面兼容)
 - [安全与资源基线](docs/security-baseline.md)
 - [许可证 (GPL-3.0-only)](LICENSE)
 
@@ -22,13 +23,15 @@
 
 | 路径 | 职责 |
 |---|---|
-| `crates/ltk-core` | XDG 路径、配置迁移（原子写 + 备份）、日志脱敏、单实例锁、模块注册与生命周期、工作进程监督与熔断 |
+| `crates/ltk-core` | XDG/便携路径、配置 v3 迁移（原子写 + 备份）、校验备份恢复与选择性清理、日志脱敏、单实例锁、模块注册与生命周期、工作进程监督与熔断 |
 | `crates/ltk-ipc` | Unix Domain Socket 帧协议（`LTKI` magic、协议版本校验、1 MiB 限长、0600 权限） |
-| `crates/ltk-platform` | 平台能力 trait 与 Linux/GNOME Wayland/Portal/SNI/Secret Service 实时探测 |
+| `crates/ltk-platform` | 平台能力 trait、Linux/GNOME/Portal/SNI/Secret Service 探测、扩展版本对比与诚实跨桌面兼容矩阵 |
 | `crates/ltk-search` | 授权目录文件索引、`inotify` 增量、模糊/全文检索、`.desktop` 启动器与本地 stdio MCP 服务 |
 | `crates/ltk-clipboard` 与 `crates/ltk-clipboard-ui` | 剪贴板历史、托盘/面板入口、文本扩展、隐私排除、本地 `ChaCha20-Poly1305` 加密存储与 Wayland/X11/Portal 后端探测 |
 | `crates/ltk-image` 与 `crates/ltk-preview-ui` | 按需截图、多屏合成、滚动拼接、标注、离线 OCR、翻译工作台、可选的屏幕/窗口/区域录屏、演播室裁剪/自动缩放/可选按键展示/预览与 MP4/GIF/WebP 导出、扁平化导出与可选 Slint 预览 |
 | `crates/ltk-ui` | UI 壳抽象与可选 `desktop-gui`（`slint` + `ksni`）桌面后端 |
+| `crates/ltk-automation` | 纯 Rust DAG 工作流引擎、可选 Lua 子集沙箱与时区感知待办系统 |
+| `crates/ltk-nearby` | 跨品牌 MTA（vivo/OPPO/OnePlus/realme/Xiaomi/Honor 等）协议核心、能力探测、事务性网络回滚与有界流式传输 |
 | `crates/ltk-worker` | 隔离按需工作进程 |
 | `crates/ltk-daemon` | 守护进程与 CLI 控制入口 |
 | `scripts/measure_baseline.py` | 构建空间监测、RSS/PSS/CPU 采样与基准数据集生成脚本 |

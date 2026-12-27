@@ -13,6 +13,7 @@ members = [
     "crates/ltk-image",
     "crates/ltk-preview-ui",
     "crates/ltk-automation",
+    "crates/ltk-nearby",
 ]
 
 [workspace.package]
@@ -30,6 +31,7 @@ ltk-platform = { path = "crates/ltk-platform" }
 ltk-search = { path = "crates/ltk-search" }
 ltk-clipboard = { path = "crates/ltk-clipboard" }
 ltk-automation = { path = "crates/ltk-automation" }
+ltk-nearby = { path = "crates/ltk-nearby" }
 ltk-ui = { path = "crates/ltk-ui" }
 
 serde = { version = "1", features = ["derive"] }

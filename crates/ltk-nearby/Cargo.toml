@@ -1,0 +1,29 @@
+[package]
+name = "ltk-nearby"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-vendor Mutual Transmission Alliance (MTA) protocol engine, capability probe, transactional network recovery, and bounded transfer core for LinuxToolKit"
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+getrandom.workspace = true
+ltk-core.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

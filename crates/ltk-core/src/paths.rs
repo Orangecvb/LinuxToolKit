@@ -19,11 +19,37 @@ pub struct AppPaths {
     pub state_dir: PathBuf,
     /// User-private runtime directory (`$XDG_RUNTIME_DIR/linuxtoolkit`).
     pub runtime_dir: PathBuf,
+    /// Whether the path set represents portable mode.
+    pub portable: bool,
 }
 
 impl AppPaths {
     /// Resolves paths from standard XDG environment variables with `LTK_*_DIR` overrides.
+    ///
+    /// If `LTK_PORTABLE_DIR` is set to an absolute path, portable mode is automatically used.
     pub fn resolve() -> Result<Self> {
+        if let Some(portable_root) = env_path("LTK_PORTABLE_DIR") {
+            return Ok(Self::from_root(portable_root));
+        }
+        Self::resolve_xdg()
+    }
+
+    /// Resolves paths using an explicit optional portable root directory.
+    pub fn resolve_with_portable(portable_root: Option<&Path>) -> Result<Self> {
+        match portable_root {
+            Some(root) => {
+                if !root.is_absolute() {
+                    return Err(CoreError::InvalidPath(
+                        "portable root path must be absolute".into(),
+                    ));
+                }
+                Ok(Self::from_root(root))
+            }
+            None => Self::resolve(),
+        }
+    }
+
+    fn resolve_xdg() -> Result<Self> {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -68,6 +94,7 @@ impl AppPaths {
             cache_dir,
             state_dir,
             runtime_dir,
+            portable: false,
         })
     }
 
@@ -80,6 +107,7 @@ impl AppPaths {
             cache_dir: base.join("cache"),
             state_dir: base.join("state"),
             runtime_dir: base.join("runtime"),
+            portable: true,
         }
     }
 
@@ -113,12 +141,30 @@ impl AppPaths {
     }
 }
 
-/// Ensures `dir` exists and sets mode `0o700`.
+/// Ensures `dir` exists as a real (non-symlink) directory and sets mode `0o700`.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to chmod symlink directory: {}",
+                dir.display()
+            )));
+        }
+    }
     std::fs::create_dir_all(dir).map_err(|source| CoreError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|source| CoreError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to chmod non-directory or symlink: {}",
+            dir.display()
+        )));
+    }
     let mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
     chmod(dir, mode).map_err(|errno| CoreError::Io {
         path: dir.to_path_buf(),

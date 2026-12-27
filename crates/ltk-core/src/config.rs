@@ -1,14 +1,22 @@
 //! Versioned configuration loading, schema migration, and atomic persistence.
 
 use crate::error::{CoreError, Result};
-use crate::safe_fs::write_atomic_private;
+use crate::safe_fs::{read_file_bounded_nofollow, sha256_hex, write_atomic_private};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Current configuration schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+
+/// Maximum allowed size of `config.toml` (1 MiB).
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Maximum length of a nearby device display name (characters).
+pub const MAX_NEARBY_DEVICE_NAME_CHARS: usize = 64;
+
+/// Maximum visibility duration in seconds for nearby discovery (1 hour).
+pub const MAX_VISIBILITY_TIMEOUT_SECS: u64 = 3_600;
 
 /// Root configuration document stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +35,15 @@ pub struct AppConfig {
     /// Clipboard history, text expansion, and encryption settings.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// System tray integration settings (C003 `P8-T01-R02`).
+    #[serde(default)]
+    pub tray: TrayConfig,
+    /// Native cross-vendor MTA nearby sharing settings (C004 `P8-T01-R03`).
+    #[serde(default)]
+    pub nearby: NearbyConfig,
+    /// Unified global shortcut bindings (`action_id -> accelerator`).
+    #[serde(default = "default_shortcuts")]
+    pub shortcuts: BTreeMap<String, String>,
     /// Per-module enablement and settings.
     #[serde(default)]
     pub modules: BTreeMap<String, ModuleConfig>,
@@ -40,8 +57,328 @@ impl Default for AppConfig {
             privacy: PrivacyConfig::default(),
             search: SearchConfig::default(),
             clipboard: ClipboardConfig::default(),
+            tray: TrayConfig::default(),
+            nearby: NearbyConfig::default(),
+            shortcuts: default_shortcuts(),
             modules: BTreeMap::new(),
         }
+    }
+}
+
+fn default_shortcuts() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert("launcher.toggle".to_string(), "<Super>space".to_string());
+    map.insert("clipboard.toggle".to_string(), "<Super>v".to_string());
+    map.insert(
+        "input.emergency_stop".to_string(),
+        "<Super><Shift>F12".to_string(),
+    );
+    map
+}
+
+/// System tray module settings (C003 `P8-T01-R02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayConfig {
+    /// Whether the tray integration module is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether bounded icon/menu rendering is requested when starting the desktop service.
+    #[serde(default)]
+    pub bounded_mode: bool,
+    /// Optional settings sync toggle (strictly off by default; never syncs over network automatically).
+    #[serde(default)]
+    pub sync_enabled: bool,
+    /// Relative filename inside `$XDG_CONFIG_HOME/linuxtoolkit` holding tray layout.
+    #[serde(default = "default_tray_layout_file")]
+    pub layout_file: String,
+}
+
+fn default_tray_layout_file() -> String {
+    "desktop.json".to_string()
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bounded_mode: false,
+            sync_enabled: false,
+            layout_file: default_tray_layout_file(),
+        }
+    }
+}
+
+/// Trusted peer entry eligible for per-device auto-accept (only when cryptographically verified).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    /// Opaque stable identifier (never a raw Bluetooth/Wi-Fi MAC).
+    pub device_id: String,
+    /// User-visible device label.
+    pub display_name: String,
+    /// Vendor identifier (e.g. `vivo`, `oppo`, `oneplus`, `realme`, `xiaomi`, `honor`, `meizu`).
+    pub vendor: String,
+    /// SHA-256 hex fingerprint of the peer's verified public identity/certificate.
+    pub identity_fingerprint: String,
+    /// Whether cryptographic identity verification succeeded (unverified peers cannot auto-accept).
+    #[serde(default)]
+    pub verified_identity: bool,
+    /// Per-device auto-accept permission (requires `verified_identity == true`).
+    #[serde(default)]
+    pub auto_accept: bool,
+    /// RFC 3339 timestamp when trust was recorded.
+    #[serde(default)]
+    pub added_at: String,
+}
+
+/// Default list of supported Mutual Transmission Alliance vendor identifiers.
+pub fn default_nearby_vendors() -> Vec<String> {
+    [
+        "vivo",
+        "iqoo",
+        "oppo",
+        "oneplus",
+        "realme",
+        "xiaomi",
+        "redmi",
+        "poco",
+        "honor",
+        "meizu",
+        "lenovo",
+        "generic_mta",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_nearby_device_name() -> String {
+    "LinuxToolKit".to_string()
+}
+fn default_nearby_visibility_timeout() -> u64 {
+    180
+}
+fn default_nearby_download_dir() -> String {
+    "~/Downloads".to_string()
+}
+fn default_nearby_max_file_bytes() -> u64 {
+    4 * 1024 * 1024 * 1024
+}
+fn default_nearby_max_total_bytes() -> u64 {
+    16 * 1024 * 1024 * 1024
+}
+fn default_nearby_max_concurrent() -> usize {
+    2
+}
+fn default_nearby_history_limit() -> usize {
+    200
+}
+
+/// Native MTA nearby sharing settings (C004 `P8-T01-R03`).
+///
+/// Defaults strictly to disabled, invisible, auto-accept off, single-NIC disconnect off,
+/// and legacy unverified compatibility mode off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyConfig {
+    /// Master switch for the optional `nearby.mta` module (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether this device advertises itself as discoverable (default `false`).
+    #[serde(default)]
+    pub visible: bool,
+    /// Global auto-accept switch (still restricted strictly to cryptographically verified trusted devices).
+    #[serde(default)]
+    pub auto_accept: bool,
+    /// Broadcast display name (no control characters, max 64 chars).
+    #[serde(default = "default_nearby_device_name")]
+    pub device_name: String,
+    /// Auto-hide timer for visibility in seconds (1..=3600).
+    #[serde(default = "default_nearby_visibility_timeout")]
+    pub visibility_timeout_secs: u64,
+    /// Destination directory for received files (never auto-executed).
+    #[serde(default = "default_nearby_download_dir")]
+    pub download_dir: String,
+    /// Enabled MTA vendor adapters (defaults to all alliance brands, not vivo-only).
+    #[serde(default = "default_nearby_vendors")]
+    pub supported_vendors: Vec<String>,
+    /// Maximum size of a single received file in bytes.
+    #[serde(default = "default_nearby_max_file_bytes")]
+    pub max_file_bytes: u64,
+    /// Maximum total size of a single transfer batch in bytes.
+    #[serde(default = "default_nearby_max_total_bytes")]
+    pub max_total_bytes: u64,
+    /// Maximum concurrent active transfers (1..=8).
+    #[serde(default = "default_nearby_max_concurrent")]
+    pub max_concurrent_transfers: usize,
+    /// Maximum redacted transfer history entries retained (0..=2000).
+    #[serde(default = "default_nearby_history_limit")]
+    pub history_max_entries: usize,
+    /// Whether desktop notifications are shown for incoming requests/transfers.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Prefer Secret Service (`org.freedesktop.secrets`) for any ephemeral credentials.
+    #[serde(default = "default_true")]
+    pub use_secret_service: bool,
+    /// Whether disconnecting a single non-concurrent Wi-Fi interface is allowed when explicitly confirmed per session.
+    #[serde(default)]
+    pub allow_single_nic_disconnect: bool,
+    /// Whether restricted legacy unverified compatibility mode may ever be offered for per-session approval (default `false`).
+    #[serde(default)]
+    pub allow_legacy_compat_mode: bool,
+    /// Trusted peer registry (auto-accept requires `verified_identity == true`).
+    #[serde(default)]
+    pub trusted_devices: Vec<TrustedDevice>,
+}
+
+impl Default for NearbyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            visible: false,
+            auto_accept: false,
+            device_name: default_nearby_device_name(),
+            visibility_timeout_secs: default_nearby_visibility_timeout(),
+            download_dir: default_nearby_download_dir(),
+            supported_vendors: default_nearby_vendors(),
+            max_file_bytes: default_nearby_max_file_bytes(),
+            max_total_bytes: default_nearby_max_total_bytes(),
+            max_concurrent_transfers: default_nearby_max_concurrent(),
+            history_max_entries: default_nearby_history_limit(),
+            notifications_enabled: true,
+            use_secret_service: true,
+            allow_single_nic_disconnect: false,
+            allow_legacy_compat_mode: false,
+            trusted_devices: Vec::new(),
+        }
+    }
+}
+
+/// Validates a GTK/GNOME-style accelerator string such as `<Super><Shift>F12`.
+pub fn validate_accelerator(value: &str) -> bool {
+    if value.is_empty() || value.len() > 96 || !value.starts_with('<') {
+        return false;
+    }
+    let mut key = value;
+    let mut modified = false;
+    while let Some(rest_after_lt) = key.strip_prefix('<') {
+        let Some((modifier, rest)) = rest_after_lt.split_once('>') else {
+            return false;
+        };
+        match modifier.to_ascii_lowercase().as_str() {
+            "shift" => {}
+            "super" | "control" | "ctrl" | "primary" | "alt" => modified = true,
+            _ => return false,
+        }
+        key = rest;
+    }
+    modified
+        && ((key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
+            || matches!(
+                key,
+                "Left"
+                    | "Right"
+                    | "Up"
+                    | "Down"
+                    | "Home"
+                    | "End"
+                    | "Page_Up"
+                    | "Page_Down"
+                    | "space"
+            )
+            || key
+                .strip_prefix('F')
+                .and_then(|number| number.parse::<u8>().ok())
+                .is_some_and(|number| (1..=24).contains(&number)))
+}
+
+impl AppConfig {
+    /// Validates cross-field invariants (shortcuts, tray layout path, nearby safety guards).
+    pub fn validate(&self) -> Result<()> {
+        // Validate tray layout filename stays strictly relative with no path traversal.
+        if self.tray.layout_file.is_empty()
+            || self.tray.layout_file.contains('/')
+            || self.tray.layout_file.contains('\\')
+            || self.tray.layout_file == "."
+            || self.tray.layout_file == ".."
+        {
+            return Err(CoreError::ConfigParse(
+                "tray.layout_file must be a single relative filename".into(),
+            ));
+        }
+
+        // Validate nearby sharing bounds & security invariants.
+        let name = &self.nearby.device_name;
+        if name.is_empty()
+            || name.chars().count() > MAX_NEARBY_DEVICE_NAME_CHARS
+            || name.chars().any(char::is_control)
+        {
+            return Err(CoreError::ConfigParse(
+                "nearby.device_name must be 1..=64 printable characters".into(),
+            ));
+        }
+        if self.nearby.visibility_timeout_secs == 0
+            || self.nearby.visibility_timeout_secs > MAX_VISIBILITY_TIMEOUT_SECS
+        {
+            return Err(CoreError::ConfigParse(format!(
+                "nearby.visibility_timeout_secs must be 1..={MAX_VISIBILITY_TIMEOUT_SECS}"
+            )));
+        }
+        if self.nearby.download_dir.is_empty()
+            || self.nearby.download_dir.contains('\0')
+            || self.nearby.download_dir.split('/').any(|seg| seg == "..")
+        {
+            return Err(CoreError::ConfigParse(
+                "nearby.download_dir must not contain path traversal".into(),
+            ));
+        }
+        if self.nearby.max_concurrent_transfers == 0 || self.nearby.max_concurrent_transfers > 8 {
+            return Err(CoreError::ConfigParse(
+                "nearby.max_concurrent_transfers must be 1..=8".into(),
+            ));
+        }
+        if self.nearby.history_max_entries > 2_000 {
+            return Err(CoreError::ConfigParse(
+                "nearby.history_max_entries must be 0..=2000".into(),
+            ));
+        }
+        let mut seen_ids = HashSet::new();
+        for dev in &self.nearby.trusted_devices {
+            if dev.device_id.is_empty()
+                || dev.device_id.len() > 128
+                || !seen_ids.insert(&dev.device_id)
+            {
+                return Err(CoreError::ConfigParse(
+                    "invalid or duplicate trusted device_id".into(),
+                ));
+            }
+            let valid_fp = dev.identity_fingerprint.len() == 64
+                && dev
+                    .identity_fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit());
+            if dev.auto_accept && (!dev.verified_identity || !valid_fp) {
+                return Err(CoreError::ConfigParse(format!(
+                    "trusted device '{}' cannot enable auto_accept without a verified SHA-256 identity fingerprint",
+                    dev.device_id
+                )));
+            }
+        }
+
+        // Validate shortcut format and prevent duplicate accelerator collisions.
+        let mut seen_accels: BTreeMap<String, String> = BTreeMap::new();
+        for (action, accel) in &self.shortcuts {
+            if action.is_empty() || !validate_accelerator(accel) {
+                return Err(CoreError::ConfigParse(format!(
+                    "invalid shortcut binding '{action}' = '{accel}'"
+                )));
+            }
+            let norm = accel.to_ascii_lowercase();
+            if let Some(prev) = seen_accels.insert(norm, action.clone()) {
+                return Err(CoreError::ConfigParse(format!(
+                    "shortcut conflict: '{prev}' and '{action}' both bind '{accel}'"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -302,18 +639,15 @@ impl ConfigStore {
     /// - Future `schema_version`: returns `CoreError::UnsupportedConfigVersion`.
     /// - Older `schema_version` (`1`): creates a SHA-256-tagged backup before saving v2.
     pub fn load(&self) -> Result<LoadReport> {
-        if !self.path.exists() {
+        let Some(raw_bytes) = read_file_bounded_nofollow(&self.path, MAX_CONFIG_BYTES)? else {
             return Ok(LoadReport {
                 config: AppConfig::default(),
                 migrated_from: None,
                 backup_path: None,
             });
-        }
-
-        let raw = std::fs::read_to_string(&self.path).map_err(|source| CoreError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        };
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|err| CoreError::ConfigParse(format!("config is not valid UTF-8: {err}")))?;
 
         let value: toml::Value =
             toml::from_str(&raw).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
@@ -336,6 +670,7 @@ impl ConfigStore {
         if version == CURRENT_SCHEMA_VERSION {
             let config: AppConfig =
                 toml::from_str(&raw).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
+            config.validate()?;
             return Ok(LoadReport {
                 config,
                 migrated_from: None,
@@ -345,7 +680,8 @@ impl ConfigStore {
 
         let backup_path = self.write_backup(version, raw.as_bytes())?;
         let migrated = match version {
-            1 => migrate_v1_to_v2(&raw)?,
+            1 => migrate_v1_to_v3(&raw)?,
+            2 => migrate_v2_to_v3(&raw)?,
             other => {
                 return Err(CoreError::ConfigParse(format!(
                     "no migration path from schema_version {other}"
@@ -353,6 +689,7 @@ impl ConfigStore {
             }
         };
 
+        migrated.validate()?;
         self.save(&migrated)?;
         Ok(LoadReport {
             config: migrated,
@@ -363,20 +700,14 @@ impl ConfigStore {
 
     /// Atomically writes `config` to disk using an exclusive random `0o600` temp file.
     pub fn save(&self, config: &AppConfig) -> Result<()> {
+        config.validate()?;
         let serialized = toml::to_string_pretty(config)
             .map_err(|err| CoreError::ConfigParse(err.to_string()))?;
         write_atomic_private(&self.path, serialized.as_bytes())
     }
 
     fn write_backup(&self, version: u32, raw_bytes: &[u8]) -> Result<PathBuf> {
-        let mut hasher = Sha256::new();
-        hasher.update(raw_bytes);
-        let digest = hasher.finalize();
-        let short_hash = digest
-            .iter()
-            .take(4)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let short_hash: String = sha256_hex(raw_bytes).chars().take(8).collect();
 
         let parent = self
             .path
@@ -388,7 +719,7 @@ impl ConfigStore {
     }
 }
 
-fn migrate_v1_to_v2(raw: &str) -> Result<AppConfig> {
+fn migrate_v1_to_v3(raw: &str) -> Result<AppConfig> {
     let v1: AppConfigV1 =
         toml::from_str(raw).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
     debug_assert_eq!(v1.schema_version, 1);
@@ -409,6 +740,14 @@ fn migrate_v1_to_v2(raw: &str) -> Result<AppConfig> {
             },
         );
     }
+    Ok(cfg)
+}
+
+fn migrate_v2_to_v3(raw: &str) -> Result<AppConfig> {
+    let mut cfg: AppConfig =
+        toml::from_str(raw).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
+    debug_assert_eq!(cfg.schema_version, 2);
+    cfg.schema_version = CURRENT_SCHEMA_VERSION;
     Ok(cfg)
 }
 
@@ -507,13 +846,96 @@ enabled_modules = ["search", "clipboard"]
         }
     }
     #[test]
+    fn migrates_v2_to_v3_preserving_fields_and_safe_nearby_defaults() {
+        let path = temp_config_path("v2-to-v3");
+        if let Some(parent) = path.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+        }
+        let v2 = r#"
+schema_version = 2
+[general]
+language = "zh-CN"
+theme = "dark"
+log_level = "debug"
+allow_network = false
+"#;
+        assert!(std::fs::write(&path, v2).is_ok());
+        let report = ConfigStore::new(&path).load();
+        assert!(report.is_ok());
+        if let Ok(r) = report {
+            assert_eq!(r.migrated_from, Some(2));
+            assert_eq!(r.config.schema_version, CURRENT_SCHEMA_VERSION);
+            assert_eq!(r.config.general.theme, "dark");
+            assert!(!r.config.nearby.enabled);
+            assert!(!r.config.nearby.visible);
+            assert!(!r.config.nearby.auto_accept);
+            assert!(!r.config.tray.sync_enabled);
+            assert!(r
+                .config
+                .nearby
+                .supported_vendors
+                .iter()
+                .any(|v| v == "oppo"));
+            assert!(r
+                .config
+                .nearby
+                .supported_vendors
+                .iter()
+                .any(|v| v == "vivo"));
+            assert!(r
+                .config
+                .nearby
+                .supported_vendors
+                .iter()
+                .any(|v| v == "xiaomi"));
+            assert!(r.backup_path.as_ref().is_some_and(|p| p.exists()));
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn rejects_unverified_trusted_device_auto_accept_and_shortcut_conflicts() {
+        let mut cfg = AppConfig::default();
+        cfg.nearby.trusted_devices.push(TrustedDevice {
+            device_id: "peer-1".into(),
+            display_name: "Phone".into(),
+            vendor: "oppo".into(),
+            identity_fingerprint: "not-a-sha256".into(),
+            verified_identity: false,
+            auto_accept: true,
+            added_at: "2026-12-27T08:00:00Z".into(),
+        });
+        assert!(cfg.validate().is_err());
+
+        let mut cfg2 = AppConfig::default();
+        cfg2.shortcuts
+            .insert("custom.conflict".into(), "<super>space".into());
+        assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_symlink_config_file() {
+        let path = temp_config_path("symlink");
+        if let Some(parent) = path.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+            let target = parent.join("real.toml");
+            assert!(std::fs::write(&target, "schema_version = 3\n").is_ok());
+            assert!(std::os::unix::fs::symlink(&target, &path).is_ok());
+            assert!(ConfigStore::new(&path).load().is_err());
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
     fn clipboard_c002_fields_default_and_parse() {
         let path = temp_config_path("c002-clipboard");
         if let Some(parent) = path.parent() {
             assert!(std::fs::create_dir_all(parent).is_ok());
         }
         let raw = r#"
-schema_version = 2
+schema_version = 3
 [clipboard]
 preview_max_chars = 44
 cleanup_interval_minutes = 5

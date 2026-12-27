@@ -4,6 +4,7 @@
 //! and schema migration, secret redaction, single-instance locking, module
 //! lifecycle management, and bounded worker supervision.
 
+pub mod backup;
 pub mod config;
 pub mod error;
 pub mod module;
@@ -13,9 +14,13 @@ pub mod safe_fs;
 pub mod single_instance;
 pub mod supervisor;
 
+pub use backup::{
+    create_backup, execute_data_removal, plan_data_removal, restore_backup, BackupFileEntry,
+    BackupManifest, DataRemovalMode, DataRemovalPlan, RestoreConflictPolicy, RestoreReport,
+};
 pub use config::{
-    AppConfig, ClipboardConfig, ConfigStore, GeneralConfig, ModuleConfig, PrivacyConfig,
-    CURRENT_SCHEMA_VERSION,
+    validate_accelerator, AppConfig, ClipboardConfig, ConfigStore, GeneralConfig, ModuleConfig,
+    NearbyConfig, PrivacyConfig, TrayConfig, TrustedDevice, CURRENT_SCHEMA_VERSION,
 };
 pub use error::{CoreError, Result};
 pub use module::{
@@ -24,6 +29,9 @@ pub use module::{
 };
 pub use paths::AppPaths;
 pub use redaction::{redact_text, RedactingMakeWriter};
-pub use safe_fs::{random_hex_id, write_atomic_private, write_atomic_private_file};
+pub use safe_fs::{
+    random_hex_id, read_file_bounded_nofollow, sha256_hex, write_atomic_private,
+    write_atomic_private_file,
+};
 pub use single_instance::SingleInstanceLock;
 pub use supervisor::{RestartPolicy, WorkerHandle, WorkerState, WorkerSupervisor};
