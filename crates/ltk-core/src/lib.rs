@@ -20,7 +20,8 @@ pub use backup::{
 };
 pub use config::{
     validate_accelerator, AppConfig, ClipboardConfig, ConfigStore, GeneralConfig, ModuleConfig,
-    NearbyConfig, PrivacyConfig, TrayConfig, TrustedDevice, CURRENT_SCHEMA_VERSION,
+    KeepNetworkAuthorization, NearbyConfig, PrivacyConfig, TrayConfig, TrustedDevice,
+    CURRENT_SCHEMA_VERSION,
 };
 pub use error::{CoreError, Result};
 pub use module::{

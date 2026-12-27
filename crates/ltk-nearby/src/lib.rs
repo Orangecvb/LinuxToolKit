@@ -7,6 +7,8 @@
 
 pub mod ble;
 pub mod ble_adv;
+pub mod ble_client;
+pub mod crypto;
 pub mod error;
 pub mod history;
 pub mod network;
@@ -15,13 +17,24 @@ pub mod protocol;
 pub mod security;
 pub mod service;
 pub mod transfer;
+pub mod transport;
 pub mod vendor;
+pub mod wifi_p2p;
 
 pub use ble::{scan_mta_peers, DiscoveredPeer};
 pub use ble_adv::{
-    decode_sd_ffff_name, encode_hex, encode_legacy_adv_data, encode_legacy_scan_rsp,
-    encode_sd_01ff, encode_sd_ffff, start_mta_advertiser, start_mta_advertiser_with_mode, AdvMode,
-    AdvertiserHandle, IncomingP2pHandshake, UUID_MTA_SD_01FF, UUID_MTA_SD_FFFF,
+    decode_sd_ffff_name, encode_hex, encode_legacy_adv_data, encode_legacy_adv_payload,
+    encode_legacy_scan_rsp, encode_sd_01ff, encode_sd_ffff, start_mta_advertiser,
+    start_mta_advertiser_with_mode, AdvMode, AdvertiserHandle, IncomingP2pHandshake,
+    UUID_MTA_SD_01FF, UUID_MTA_SD_FFFF,
+};
+pub use ble_client::{
+    send_gatt_p2p_handshake, send_gatt_p2p_handshake_selected, OutgoingP2pHandshake,
+    PeerGattStatus, PeerSelector,
+};
+pub use crypto::{
+    generate_ephemeral_tls_identity, x509_fingerprint_sha256, BleEcdhKeypair, EphemeralTlsIdentity,
+    MtaAesCtrCipher,
 };
 pub use error::{NearbyError, Result};
 pub use history::{HistoryEntry, HistoryStore};
@@ -43,11 +56,23 @@ pub use service::{
     NEARBY_MODULE_ID,
 };
 pub use transfer::{
-    hash_file_streaming, receive_stream_atomic, validate_archive_expansion, validate_safe_filename,
-    ReceiveTarget, ReceivedFileReceipt, TransferProgress,
+    hash_file_streaming, receive_stream_atomic, receive_unknown_size_stream_atomic,
+    validate_archive_expansion, validate_safe_filename, ReceiveTarget, ReceivedFileReceipt,
+    TransferProgress,
+};
+pub use transport::{
+    receive_from_p2p_sender, receive_from_p2p_sender_with_confirmation, sanitize_zip_entry_name,
+    stage_files_for_send, IncomingTransferOffer, MtaSenderServer, ReceiveOptions,
+    ReceiveSessionOutcome, StagedSendFile, TlsPeerPolicy,
 };
 pub use vendor::{
-    builtin_vendor_profiles, classify_mta_uuid, enabled_vendor_set, infer_vendor, MtaVendor,
-    MtaVersion, ProtocolAdapter, ProtocolFamily, ReservedProtocolAdapter, VendorProfile,
-    UUID_MTA_V1_ADV, UUID_MTA_V1_CHAR_P2P, UUID_MTA_V1_CHAR_STATUS, UUID_MTA_V1_GATT_SERVICE,
+    builtin_vendor_profiles, classify_mta_uuid, enabled_vendor_set, infer_vendor,
+    parse_mta_6byte_service_uuid, MtaVendor, MtaVersion, ProtocolAdapter, ProtocolFamily,
+    ReservedProtocolAdapter, VendorProfile, UUID_MTA_V1_ADV, UUID_MTA_V1_CHAR_P2P,
+    UUID_MTA_V1_CHAR_STATUS, UUID_MTA_V1_GATT_SERVICE,
+};
+pub use wifi_p2p::{
+    capture_network_baseline, create_p2p_go_session, create_p2p_go_session_with_band,
+    generate_ephemeral_psk, generate_ephemeral_ssid, join_p2p_go_session, ActiveP2pClientSession,
+    ActiveP2pGoSession, HotspotBand, NetworkSessionOptions, MTA_AP_CHANNEL, MTA_AP_FREQ_MHZ,
 };

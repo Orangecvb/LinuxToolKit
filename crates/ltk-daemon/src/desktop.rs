@@ -1,15 +1,15 @@
 //! Opt-in policy service for the GNOME desktop bridge.
 
+use crate::desktop_nearby::NearbyDesktop;
 use crate::tray::WATCHER_PATH;
 use crate::tray_render;
 use crate::tray_watcher::{claim_name, Watcher};
 use clap::Subcommand;
-use ltk_core::{
-    read_file_bounded_nofollow, write_atomic_private, AppPaths, ConfigStore, SingleInstanceLock,
-};
+use ltk_core::{read_file_bounded_nofollow, write_atomic_private, AppPaths, SingleInstanceLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use zbus::{
@@ -37,6 +37,112 @@ pub(crate) enum Command {
     Config,
     /// Immediately releases the optional input mappings.
     StopInput,
+    /// Installs and starts a per-user systemd service that runs `ltk-daemon desktop run` at login.
+    InstallService,
+    /// Stops and removes the per-user systemd service installed by `install-service`.
+    UninstallService,
+}
+
+const SERVICE_UNIT_NAME: &str = "ltk-desktop.service";
+const SERVICE_UNIT_MARKER: &str = "# Managed by `ltk-daemon desktop install-service`";
+
+fn service_unit_path() -> Result<PathBuf, String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or_else(|| "cannot resolve the user configuration directory".to_string())?;
+    Ok(base.join("systemd").join("user").join(SERVICE_UNIT_NAME))
+}
+
+fn service_unit_content(exe: &Path) -> Result<String, String> {
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| "executable path is not valid UTF-8".to_string())?;
+    if exe.is_empty() || exe.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+        return Err("executable path contains characters that are unsafe in a systemd unit".into());
+    }
+    Ok(format!(
+        "{SERVICE_UNIT_MARKER}\n\
+         [Unit]\n\
+         Description=LinuxToolKit desktop bridge (tray, input mapping, nearby sharing)\n\
+         PartOf=graphical-session.target\n\
+         After=graphical-session.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exe} desktop run\n\
+         Restart=on-failure\n\
+         \n\
+         [Install]\n\
+         WantedBy=graphical-session.target\n"
+    ))
+}
+
+fn systemctl_user(args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run systemctl --user: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "systemctl --user {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn install_desktop_service() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let unit_path = service_unit_path()?;
+    let content = service_unit_content(&exe)?;
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&unit_path, content).map_err(|error| error.to_string())?;
+    systemctl_user(&["daemon-reload"])?;
+    systemctl_user(&["enable", "--now", SERVICE_UNIT_NAME])?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "service": SERVICE_UNIT_NAME,
+            "unit": unit_path,
+            "exec": format!("{} desktop run", exe.display()),
+            "enabled": true,
+        })
+    );
+    Ok(())
+}
+
+fn uninstall_desktop_service() -> Result<(), String> {
+    let unit_path = service_unit_path()?;
+    let existed = unit_path.exists();
+    if existed {
+        let current = std::fs::read_to_string(&unit_path).unwrap_or_default();
+        if !current.contains(SERVICE_UNIT_MARKER) {
+            return Err(format!(
+                "{} was not created by `ltk-daemon desktop install-service`; refusing to remove it",
+                unit_path.display()
+            ));
+        }
+    }
+    let _ = systemctl_user(&["disable", "--now", SERVICE_UNIT_NAME]);
+    if existed {
+        std::fs::remove_file(&unit_path).map_err(|error| error.to_string())?;
+    }
+    let _ = systemctl_user(&["daemon-reload"]);
+    println!(
+        "{}",
+        serde_json::json!({
+            "service": SERVICE_UNIT_NAME,
+            "unit": unit_path,
+            "removed": existed,
+        })
+    );
+    Ok(())
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -331,57 +437,17 @@ fn parse_and_validate_settings(contents: &[u8]) -> Result<Settings, String> {
     Ok(settings)
 }
 
-fn read_nearby_config_readonly(path: &Path) -> ltk_core::NearbyConfig {
-    let Ok(Some(bytes)) = read_file_bounded_nofollow(path, 1024 * 1024) else {
-        return ltk_core::NearbyConfig::default();
-    };
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
-        return ltk_core::NearbyConfig::default();
-    };
-    toml::from_str::<ltk_core::AppConfig>(raw)
-        .map(|cfg| cfg.nearby)
-        .unwrap_or_default()
-}
-
 struct Desktop {
     config: PathBuf,
-    app_config_path: PathBuf,
     state: Mutex<State>,
     watcher: Option<Watcher>,
     tray_reads: Semaphore,
+    nearby: Arc<NearbyDesktop>,
 }
 
 struct State {
     settings: Settings,
     input_enabled: bool,
-}
-
-#[derive(Serialize)]
-struct Nearby {
-    available: bool,
-    visible: bool,
-    devices: Vec<NearbyDevice>,
-    requests: Vec<NearbyRequest>,
-    transfers: Vec<NearbyTransfer>,
-}
-
-#[derive(Serialize)]
-struct NearbyDevice {
-    name: String,
-}
-
-#[derive(Serialize)]
-struct NearbyRequest {
-    id: String,
-    device: String,
-}
-
-#[derive(Serialize)]
-struct NearbyTransfer {
-    id: String,
-    device: String,
-    progress: u8,
-    cancellable: bool,
 }
 
 async fn require_shell(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
@@ -592,20 +658,41 @@ impl Desktop {
     #[zbus(signal)]
     async fn input_stopped(signal: &SignalEmitter<'_>) -> zbus::Result<()>;
 
-    fn nearby(&self) -> fdo::Result<String> {
-        let cfg = read_nearby_config_readonly(&self.app_config_path);
-        serde_json::to_string(&Nearby {
-            available: cfg.enabled,
-            visible: cfg.enabled && cfg.visible,
-            devices: Vec::new(),
-            requests: Vec::new(),
-            transfers: Vec::new(),
-        })
-        .map_err(failed)
+    async fn nearby(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        self.nearby.snapshot().await
     }
 
     #[zbus(signal)]
     async fn nearby_changed(signal: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
+
+    async fn stage_nearby_send(
+        &self,
+        uris: Vec<String>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        self.nearby.stage(uris).await?;
+        self.nearby.publish(&signal).await;
+        Ok(())
+    }
+
+    async fn nearby_send(
+        &self,
+        selection: &str,
+        peer: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        require_shell(connection, &header).await?;
+        self.nearby.send(selection, peer, signal.to_owned()).await?;
+        self.nearby.publish(&signal).await;
+        Ok(())
+    }
 
     async fn nearby_command(
         &self,
@@ -616,46 +703,21 @@ impl Desktop {
         #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         require_shell(connection, &header).await?;
-        if !matches!(action, "show" | "hide" | "accept" | "reject" | "cancel")
-            || matches!(action, "show" | "hide") != transfer.is_empty()
-            || (!transfer.is_empty() && !valid_id(transfer))
-        {
-            return Err(invalid("invalid nearby action"));
+        if !transfer.is_empty() {
+            return Err(invalid("unexpected nearby action argument"));
         }
         match action {
-            "show" | "hide" => {
-                let path = self.app_config_path.clone();
-                let show = action == "show";
-                let payload = tokio::task::spawn_blocking(move || -> fdo::Result<String> {
-                    let store = ConfigStore::new(&path);
-                    let mut cfg = store.load().map_err(failed)?.config;
-                    if !cfg.nearby.enabled {
-                        return Err(fdo::Error::NotSupported(
-                            "nearby sharing module is disabled; enable via `ltk-daemon nearby enable`".into(),
-                        ));
-                    }
-                    cfg.nearby.visible = show;
-                    store.save(&cfg).map_err(failed)?;
-                    serde_json::to_string(&Nearby {
-                        available: cfg.nearby.enabled,
-                        visible: cfg.nearby.enabled && cfg.nearby.visible,
-                        devices: Vec::new(),
-                        requests: Vec::new(),
-                        transfers: Vec::new(),
-                    })
-                    .map_err(failed)
-                })
-                .await
-                .map_err(failed)??;
-                Self::nearby_changed(&signal, &payload)
-                    .await
-                    .map_err(failed)?;
-                Ok(())
+            "scan" => self.nearby.scan(signal.to_owned()).await?,
+            "cancel" => self.nearby.cancel().await?,
+            "clear" => self.nearby.clear().await?,
+            _ => {
+                return Err(fdo::Error::NotSupported(
+                    "nearby action is unavailable".into(),
+                ))
             }
-            _ => Err(fdo::Error::NotSupported(
-                "no active phone transfer session; full MTA TLS/WSS transport awaits live device acceptance".into(),
-            )),
         }
+        self.nearby.publish(&signal).await;
+        Ok(())
     }
 }
 
@@ -719,6 +781,12 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
     let settings = load(&config)?;
     match command {
         Command::StopInput => {}
+        Command::InstallService => {
+            install_desktop_service()?;
+        }
+        Command::UninstallService => {
+            uninstall_desktop_service()?;
+        }
         Command::Config => {
             println!(
                 "{}",
@@ -733,9 +801,10 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
             let _lock = SingleInstanceLock::acquire(paths.runtime_dir.join("desktop.lock"))
                 .map_err(|error| error.to_string())?;
             let watcher = bounded_tray.then(Watcher::default);
+            let nearby = NearbyDesktop::new(paths.clone());
             let service = Desktop {
                 config,
-                app_config_path: paths.config_file(),
+                nearby: nearby.clone(),
                 watcher: watcher.clone(),
                 tray_reads: Semaphore::new(6),
                 state: Mutex::new(State {
@@ -753,19 +822,23 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
             .await
             .map_err(|_| "desktop session bus timed out".to_string())?
             .map_err(|error| error.to_string())?;
-            if let Some(watcher) = watcher {
-                watcher
-                    .run(&connection, Some(NAME))
-                    .await
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .map_err(|error| error.to_string())?;
-            } else {
-                claim_name(&connection, NAME)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                tokio::signal::ctrl_c()
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
+            let run = async {
+                if let Some(watcher) = watcher {
+                    watcher.run(&connection, Some(NAME)).await
+                } else {
+                    claim_name(&connection, NAME).await?;
+                    tokio::signal::ctrl_c().await.map_err(Into::into)
+                }
+            };
+            let result = tokio::select! {
+                result = run => result,
+                _ = terminate.recv() => Ok(()),
+            };
+            nearby.shutdown().await;
+            result.map_err(|error| error.to_string())?;
         }
     }
     Ok(())
@@ -774,6 +847,17 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_service_unit_contains_exec_and_session_target() {
+        let unit = service_unit_content(Path::new("/usr/bin/ltk-daemon"));
+        assert!(unit.is_ok());
+        let unit = unit.unwrap_or_default();
+        assert!(unit.contains(SERVICE_UNIT_MARKER));
+        assert!(unit.contains("ExecStart=/usr/bin/ltk-daemon desktop run"));
+        assert!(unit.contains("WantedBy=graphical-session.target"));
+        assert!(service_unit_content(Path::new("/tmp/with space/ltk-daemon")).is_err());
+    }
 
     #[test]
     fn application_rule_has_priority_and_swipe_thresholds_are_directional() {

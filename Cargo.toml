@@ -14,6 +14,7 @@ members = [
     "crates/ltk-preview-ui",
     "crates/ltk-automation",
     "crates/ltk-nearby",
+    "crates/ltk-nearby-helper",
 ]
 
 [workspace.package]

@@ -2,6 +2,7 @@
 
 mod automation;
 mod desktop;
+mod desktop_nearby;
 mod nearby;
 mod settings;
 mod tray;

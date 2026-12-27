@@ -1,14 +1,19 @@
 //! Multi-vendor MTA nearby sharing CLI control plane (`ltk-daemon nearby ...`).
 
 use clap::{Subcommand, ValueEnum};
-use ltk_core::{AppPaths, ConfigStore};
-use ltk_nearby::{
-    enabled_vendor_set, scan_mta_peers, AdvMode, JournalStore, NearbyService, NetworkBaseline,
-    NetworkRollbackExecutor, OwnedResource,
+use ltk_core::{
+    AppPaths, CancellationSource, CancellationToken, ConfigStore, KeepNetworkAuthorization,
+    SingleInstanceLock,
 };
+use ltk_nearby::{
+    enabled_vendor_set, scan_mta_peers, AdvMode, HotspotBand, JournalStore, NearbyService,
+    NetworkBaseline, NetworkRollbackExecutor, NetworkSessionOptions, OwnedResource,
+};
+use std::io::{BufRead, IsTerminal, Read};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::Command as SysCommand;
-use std::sync::Arc;
+use std::process::{Command as SysCommand, Stdio};
+use std::sync::{atomic::AtomicU64, Arc};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -26,6 +31,40 @@ impl From<CliAdvMode> for AdvMode {
             CliAdvMode::Extended => Self::Extended,
             CliAdvMode::Legacy => Self::Legacy,
             CliAdvMode::GattOnly => Self::GattOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliHotspotBand {
+    #[value(name = "2.4")]
+    Ghz2_4,
+    #[value(name = "5")]
+    Ghz5,
+}
+
+impl From<CliHotspotBand> for HotspotBand {
+    fn from(band: CliHotspotBand) -> Self {
+        match band {
+            CliHotspotBand::Ghz2_4 => Self::Ghz2_4,
+            CliHotspotBand::Ghz5 => Self::Ghz5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliKeepNetworkAuth {
+    /// Ask for the administrator password (polkit prompt) for every keep-network session.
+    Prompt,
+    /// Install a polkit rule once so later keep-network sessions need no password prompt.
+    Remember,
+}
+
+impl From<CliKeepNetworkAuth> for KeepNetworkAuthorization {
+    fn from(mode: CliKeepNetworkAuth) -> Self {
+        match mode {
+            CliKeepNetworkAuth::Prompt => Self::Prompt,
+            CliKeepNetworkAuth::Remember => Self::Remember,
         }
     }
 }
@@ -51,6 +90,59 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value_t = CliAdvMode::Auto)]
         mode: CliAdvMode,
     },
+    /// Receives files from a phone: hosts the `0x9955` GATT server, joins the phone's temporary
+    /// Wi-Fi Direct group, and downloads over WSS/HTTPS (explicit consent flags required).
+    Receive {
+        /// Broadcast display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Seconds to wait for a phone to connect (5..=600).
+        #[arg(long, default_value_t = 120)]
+        wait_secs: u64,
+        /// Explicitly allow temporarily leaving the current Wi-Fi network (single-NIC hosts).
+        #[arg(long)]
+        approve_network_disconnect: bool,
+        /// Explicitly allow this session to accept the phone's per-session self-signed TLS certificate.
+        #[arg(long)]
+        approve_self_signed_tls: bool,
+        /// Accept the transfer offer without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Sends files to a phone: hosts an ephemeral AP + TLS server, writes `CHAR_P2P` over GATT.
+    Send {
+        /// Redacted peer ID from `nearby scan` (e.g. `peer-65028e85`).
+        #[arg(long)]
+        peer: String,
+        /// Optional 4-hex MTA sender ID from `nearby scan` (e.g. `7d2b`); used as fallback when
+        /// the phone rotates its random BLE address between scan and send.
+        #[arg(long)]
+        sender_id: Option<String>,
+        /// Explicitly allow temporarily leaving the current Wi-Fi network (single-NIC hosts).
+        #[arg(long)]
+        approve_network_disconnect: bool,
+        /// Wi-Fi hotspot band (2.4 GHz remains the compatibility default).
+        #[arg(long, value_enum, default_value = "2.4")]
+        hotspot_band: CliHotspotBand,
+        /// Keep the current Wi-Fi connection: start an independent Wi-Fi Direct GO on the
+        /// dedicated P2P device through the privileged helper (`pkexec ltk-nearby-helper`)
+        /// instead of switching networks. Mutually exclusive with --approve-network-disconnect.
+        #[arg(long)]
+        keep_network: bool,
+        /// Files to send (regular files only).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Sends over an already provisioned independent Wi-Fi Direct group.
+    #[command(hide = true)]
+    SendPreparedP2p {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        sender_id: Option<String>,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Scans nearby BLE devices for multi-vendor MTA v1/v2 advertisements (redacted IDs).
     Scan {
         /// Discovery duration in seconds (1..=30).
@@ -69,6 +161,13 @@ pub(crate) enum Command {
         /// Turn visibility on.
         #[arg(long)]
         on: bool,
+    },
+    /// Configures how `nearby send --keep-network` authorizes the privileged helper
+    /// (`prompt`: administrator password every time; `remember`: install a polkit rule once).
+    KeepNetworkAuth {
+        /// Authorization mode to store in the configuration.
+        #[arg(value_enum)]
+        mode: CliKeepNetworkAuth,
     },
     /// Lists trusted devices (only cryptographically verified entries may auto-accept).
     TrustList,
@@ -93,6 +192,88 @@ pub(crate) enum Command {
     UninstallNautilusScript,
     /// Entrypoint invoked by the optional Nautilus script to stage selected files.
     QueueSend,
+}
+
+fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+struct TransferInterrupt {
+    cancel: CancellationToken,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl TransferInterrupt {
+    fn listen() -> Result<Self, String> {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+        let (source, cancel) = CancellationSource::new();
+        let listener = tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            source.cancel();
+            eprintln!("Cancelling nearby transfer and restoring the network. Press Ctrl+C again to exit immediately.");
+            if interrupt.recv().await.is_some() {
+                eprintln!("Forced exit. If network cleanup was interrupted, run `ltk-daemon nearby recover`.");
+                std::process::exit(130);
+            }
+        });
+        Ok(Self { cancel, listener })
+    }
+}
+
+impl Drop for TransferInterrupt {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+async fn confirm_offer(yes: bool) -> bool {
+    if yes {
+        return true;
+    }
+    eprint!("Accept? [y/N] ");
+    let (decision, answer) = tokio::sync::oneshot::channel();
+    // Tokio's stdin runs on its blocking pool and can stall runtime shutdown.
+    // This one-shot CLI reader can be left behind when the cancelled command exits.
+    let reader = std::thread::Builder::new()
+        .name("nearby-confirm".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let accepted = std::io::stdin()
+                .lock()
+                .take(64)
+                .read_line(&mut line)
+                .is_ok()
+                && line.trim().eq_ignore_ascii_case("y");
+            let _ = decision.send(accepted);
+        });
+    reader.is_ok() && answer.await.unwrap_or(false)
+}
+
+fn transfer_result<T>(
+    result: Result<T, String>,
+    cleanup: ltk_nearby::Result<()>,
+) -> Result<T, String> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (result, Err(err)) => {
+            let cleanup = format!("network teardown error: {err}; run `ltk-daemon nearby recover`");
+            match result {
+                Ok(_) => Err(cleanup),
+                Err(transfer) => Err(format!("{transfer}; {cleanup}")),
+            }
+        }
+    }
 }
 
 struct NmRollbackExec;
@@ -155,6 +336,399 @@ impl NetworkRollbackExecutor for NmRollbackExec {
     }
 }
 
+pub(crate) struct SendRequest<'a> {
+    pub peer: &'a str,
+    pub sender_id: Option<&'a str>,
+    pub device_name: &'a str,
+    pub config_allows_disconnect: bool,
+    pub session_user_consent: bool,
+    pub hotspot_band: HotspotBand,
+    pub cancel: &'a CancellationToken,
+    pub progress: Option<Arc<AtomicU64>>,
+}
+
+pub(crate) async fn send_files(
+    state_dir: &std::path::Path,
+    staged: Vec<ltk_nearby::StagedSendFile>,
+    request: SendRequest<'_>,
+    mut event: impl FnMut(serde_json::Value),
+) -> Result<(), String> {
+    let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
+        .map_err(|error| error.to_string())?;
+    let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+    let mut go = ltk_nearby::create_p2p_go_session_with_band(
+        NetworkSessionOptions {
+            journal_store: JournalStore::new(state_dir),
+            session_id: &session_id,
+            config_allows_disconnect: request.config_allows_disconnect,
+            session_user_consent: request.session_user_consent,
+            activation_timeout: Duration::from_secs(25),
+            cancel: request.cancel,
+        },
+        request.hotspot_band,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    event(serde_json::json!({
+        "event": "p2p_ap_ready",
+        "bind_ip": go.bind_ip.to_string(),
+        "frequency_mhz": request.hotspot_band.frequency_mhz(),
+    }));
+    let run = send_over_link(
+        &session_id,
+        staged,
+        &request,
+        SendLink {
+            bind_ip: go.bind_ip,
+            ssid: &go.ssid,
+            psk: &go.psk,
+            mac: &go.local_mac,
+            frequency_mhz: request.hotspot_band.frequency_mhz(),
+        },
+        &mut event,
+    )
+    .await;
+    transfer_result(run, go.teardown().await)
+}
+
+struct SendLink<'a> {
+    bind_ip: Ipv4Addr,
+    ssid: &'a str,
+    psk: &'a str,
+    mac: &'a str,
+    frequency_mhz: u32,
+}
+
+async fn send_over_link(
+    session_id: &str,
+    staged: Vec<ltk_nearby::StagedSendFile>,
+    request: &SendRequest<'_>,
+    link: SendLink<'_>,
+    event: &mut impl FnMut(serde_json::Value),
+) -> Result<(), String> {
+    let file_count = staged.len() as u32;
+    // Preserve the handshake allowance and reserve time for the quoted payload.
+    // The transport still expires after 120 seconds without control or data activity.
+    let transfer_bytes: u64 = staged.iter().map(|file| file.size_bytes).sum();
+    let session_timeout = Duration::from_secs(180 + transfer_bytes.div_ceil(4 * 1024 * 1024));
+    let device_name = request.device_name;
+    let task_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+    let server =
+        ltk_nearby::MtaSenderServer::bind(link.bind_ip, 0, device_name.to_owned(), task_id, staged)
+            .await
+            .map_err(|e| e.to_string())?;
+    let port = server.local_addr().port();
+    ltk_nearby::send_gatt_p2p_handshake_selected(
+        &ltk_nearby::PeerSelector {
+            peer_id: Some(request.peer),
+            sender_id: request.sender_id,
+        },
+        &ltk_nearby::OutgoingP2pHandshake {
+            id: &session_id[..8.min(session_id.len())],
+            name: device_name,
+            ssid: link.ssid,
+            psk: link.psk,
+            mac: link.mac,
+            freq: link.frequency_mhz,
+            count: file_count,
+            port,
+        },
+        request.cancel,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    event(serde_json::json!({
+        "event": "gatt_handshake_sent",
+        "peer": request.peer,
+        "port": port,
+    }));
+    match &request.progress {
+        Some(progress) => {
+            server
+                .serve_once_with_progress(session_timeout, request.cancel.clone(), progress.clone())
+                .await
+        }
+        None => {
+            server
+                .serve_once(session_timeout, request.cancel.clone())
+                .await
+        }
+    }
+    .map_err(|e| e.to_string())
+}
+
+const KEEP_NETWORK_START_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_NETWORK_STOP_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Sends through an independent Wi-Fi Direct group owner created by the privileged helper
+/// (`ltk-nearby-helper` via `pkexec`), leaving the current Wi-Fi connection untouched.
+pub(crate) async fn send_files_keep_network(
+    state_dir: &std::path::Path,
+    staged: Vec<ltk_nearby::StagedSendFile>,
+    request: SendRequest<'_>,
+    mut event: impl FnMut(serde_json::Value),
+) -> Result<(), String> {
+    let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
+        .map_err(|error| error.to_string())?;
+    let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+    let (helper, group) =
+        KeepNetHelper::spawn(request.hotspot_band.frequency_mhz(), request.cancel).await?;
+    event(serde_json::json!({
+        "event": "p2p_go_ready",
+        "interface": group.group_ifname,
+        "bind_ip": group.bind_ip.to_string(),
+        "frequency_mhz": group.frequency_mhz,
+        "keep_network": true,
+    }));
+    let link = SendLink {
+        bind_ip: group.bind_ip,
+        ssid: &group.ssid,
+        psk: &group.psk,
+        mac: &group.mac,
+        frequency_mhz: group.frequency_mhz,
+    };
+    let run = send_over_link(&session_id, staged, &request, link, &mut event).await;
+    let cleanup = helper.shutdown().await;
+    match (run, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(err)) => Err(format!("Wi-Fi Direct group teardown error: {err}")),
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(cleanup)) => Err(format!(
+            "{err}; Wi-Fi Direct group teardown error: {cleanup}"
+        )),
+    }
+}
+
+struct KeepNetHelper {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    _stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    _stderr: Option<tokio::process::ChildStderr>,
+}
+
+impl KeepNetHelper {
+    /// Launches the helper (through `pkexec` unless already root) and waits for its JSON handshake.
+    async fn spawn(
+        frequency_mhz: u32,
+        cancel: &CancellationToken,
+    ) -> Result<(Self, PreparedP2pGroup), String> {
+        use tokio::io::AsyncBufReadExt;
+
+        let helper_path = helper_binary_path()?;
+        let mut command = if effective_uid_is_root() {
+            tokio::process::Command::new(&helper_path)
+        } else {
+            let mut command = tokio::process::Command::new("/usr/bin/pkexec");
+            command.arg(&helper_path);
+            command
+        };
+        command
+            .arg("keep-network")
+            .arg("--frequency-mhz")
+            .arg(frequency_mhz.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("failed to start ltk-nearby-helper: {e}"))?;
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ltk-nearby-helper stdout pipe unavailable".to_string())?;
+        let mut stderr = child.stderr.take();
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let mut cancel_watch = cancel.clone();
+        let read = tokio::select! {
+            read = tokio::time::timeout(KEEP_NETWORK_START_TIMEOUT, reader.read_line(&mut line)) => Some(read),
+            _ = cancel_watch.cancelled() => None,
+        };
+        let read = match read {
+            None => {
+                let _ = child.kill().await;
+                return Err("nearby operation cancelled".into());
+            }
+            Some(read) => read,
+        };
+        let announced = matches!(&read, Ok(Ok(len)) if *len > 0);
+        if !announced {
+            let _ = child.kill().await;
+            let mut detail = String::new();
+            if let Some(mut pipe) = stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read_to_string(&mut detail))
+                    .await;
+            }
+            let detail = detail.trim();
+            return Err(if detail.is_empty() {
+                "ltk-nearby-helper exited before announcing the Wi-Fi Direct group (was the pkexec prompt cancelled?)".into()
+            } else {
+                format!("ltk-nearby-helper failed: {detail}")
+            });
+        }
+        let group = PreparedP2pGroup::parse(line.trim().as_bytes())?;
+        Ok((
+            Self {
+                child,
+                stdin,
+                _stdout: reader,
+                _stderr: stderr,
+            },
+            group,
+        ))
+    }
+
+    /// Closes the helper's stdin (which triggers its teardown) and waits for it to exit.
+    async fn shutdown(mut self) -> Result<(), String> {
+        drop(self.stdin.take());
+        match tokio::time::timeout(KEEP_NETWORK_STOP_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(format!("ltk-nearby-helper exited with {status}")),
+            Ok(Err(err)) => Err(format!("failed to wait for ltk-nearby-helper: {err}")),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                Err("ltk-nearby-helper did not finish teardown in time".into())
+            }
+        }
+    }
+}
+
+fn effective_uid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:").map(str::to_string))
+        })
+        .and_then(|rest| {
+            rest.split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+        == Some(0)
+}
+
+fn helper_binary_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("LTK_NEARBY_HELPER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "LTK_NEARBY_HELPER does not point to a file: {}",
+            path.display()
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the current executable: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "current executable has no directory".to_string())?;
+    let candidate = dir.join("ltk-nearby-helper");
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(format!(
+            "privileged helper not found next to ltk-daemon: {}",
+            candidate.display()
+        ))
+    }
+}
+
+/// Runs a one-shot administrative helper action (`install-polkit-rule` / `remove-polkit-rule`).
+async fn run_privileged_helper_action(action: &str) -> Result<(), String> {
+    let helper_path = helper_binary_path()?;
+    let mut command = if effective_uid_is_root() {
+        tokio::process::Command::new(&helper_path)
+    } else {
+        let mut command = tokio::process::Command::new("/usr/bin/pkexec");
+        command.arg(&helper_path);
+        command
+    };
+    let output = command
+        .arg(action)
+        .output()
+        .await
+        .map_err(|e| format!("failed to start ltk-nearby-helper: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim();
+    Err(if message.is_empty() {
+        format!("ltk-nearby-helper {action} failed with {}", output.status)
+    } else {
+        format!("ltk-nearby-helper {action} failed: {message}")
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct PreparedP2pGroup {
+    bind_ip: Ipv4Addr,
+    ssid: String,
+    psk: String,
+    mac: String,
+    frequency_mhz: u32,
+    /// Optional kernel interface name of the group owner (reported by `ltk-nearby-helper`).
+    #[serde(default)]
+    group_ifname: Option<String>,
+}
+
+impl PreparedP2pGroup {
+    fn parse(data: &[u8]) -> Result<Self, String> {
+        let group: Self = serde_json::from_slice(data)
+            .map_err(|_| "invalid prepared group parameters".to_string())?;
+        if !group.bind_ip.is_private()
+            || !group.ssid.starts_with("DIRECT-")
+            || group.ssid.len() > 32
+            || !(8..=63).contains(&group.psk.len())
+            || group.mac.split(':').count() != 6
+            || !group
+                .mac
+                .split(':')
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !matches!(group.frequency_mhz, 2412..=2472 | 5180..=5825)
+            || group.group_ifname.as_deref().is_some_and(|name| {
+                name.is_empty()
+                    || name.len() > 15
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return Err("invalid prepared group address, credentials or frequency".into());
+        }
+        Ok(group)
+    }
+}
+
+impl Drop for PreparedP2pGroup {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.psk);
+    }
+}
+
+fn read_prepared_group() -> Result<PreparedP2pGroup, String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err("prepared group parameters are required on stdin".into());
+    }
+    let mut data = zeroize::Zeroizing::new(Vec::new());
+    stdin
+        .lock()
+        .take(4097)
+        .read_to_end(&mut data)
+        .map_err(|err| err.to_string())?;
+    if data.len() > 4096 {
+        return Err("prepared group parameters are too large".into());
+    }
+    PreparedP2pGroup::parse(&data)
+}
+
 pub(crate) async fn dispatch(
     command: Command,
     override_config: Option<&PathBuf>,
@@ -171,9 +745,16 @@ pub(crate) async fn dispatch(
 
     match command {
         Command::Status => {
+            let mut snapshot = serde_json::to_value(service.status()).map_err(|e| e.to_string())?;
+            if let Some(object) = snapshot.as_object_mut() {
+                object.insert(
+                    "keep_network_auth".into(),
+                    serde_json::json!(cfg.nearby.keep_network_auth),
+                );
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&service.status()).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -224,17 +805,18 @@ pub(crate) async fn dispatch(
                 "gatt_service": ltk_nearby::UUID_MTA_V1_GATT_SERVICE,
             });
             if handle.active_mode() == "gatt_only" {
-                let legacy_adv_hex =
-                    ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_adv_data(sender_id));
+                let legacy_adv_payload_hex =
+                    ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_adv_payload(sender_id));
                 let legacy_scan_rsp_hex = ltk_nearby::encode_hex(
                     &ltk_nearby::encode_legacy_scan_rsp(sender_id, &display_name),
                 );
                 let idx = handle.adapter_index().unwrap_or(0);
-                info["legacy_adv_hex"] = serde_json::Value::String(legacy_adv_hex.clone());
+                info["legacy_adv_payload_hex"] =
+                    serde_json::Value::String(legacy_adv_payload_hex.clone());
                 info["legacy_scan_rsp_hex"] =
                     serde_json::Value::String(legacy_scan_rsp_hex.clone());
                 info["btmgmt_cmd"] = serde_json::Value::String(format!(
-                    "sudo btmgmt --index {idx} add-adv -c -d {legacy_adv_hex} -s {legacy_scan_rsp_hex} -D {secs} 1"
+                    "sudo btmgmt --index {idx} clr-adv 2>/dev/null || true; sudo btmgmt --index {idx} add-ext-adv-params -c -g -r 160 -x 200 -t 0 2 && sudo btmgmt --index {idx} add-ext-adv-data -d {legacy_adv_payload_hex} -s {legacy_scan_rsp_hex} 2"
                 ));
             }
             println!("{info}");
@@ -249,15 +831,258 @@ pub(crate) async fn dispatch(
                         serde_json::json!({
                             "event": "incoming_p2p_handshake",
                             "sender_id": hs.id,
+                            "sender_name": hs.name,
+                            "freq": hs.freq,
+                            "count": hs.count,
                             "port": hs.port,
-                            "has_key": hs.key.is_some(),
-                            "note": "credentials redacted & zeroized; WSS/TLS transfer awaits audited TLS crates"
+                            "encrypted": hs.encrypted,
+                            "note": "credentials redacted & zeroized"
                         })
                     );
                 }
             }
             handle.stop().await;
             println!("{}", serde_json::json!({"advertising": false}));
+            Ok(())
+        }
+        Command::Receive {
+            name,
+            wait_secs,
+            approve_network_disconnect,
+            approve_self_signed_tls,
+            yes,
+        } => {
+            if !approve_self_signed_tls {
+                return Err("phone Wi-Fi Direct GOs use per-session self-signed TLS; pass --approve-self-signed-tls to allow it for this session only".into());
+            }
+            let interrupt = TransferInterrupt::listen()?;
+            let mut cancel = interrupt.cancel.clone();
+            let _lock = SingleInstanceLock::acquire(paths.state_dir.join("nearby/network.lock"))
+                .map_err(|err| err.to_string())?;
+            let dest = expand_home(&cfg.nearby.download_dir);
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            let display_name = name.unwrap_or_else(|| cfg.nearby.device_name.clone());
+            let secs = wait_secs.clamp(5, 600);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let (mut handle, sender_id) = ltk_nearby::start_mta_advertiser_with_mode(
+                &display_name,
+                secs as u16,
+                AdvMode::GattOnly,
+                tx,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let adv_payload =
+                ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_adv_payload(sender_id));
+            let scan_rsp = ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_scan_rsp(
+                sender_id,
+                &display_name,
+            ));
+            let idx = handle.adapter_index().unwrap_or(0);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "waiting_for_phone": true,
+                    "gatt_server": true,
+                    "btmgmt_cmd": format!("sudo btmgmt --index {idx} clr-adv 2>/dev/null || true; sudo btmgmt --index {idx} add-ext-adv-params -c -g -r 160 -x 200 -t 0 2 && sudo btmgmt --index {idx} add-ext-adv-data -d {adv_payload} -s {scan_rsp} 2"),
+                })
+            );
+            let hs = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ltk_nearby::NearbyError::Cancelled.to_string()),
+                hs = rx.recv() => hs.ok_or_else(|| "phone handshake channel closed".into()),
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => Err("no phone connected before timeout".into()),
+            };
+            let hs = match hs {
+                Ok(hs) => hs,
+                Err(err) => {
+                    handle.stop().await;
+                    return Err(err);
+                }
+            };
+            // The phone sender starts its 10s WSS connect countdown right after the GATT write;
+            // unregister the GATT/advertiser concurrently while joining its Wi-Fi Direct group.
+            let stop_task = tokio::spawn(async move { handle.stop().await });
+            let handshake_at = std::time::Instant::now();
+
+            let transfer_result: Result<(), String> = async {
+                if hs.key.is_some() {
+                    return Err(
+                        "CHAR_P2P ECDH handshake was not decrypted by the GATT layer".into(),
+                    );
+                }
+                let mut ssid = hs.ssid.clone();
+                let mut psk = hs.psk.clone();
+                let port = hs.port;
+                let encrypted = hs.encrypted;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "incoming_p2p_handshake",
+                        "sender_name": hs.name,
+                        "freq": hs.freq,
+                        "count": hs.count,
+                        "port": port,
+                        "encrypted": encrypted,
+                    })
+                );
+                drop(hs);
+
+                let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+                let journal = JournalStore::new(&paths.state_dir);
+                let joined = ltk_nearby::join_p2p_go_session(
+                    NetworkSessionOptions {
+                        journal_store: journal,
+                        session_id: &session_id,
+                        config_allows_disconnect: approve_network_disconnect,
+                        session_user_consent: approve_network_disconnect,
+                        activation_timeout: Duration::from_secs(25),
+                        cancel: &cancel,
+                    },
+                    &ssid,
+                    &psk,
+                )
+                .await;
+                zeroize::Zeroize::zeroize(&mut ssid);
+                zeroize::Zeroize::zeroize(&mut psk);
+                let mut session = joined.map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "p2p_network_joined",
+                        "elapsed_ms": handshake_at.elapsed().as_millis() as u64,
+                        "peer_go_ip": session.peer_go_ip.to_string(),
+                    })
+                );
+
+                let opts = ltk_nearby::ReceiveOptions {
+                    peer_ip: session.peer_go_ip,
+                    port,
+                    dest_dir: dest,
+                    max_total_bytes: cfg.nearby.max_total_bytes,
+                    tls_policy: ltk_nearby::TlsPeerPolicy::SessionIsolatedSelfSigned {
+                        approved_for_session: true,
+                    },
+                };
+                let result = ltk_nearby::receive_from_p2p_sender_with_confirmation(
+                    &opts,
+                    &cancel,
+                    |offer| {
+                        eprintln!("{}", serde_json::json!({"offer": offer}));
+                        confirm_offer(yes)
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let outcome = transfer_result(result, session.teardown().await)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            .await;
+            let _ = stop_task.await;
+            transfer_result?;
+            Ok(())
+        }
+        Command::Send {
+            peer,
+            sender_id,
+            approve_network_disconnect,
+            hotspot_band,
+            keep_network,
+            files,
+        } => {
+            if keep_network && approve_network_disconnect {
+                return Err(
+                    "--keep-network and --approve-network-disconnect are mutually exclusive".into(),
+                );
+            }
+            if let Some(ref sid) = sender_id {
+                if sid.len() != 4 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("--sender-id must be exactly 4 hex characters (e.g. 7d2b)".into());
+                }
+            }
+            let interrupt = TransferInterrupt::listen()?;
+            let cancel = interrupt.cancel.clone();
+            let staged = ltk_nearby::stage_files_for_send(&files, cfg.nearby.max_total_bytes)
+                .map_err(|e| e.to_string())?;
+            if keep_network {
+                send_files_keep_network(
+                    &paths.state_dir,
+                    staged,
+                    SendRequest {
+                        peer: &peer,
+                        sender_id: sender_id.as_deref(),
+                        device_name: &cfg.nearby.device_name,
+                        config_allows_disconnect: false,
+                        session_user_consent: false,
+                        hotspot_band: hotspot_band.into(),
+                        cancel: &cancel,
+                        progress: None,
+                    },
+                    |event| println!("{event}"),
+                )
+                .await?;
+            } else {
+                send_files(
+                    &paths.state_dir,
+                    staged,
+                    SendRequest {
+                        peer: &peer,
+                        sender_id: sender_id.as_deref(),
+                        device_name: &cfg.nearby.device_name,
+                        config_allows_disconnect: approve_network_disconnect,
+                        session_user_consent: approve_network_disconnect,
+                        hotspot_band: hotspot_band.into(),
+                        cancel: &cancel,
+                        progress: None,
+                    },
+                    |event| println!("{event}"),
+                )
+                .await?;
+            }
+            println!("{}", serde_json::json!({"sent": true}));
+            Ok(())
+        }
+        Command::SendPreparedP2p {
+            peer,
+            sender_id,
+            files,
+        } => {
+            let group = read_prepared_group()?;
+            let interrupt = TransferInterrupt::listen()?;
+            let _lock = SingleInstanceLock::acquire(paths.state_dir.join("nearby/network.lock"))
+                .map_err(|error| error.to_string())?;
+            let staged = ltk_nearby::stage_files_for_send(&files, cfg.nearby.max_total_bytes)
+                .map_err(|err| err.to_string())?;
+            let session = ltk_core::random_hex_id().map_err(|err| err.to_string())?;
+            let request = SendRequest {
+                peer: &peer,
+                sender_id: sender_id.as_deref(),
+                device_name: &cfg.nearby.device_name,
+                config_allows_disconnect: false,
+                session_user_consent: false,
+                hotspot_band: HotspotBand::default(),
+                cancel: &interrupt.cancel,
+                progress: None,
+            };
+            send_over_link(
+                &session,
+                staged,
+                &request,
+                SendLink {
+                    bind_ip: group.bind_ip,
+                    ssid: &group.ssid,
+                    psk: &group.psk,
+                    mac: &group.mac,
+                    frequency_mhz: group.frequency_mhz,
+                },
+                &mut |event| println!("{event}"),
+            )
+            .await?;
+            println!("{}", serde_json::json!({"sent": true}));
             Ok(())
         }
         Command::Scan {
@@ -314,6 +1139,23 @@ pub(crate) async fn dispatch(
             );
             Ok(())
         }
+        Command::KeepNetworkAuth { mode } => {
+            let target: KeepNetworkAuthorization = mode.into();
+            match target {
+                KeepNetworkAuthorization::Remember => {
+                    run_privileged_helper_action("install-polkit-rule").await?;
+                }
+                KeepNetworkAuthorization::Prompt => {
+                    if cfg.nearby.keep_network_auth == KeepNetworkAuthorization::Remember {
+                        run_privileged_helper_action("remove-polkit-rule").await?;
+                    }
+                }
+            }
+            cfg.nearby.keep_network_auth = target;
+            store.save(&cfg).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::json!({ "keep_network_auth": target }));
+            Ok(())
+        }
         Command::TrustList => {
             println!(
                 "{}",
@@ -349,6 +1191,8 @@ pub(crate) async fn dispatch(
             Ok(())
         }
         Command::Recover => {
+            let _lock = SingleInstanceLock::acquire(paths.state_dir.join("nearby/network.lock"))
+                .map_err(|err| err.to_string())?;
             let journal_store = JournalStore::new(&paths.state_dir);
             let mut exec = NmRollbackExec;
             let result = journal_store
@@ -374,20 +1218,6 @@ pub(crate) async fn dispatch(
             println!("{}", serde_json::json!({"removed": removed}));
             Ok(())
         }
-        Command::QueueSend => {
-            let raw = std::env::var("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS").unwrap_or_default();
-            let count = raw.lines().filter(|l| !l.trim().is_empty()).count();
-            if !cfg.nearby.enabled {
-                return Err("nearby sharing is disabled; enable explicitly before sending".into());
-            }
-            println!(
-                "{}",
-                serde_json::json!({
-                    "queued_files": count,
-                    "status": "awaiting_peer_selection_and_tls_transport",
-                })
-            );
-            Ok(())
-        }
+        Command::QueueSend => crate::desktop_nearby::queue_nautilus_selection().await,
     }
 }

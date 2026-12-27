@@ -184,7 +184,7 @@ impl NearbyService {
         let target = scripts_dir.join(NAUTILUS_SCRIPT_NAME);
         let escaped_bin = shell_single_quote(&daemon_bin.to_string_lossy());
         let body = format!(
-            "#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-only\n# Opt-in LinuxToolKit Nearby Sharing Nautilus script.\nif [ -z \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\" ]; then\n  exit 0\nfi\nexec {escaped_bin} nearby queue-send\n"
+            "#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-only\n# Opt-in LinuxToolKit Nearby Sharing Nautilus script.\nif [ -z \"$NAUTILUS_SCRIPT_SELECTED_URIS\" ]; then\n  exit 0\nfi\nexec {escaped_bin} nearby queue-send\n"
         );
         ltk_core::write_atomic_private_file(&target, body.as_bytes())?;
         let mut perms = fs::metadata(&target)

@@ -227,6 +227,24 @@ pub struct NearbyConfig {
     /// Trusted peer registry (auto-accept requires `verified_identity == true`).
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
+    /// How `nearby send --keep-network` authorizes the privileged helper (default: prompt each time).
+    #[serde(default)]
+    pub keep_network_auth: KeepNetworkAuthorization,
+    /// Desktop (Nautilus/tray) send uses an independent Wi-Fi Direct group owner through the
+    /// privileged helper instead of switching the current Wi-Fi connection (default `false`).
+    #[serde(default)]
+    pub desktop_keep_network: bool,
+}
+
+/// Authorization mode for the privileged `ltk-nearby-helper` (keep-network send path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeepNetworkAuthorization {
+    /// Ask for the administrator password (polkit prompt) on every keep-network session.
+    #[default]
+    Prompt,
+    /// Install a polkit rule once so later keep-network sessions need no password prompt.
+    Remember,
 }
 
 impl Default for NearbyConfig {
@@ -248,6 +266,8 @@ impl Default for NearbyConfig {
             allow_single_nic_disconnect: false,
             allow_legacy_compat_mode: false,
             trusted_devices: Vec::new(),
+            keep_network_auth: KeepNetworkAuthorization::Prompt,
+            desktop_keep_network: false,
         }
     }
 }

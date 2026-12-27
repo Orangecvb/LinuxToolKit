@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// LinuxToolKit: allow members of the "sudo" group to start the restricted
+// keep-network nearby helper through pkexec without an interactive password.
+// The helper (crates/ltk-nearby-helper) accepts only one fixed command and
+// fixed parameters; it never takes paths, addresses or credentials from the
+// caller. Install with:
+//   sudo install -m 0644 desktop/polkit/50-linuxtoolkit-nearby-helper.rules /etc/polkit-1/rules.d/
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/bin/ltk-nearby-helper" &&
+        subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});

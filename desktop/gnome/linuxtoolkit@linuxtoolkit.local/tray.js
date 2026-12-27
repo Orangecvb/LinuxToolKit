@@ -4,6 +4,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
@@ -74,7 +76,22 @@ export class TrayLayer {
         this._nearby.menu.addAction('Off · built-in phone sharing unavailable', null, null).setSensitive(false);
         this._button.menu.addMenuItem(this._nearby);
         this._connections.push([this._nearby.menu, this._nearby.menu.connect('open-state-changed',
-            (_menu, open) => { if (open) this._updateNearby(); })]);
+            (_menu, open) => {
+                if (open) {
+                    this._nearbyRendered = null;
+                    this._updateNearby();
+                    this._nearbyTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                        this._updateNearby();
+                        return GLib.SOURCE_CONTINUE;
+                    });
+                } else {
+                    this._stopNearbyTimer();
+                }
+            })]);
+        this._connections.push([Main.sessionMode, Main.sessionMode.connect('updated', () => {
+            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+                this._nearbyDialog?.close();
+        })]);
         this._connections.push([this._manage.menu, this._manage.menu.connect('open-state-changed',
             (_menu, open) => { if (open) this._buildManagement(); })]);
         this._connections.push([this._button.menu, this._button.menu.connect('open-state-changed',
@@ -96,11 +113,23 @@ export class TrayLayer {
         this._schedule();
     }
 
+    _stopNearbyTimer() {
+        if (this._nearbyTimer) {
+            GLib.source_remove(this._nearbyTimer);
+            this._nearbyTimer = 0;
+        }
+    }
+
     async _updateNearby() {
+        if (this._nearbyReading)
+            return;
+        this._nearbyReading = true;
         try {
             this.updateNearby((await this._call('Nearby'))[0]);
         } catch {
             return;
+        } finally {
+            this._nearbyReading = false;
         }
     }
 
@@ -111,6 +140,10 @@ export class TrayLayer {
         try {
             status = JSON.parse(serialized);
         } catch {
+            return;
+        }
+        if (status.outbound) {
+            this._updateOutbound(status, serialized);
             return;
         }
         const requests = status.requests.slice(0, 16);
@@ -154,6 +187,110 @@ export class TrayLayer {
             if (transfer.cancellable)
                 item.menu.addAction('Cancel transfer', command('cancel', transfer.id));
             this._nearby.menu.addMenuItem(item);
+        }
+    }
+
+    async _nearbyCommand(method, values) {
+        if (!this._alive || Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+            return;
+        try {
+            await this._call(method, '(ss)', values);
+            await this._updateNearby();
+        } catch (error) {
+            if (this._alive && !Main.sessionMode.isLocked)
+                Main.notifyError('LinuxToolKit nearby sharing', error.message);
+        }
+    }
+
+    _confirmNearbySend(batch, device, keepNetwork) {
+        if (!this._alive || this._nearbyDialog || Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+            return;
+        const dialog = new ModalDialog.ModalDialog();
+        this._nearbyDialog = dialog;
+        const names = batch.names.join(', ');
+        const extra = batch.count > batch.names.length ? ', …' : '';
+        const networkNote = keepNetwork
+            ? 'The current Wi-Fi connection is kept; an independent Wi-Fi Direct group is started instead (an administrator prompt may appear). '
+            : 'Wi-Fi may disconnect temporarily. ';
+        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
+            title: `Send to ${device.name}`,
+            description: `${batch.count} file(s), ${GLib.format_size(batch.bytes)}: ${names}${extra}
+
+` + networkNote +
+                'Confirm the phone name before continuing. ' +
+                'The phone’s native sharing protocol cannot verify the phone’s identity.',
+        }));
+        dialog.setButtons([
+            {label: 'Cancel', key: Clutter.KEY_Escape, action: () => dialog.close()},
+            {label: 'Send', action: () => {
+                dialog.close();
+                this._nearbyCommand('NearbySend', [batch.id, device.id]);
+            }},
+        ]);
+        dialog.connect('closed', () => { this._nearbyDialog = null; });
+        if (!dialog.open()) {
+            this._nearbyDialog = null;
+            dialog.destroy();
+        }
+    }
+
+    _updateOutbound(status, serialized) {
+        const unlocked = !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
+        const batch = status.batch;
+        if (unlocked && status.notifications && batch && this._nearbyBatch !== batch.id)
+            Main.notify('LinuxToolKit nearby sharing', 'Files selected. Open Nearby sharing to choose a phone.');
+        this._nearbyBatch = batch?.id;
+        if (unlocked && status.notifications && status.result && !this._nearbyResult)
+            Main.notify('LinuxToolKit nearby sharing', status.result.message);
+        this._nearbyResult = status.result;
+
+        if (!this._nearby.menu.isOpen || this._nearbyRendered === serialized)
+            return;
+        this._nearbyRendered = serialized;
+        const menu = this._nearby.menu;
+        menu.removeAll();
+        const note = text => menu.addAction(text, null, null).setSensitive(false);
+        const command = action => () => this._nearbyCommand('NearbyCommand', [action, '']);
+        if (!status.available) {
+            note('Nearby sharing is disabled');
+            return;
+        }
+        if (status.phase) {
+            const phases = status.keep_network ? {
+                scanning: 'Looking for nearby phones…',
+                starting: 'Starting the independent Wi-Fi Direct group…',
+                connecting: 'Connecting to the phone…',
+                waiting_for_phone: 'Waiting for the phone or transferring files…',
+                cancelling: 'Cancelling and cleaning up the Wi-Fi Direct group…',
+            } : {
+                scanning: 'Looking for nearby phones…',
+                starting: 'Starting the temporary Wi-Fi hotspot…',
+                connecting: 'Connecting to the phone…',
+                waiting_for_phone: 'Waiting for the phone or transferring files…',
+                cancelling: 'Cancelling and restoring Wi-Fi…',
+            };
+            note(status.phase === 'waiting_for_phone' && status.progress !== null
+                ? `Sending · ${status.progress}%` : phases[status.phase]);
+            if (status.phase !== 'cancelling')
+                menu.addAction('Cancel', command('cancel'));
+            return;
+        }
+        if (status.result)
+            note(status.result.message);
+        if (batch) {
+            note(`${batch.count} file(s) selected · ${GLib.format_size(batch.bytes)}`);
+            menu.addAction('Clear selection', command('clear'));
+        } else {
+            note('Select files using the Nautilus Nearby sharing script');
+        }
+        menu.addAction('Find nearby phones', command('scan'));
+        if (batch && !status.send_allowed)
+            note('Allow temporary Wi-Fi switching and native phone compatibility, or desktop keep-network, in Nearby settings');
+        for (const device of status.devices.slice(0, 16)) {
+            const selectable = Boolean(batch && status.send_allowed);
+            const item = menu.addAction(selectable ? `Send to ${device.name}` : device.name,
+                selectable ? () => this._confirmNearbySend(batch, device, Boolean(status.keep_network)) : null);
+            item.setSensitive(selectable);
         }
     }
 
@@ -595,6 +732,8 @@ export class TrayLayer {
 
     destroy() {
         this._alive = false;
+        this._stopNearbyTimer();
+        this._nearbyDialog?.close();
         if (this._update)
             GLib.Source.remove(this._update);
         for (const [actor, signal] of this._connections)

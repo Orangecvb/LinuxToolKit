@@ -3,10 +3,12 @@
 //! Uses `zbus` on the system bus without enabling BlueZ experimental features or restarting
 //! `bluetoothd`. Deduplicates peers by redacted session hash so raw MAC addresses are never leaked.
 
-use crate::ble_adv::{decode_sd_ffff_name, UUID_MTA_SD_FFFF};
+use crate::ble_adv::{decode_sd_ffff_name, UUID_MTA_SD_01FF};
 use crate::error::{NearbyError, Result};
 use crate::security::redact_mac;
-use crate::vendor::{classify_mta_uuid, infer_vendor, MtaVendor, MtaVersion};
+use crate::vendor::{
+    classify_mta_uuid, infer_vendor, parse_mta_6byte_service_uuid, MtaVendor, MtaVersion,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -30,6 +32,59 @@ pub struct DiscoveredPeer {
     /// RSSI in dBm if reported by BlueZ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rssi: Option<i16>,
+    /// Whether the peer advertised 5 GHz Wi-Fi Direct capability in its 6-byte service data UUID.
+    #[serde(default)]
+    pub supports_5ghz: bool,
+    /// Short 4-hex-digit sender ID decoded from a 27-byte MTA name frame when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+}
+
+/// Decoded fields extracted from a device's BLE `ServiceData` entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecodedServiceData {
+    pub(crate) name: Option<String>,
+    pub(crate) sender_id: Option<String>,
+    pub(crate) brand: Option<MtaVendor>,
+    pub(crate) supports_5ghz: bool,
+    pub(crate) has_6byte_mta: bool,
+    pub(crate) has_27byte_name: bool,
+}
+
+pub(crate) fn decode_mta_service_data_entries<'a, I>(entries: I) -> DecodedServiceData
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
+    let mut out = DecodedServiceData::default();
+    for (uuid, raw) in entries {
+        match raw.len() {
+            6 => {
+                if uuid.trim().eq_ignore_ascii_case(UUID_MTA_SD_01FF) {
+                    // 0x01ff carries `[sender_id_hi, sender_id_lo, 0, 0, 0, 0]` in MTA v1.
+                    if out.sender_id.is_none() {
+                        out.sender_id = Some(format!("{:02x}{:02x}", raw[0], raw[1]));
+                    }
+                    continue;
+                }
+                if let Some((s5g, vendor)) = parse_mta_6byte_service_uuid(uuid) {
+                    out.has_6byte_mta = true;
+                    out.supports_5ghz |= s5g;
+                    if out.brand.is_none() || out.brand == Some(MtaVendor::GenericMta) {
+                        out.brand = Some(vendor);
+                    }
+                }
+            }
+            27 => {
+                if let Some(decoded) = decode_sd_ffff_name(raw) {
+                    out.has_27byte_name = true;
+                    out.name = Some(decoded);
+                    out.sender_id = Some(format!("{:02x}{:02x}", raw[8], raw[9]));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 struct DiscoveryGuard {
@@ -168,7 +223,7 @@ pub async fn scan_mta_peers(
             }
         }
 
-        let mut sd_name: Option<String> = None;
+        let mut raw_sd_entries: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(sd_val) = dev.get("ServiceData") {
             if let Ok(dict) = sd_val.downcast_ref::<zbus::zvariant::Dict<'_, '_>>() {
                 for entry in dict.iter() {
@@ -179,34 +234,44 @@ pub async fn scan_mta_peers(
                                 matched_uuids.push(k.clone());
                             }
                         }
-                        if k.eq_ignore_ascii_case(UUID_MTA_SD_FFFF) {
-                            if let Ok(bytes) = entry.1.downcast_ref::<zbus::zvariant::Array<'_>>() {
-                                let raw: Vec<u8> = bytes
-                                    .iter()
-                                    .take(64)
-                                    .filter_map(|v| v.downcast_ref::<u8>().ok())
-                                    .collect();
-                                if let Some(decoded) = decode_sd_ffff_name(&raw) {
-                                    sd_name = Some(decoded);
-                                }
-                            }
+                        if let Ok(bytes) = entry.1.downcast_ref::<zbus::zvariant::Array<'_>>() {
+                            let raw: Vec<u8> = bytes
+                                .iter()
+                                .take(64)
+                                .filter_map(|v| v.downcast_ref::<u8>().ok())
+                                .collect();
+                            raw_sd_entries.push((k, raw));
                         }
                     }
                 }
             }
         }
 
+        let decoded_sd = decode_mta_service_data_entries(
+            raw_sd_entries
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice())),
+        );
+        // Devices like vivo OriginOS 7 may expose 0x0314 (6B) + 0x0000 (27B) in ServiceData
+        // even when BlueZ did not cache 0x3331 in UUIDs.
+        if decoded_sd.has_6byte_mta && decoded_sd.has_27byte_name {
+            versions.insert(MtaVersion::V1);
+        }
+
         if versions.is_empty() {
             continue;
         }
 
-        let raw_name = sd_name.unwrap_or(name);
+        let raw_name = decoded_sd.name.unwrap_or(name);
         let effective_name = if looks_like_mac_alias(&raw_name) {
             "MTA Peer (name hidden)".to_string()
         } else {
             raw_name
         };
-        let vendor = infer_vendor(Some(&effective_name), None);
+        let vendor = match decoded_sd.brand {
+            Some(v) if v != MtaVendor::GenericMta => v,
+            _ => infer_vendor(Some(&effective_name), None),
+        };
         if !enabled_vendors.contains(&vendor) {
             continue;
         }
@@ -227,8 +292,38 @@ pub async fn scan_mta_peers(
                 mta_versions: versions.into_iter().collect(),
                 matched_uuids,
                 rssi,
+                supports_5ghz: decoded_sd.supports_5ghz,
+                sender_id: decoded_sd.sender_id,
             });
     }
 
     Ok(peers.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_live_vivo_0000_and_0314_service_data() {
+        // Exact wire shape observed from vivo X100s / OriginOS 7 ("Orange的vivo").
+        let sd_6b = [0x39u8, 0x33, 0x37, 0x39, 0x3d, 0x2e];
+        let mut sd_27b = [0u8; 27];
+        sd_27b[8] = 0x7d;
+        sd_27b[9] = 0x2b;
+        let name = "Orange的vivo".as_bytes();
+        sd_27b[10..10 + name.len()].copy_from_slice(name);
+        sd_27b[26] = 1;
+
+        let decoded = decode_mta_service_data_entries([
+            ("00000314-0000-1000-8000-00805f9b34fb", sd_6b.as_slice()),
+            ("00000000-0000-1000-8000-00805f9b34fb", sd_27b.as_slice()),
+        ]);
+        assert!(decoded.has_6byte_mta);
+        assert!(decoded.has_27byte_name);
+        assert!(decoded.supports_5ghz);
+        assert_eq!(decoded.brand, Some(MtaVendor::Vivo));
+        assert_eq!(decoded.name.as_deref(), Some("Orange的vivo"));
+        assert_eq!(decoded.sender_id.as_deref(), Some("7d2b"));
+    }
 }

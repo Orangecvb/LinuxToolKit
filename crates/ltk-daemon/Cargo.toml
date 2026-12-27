@@ -15,6 +15,7 @@ futures-util = { version = "0.3", default-features = false }
 ltk-automation.workspace = true
 ltk-clipboard.workspace = true
 ltk-core.workspace = true
+zeroize.workspace = true
 ltk-ipc.workspace = true
 ltk-nearby.workspace = true
 ltk-platform.workspace = true
@@ -27,6 +28,7 @@ tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url = "2"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [lints]

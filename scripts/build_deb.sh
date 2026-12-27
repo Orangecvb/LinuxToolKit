@@ -14,7 +14,7 @@ PKG_NAME="linuxtoolkit"
 STAGE="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-for bin in target/release/ltk-daemon target/release/ltk-worker; do
+for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper; do
   if [ ! -x "$bin" ]; then
     echo "missing release binary: $bin (run cargo build --workspace --release --offline first)" >&2
     exit 1
@@ -30,9 +30,12 @@ mkdir -p \
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
+install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
 install -m 0644 LICENSE "${STAGE}/usr/share/doc/${PKG_NAME}/LICENSE"
 install -m 0644 README.md "${STAGE}/usr/share/doc/${PKG_NAME}/README.md"
 install -m 0644 docs/architecture.md "${STAGE}/usr/share/doc/${PKG_NAME}/architecture.md"
+mkdir -p "${STAGE}/usr/share/${PKG_NAME}/polkit"
+install -m 0644 desktop/polkit/50-linuxtoolkit-nearby-helper.rules "${STAGE}/usr/share/${PKG_NAME}/polkit/50-linuxtoolkit-nearby-helper.rules"
 cp -r desktop/gnome/linuxtoolkit@linuxtoolkit.local "${STAGE}/usr/share/${PKG_NAME}/gnome-extension/"
 find "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" -type d -exec chmod 0755 {} +
 find "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" -type f -exec chmod 0644 {} +
@@ -47,7 +50,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.35), network-manager, bluez
+Depends: libc6 (>= 2.35), network-manager, bluez, pkexec, dnsmasq-base
 Description: Pure-Rust native Linux efficiency toolkit
  Modular Linux-native productivity suite featuring file search, clipboard
  history, screenshot/OCR/translation, media recording, optional GNOME Shell 46

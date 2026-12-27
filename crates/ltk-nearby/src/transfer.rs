@@ -165,6 +165,102 @@ pub struct ReceiveTarget<'a> {
     pub expected_sha256: Option<&'a str>,
 }
 
+/// Streams `reader` into a private temporary file inside `dest_dir` when exact entry size is not
+/// known in advance (such as streaming ZIP entries using data descriptors), while strictly enforcing
+/// `max_file_bytes`, cancellation, `0o600` permissions, and race-free non-overwrite publish.
+pub fn receive_unknown_size_stream_atomic<R: Read, F: FnMut(u64)>(
+    dest_dir: &Path,
+    raw_name: &str,
+    max_file_bytes: u64,
+    cancel: &CancellationToken,
+    mut reader: R,
+    mut on_chunk: F,
+) -> Result<ReceivedFileReceipt> {
+    let safe_name = validate_safe_filename(raw_name)?;
+    let dir_meta = fs::symlink_metadata(dest_dir)
+        .map_err(|err| NearbyError::FileSafety(format!("download dir unavailable: {err}")))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(NearbyError::FileSafety(
+            "download destination must be a real directory (not a symlink)".into(),
+        ));
+    }
+
+    let nonce = random_hex_id()?;
+    let tmp_path = dest_dir.join(format!(".ltk-nearby-{nonce}.part"));
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|err| NearbyError::Io(format!("failed to create temp file: {err}")))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut written = 0u64;
+
+    let stream_res = (|| -> Result<()> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(NearbyError::Cancelled);
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|err| NearbyError::Io(format!("stream read error: {err}")))?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > max_file_bytes {
+                return Err(NearbyError::FileSafety(format!(
+                    "incoming stream exceeded maximum file size {max_file_bytes}"
+                )));
+            }
+            tmp_file
+                .write_all(&buf[..n])
+                .map_err(|err| NearbyError::Io(format!("temp write error: {err}")))?;
+            hasher.update(&buf[..n]);
+            on_chunk(n as u64);
+        }
+        tmp_file
+            .sync_all()
+            .map_err(|err| NearbyError::Io(format!("temp fsync failed: {err}")))?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+    if let Err(err) = stream_res {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            tracing::warn!(error = %rm_err, "failed to remove temporary staging file");
+        }
+        return Err(err);
+    }
+
+    let actual_sha = hex_digest(hasher.finalize());
+    let (final_name, final_path) = match publish_no_overwrite(&tmp_path, dest_dir, &safe_name) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                tracing::warn!(error = %rm_err, "failed to remove temporary staging file");
+            }
+            return Err(err);
+        }
+    };
+    if let Err(rm_err) = fs::remove_file(&tmp_path) {
+        tracing::warn!(error = %rm_err, "failed to remove temporary staging file");
+    }
+    if let Ok(dir) = File::open(dest_dir) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(ReceivedFileReceipt {
+        final_name,
+        final_path,
+        size_bytes: written,
+        sha256: actual_sha,
+        checksum_verified: false,
+    })
+}
+
 /// Streams `reader` into a private temporary file inside `target.dest_dir`, verifies exact length
 /// and optional SHA-256, checks cancellation, and atomically publishes without overwriting existing files.
 ///

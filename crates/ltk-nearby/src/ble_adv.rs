@@ -9,6 +9,7 @@
 //!
 //! Plaintext P2P PSKs received on `CHAR_P2P` are never logged and are zeroized after callback dispatch.
 
+use crate::crypto::BleEcdhKeypair;
 use crate::error::{NearbyError, Result};
 use crate::vendor::{
     UUID_MTA_V1_ADV, UUID_MTA_V1_CHAR_P2P, UUID_MTA_V1_CHAR_STATUS, UUID_MTA_V1_GATT_SERVICE,
@@ -45,28 +46,44 @@ pub struct IncomingP2pHandshake {
     /// Sender session identifier.
     #[serde(default)]
     pub id: Option<String>,
+    /// Sender human-readable device name (e.g. `"Orange的vivo"`), when sent by OriginOS / MTA peers.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Temporary Wi-Fi Direct / hotspot SSID.
     pub ssid: String,
     /// Temporary Wi-Fi Direct / hotspot PSK (zeroized on drop; never logged!).
     pub psk: String,
     /// Sender MAC field as reported in GATT payload (may be encrypted if `key` is set).
     pub mac: String,
+    /// Optional Wi-Fi operating frequency in MHz (e.g. `5180` for 5 GHz ch 36).
+    #[serde(default)]
+    pub freq: Option<u32>,
+    /// Optional file count advertised by sender.
+    #[serde(default)]
+    pub count: Option<u32>,
     /// Sender transfer port.
     pub port: u16,
     /// Optional peer ephemeral public key (base64).
     #[serde(default)]
     pub key: Option<String>,
+    /// Set when `ssid`/`psk`/`mac` arrived encrypted with the session ECDH key and were decrypted.
+    #[serde(skip)]
+    pub encrypted: bool,
 }
 
 impl std::fmt::Debug for IncomingP2pHandshake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncomingP2pHandshake")
             .field("id", &self.id)
+            .field("name", &self.name)
             .field("ssid", &"<redacted>")
             .field("psk", &"<redacted>")
             .field("mac", &"<redacted>")
+            .field("freq", &self.freq)
+            .field("count", &self.count)
             .field("port", &self.port)
             .field("has_key", &self.key.is_some())
+            .field("encrypted", &self.encrypted)
             .finish()
     }
 }
@@ -77,6 +94,37 @@ impl Drop for IncomingP2pHandshake {
         self.ssid.zeroize();
         self.mac.zeroize();
     }
+}
+
+/// Decrypts `ssid`/`psk`/`mac` of an incoming `CHAR_P2P` handshake when the phone sent `key`
+/// (MTA ECDH P-256 + AES-256-CTR; see MIT CatShare `GattServerService`/`BleSecurity`).
+///
+/// Returns `Ok(())` unchanged for legacy plaintext handshakes (`key == None`). On success the
+/// ciphertext fields are zeroized before being replaced with the decrypted plaintext strings.
+pub fn decrypt_incoming_handshake(
+    hs: &mut IncomingP2pHandshake,
+    keypair: &BleEcdhKeypair,
+) -> Result<()> {
+    let Some(peer_key) = hs.key.take() else {
+        return Ok(());
+    };
+    let cipher = keypair.derive_cipher(&peer_key)?;
+    let ssid = cipher.decrypt_base64(&hs.ssid)?;
+    let psk = cipher.decrypt_base64(&hs.psk)?;
+    let mac = cipher.decrypt_base64(&hs.mac)?;
+    if ssid.is_empty() || ssid.len() > 32 || psk.len() < 8 || psk.len() > 63 {
+        return Err(NearbyError::Protocol(
+            "decrypted CHAR_P2P SSID/PSK failed length validation".into(),
+        ));
+    }
+    hs.ssid.zeroize();
+    hs.psk.zeroize();
+    hs.mac.zeroize();
+    hs.ssid = ssid;
+    hs.psk = psk;
+    hs.mac = mac;
+    hs.encrypted = true;
+    Ok(())
 }
 
 /// Encodes the 6-byte `0x01ff` MTA service data frame.
@@ -145,17 +193,25 @@ const MTA_V1_ADV_UUID_LE: [u8; 16] = [
     0x89, 0x67, 0x45, 0x23, 0x81, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x31, 0x33, 0x00, 0x00,
 ];
 
+/// Encodes the exact 28-byte legacy `ADV_IND` payload without the 3-byte `Flags` prefix
+/// (`0x3331` + `0x01ff`), for use with `btmgmt add-ext-adv-params -c -g ...` + `add-ext-adv-data`.
+pub fn encode_legacy_adv_payload(sender_id: [u8; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(&[0x11, 0x07]);
+    out.extend_from_slice(&MTA_V1_ADV_UUID_LE);
+    let sd = encode_sd_01ff(sender_id);
+    out.extend_from_slice(&[0x09, 0x16, 0xff, 0x01]);
+    out.extend_from_slice(&sd);
+    out
+}
+
 /// Encodes the exact 31-byte legacy `ADV_IND` payload (`Flags` + `0x3331` + `0x01ff`).
 ///
 /// Verified against live vivo X100s / OriginOS 7 discovery via Linux kernel MGMT (`btmgmt add-adv`).
 pub fn encode_legacy_adv_data(sender_id: [u8; 2]) -> Vec<u8> {
     let mut out = Vec::with_capacity(31);
     out.extend_from_slice(&[0x02, 0x01, 0x06]);
-    out.extend_from_slice(&[0x11, 0x07]);
-    out.extend_from_slice(&MTA_V1_ADV_UUID_LE);
-    let sd = encode_sd_01ff(sender_id);
-    out.extend_from_slice(&[0x09, 0x16, 0xff, 0x01]);
-    out.extend_from_slice(&sd);
+    out.extend_from_slice(&encode_legacy_adv_payload(sender_id));
     out
 }
 
@@ -448,6 +504,7 @@ impl StatusCharObj {
 
 struct P2pCharObj {
     tx: mpsc::Sender<IncomingP2pHandshake>,
+    keypair: Arc<BleEcdhKeypair>,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -484,7 +541,13 @@ impl P2pCharObj {
         }
         let parsed = serde_json::from_slice::<IncomingP2pHandshake>(&value);
         value.zeroize();
-        let req = parsed.map_err(|_| fdo::Error::InvalidArgs("invalid CHAR_P2P JSON".into()))?;
+        let mut req =
+            parsed.map_err(|_| fdo::Error::InvalidArgs("invalid CHAR_P2P JSON".into()))?;
+        if let Err(err) = decrypt_incoming_handshake(&mut req, &self.keypair) {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "CHAR_P2P decryption failed: {err}"
+            )));
+        }
         let _ = self.tx.try_send(req);
         Ok(())
     }
@@ -661,9 +724,12 @@ pub async fn start_mta_advertiser_with_mode(
     getrandom::fill(&mut sender_id)
         .map_err(|err| NearbyError::Io(format!("getrandom failed: {err}")))?;
 
+    // Advertise a fresh per-session P-256 public key so MTA peers encrypt CHAR_P2P credentials
+    // (matches MIT CatShare `GattServerService`; legacy plaintext peers keep sending plaintext).
+    let ecdh_keypair = Arc::new(BleEcdhKeypair::generate()?);
     let status_json = serde_json::json!({
         "state": 0,
-        "key": serde_json::Value::Null,
+        "key": ecdh_keypair.public_key_base64(),
         "mac": "02:00:00:00:00:00"
     });
     let status_bytes =
@@ -750,7 +816,13 @@ pub async fn start_mta_advertiser_with_mode(
         )));
     }
     if let Err(e) = server
-        .at(GATT_CHAR_P2P_PATH, P2pCharObj { tx: p2p_tx })
+        .at(
+            GATT_CHAR_P2P_PATH,
+            P2pCharObj {
+                tx: p2p_tx,
+                keypair: Arc::clone(&ecdh_keypair),
+            },
+        )
         .await
     {
         handle.stop().await;
@@ -1123,15 +1195,90 @@ mod tests {
     fn redacts_incoming_handshake_debug_output() {
         let hs = IncomingP2pHandshake {
             id: Some("1234".into()),
+            name: Some("Orange的vivo".into()),
             ssid: "DIRECT-secret".into(),
             psk: "super-secret-psk".into(),
             mac: "AA:BB:CC:DD:EE:FF".into(),
+            freq: Some(5180),
+            count: Some(1),
             port: 8443,
             key: None,
+            encrypted: false,
         };
         let dbg = format!("{hs:?}");
         assert!(!dbg.contains("super-secret-psk"));
         assert!(!dbg.contains("AA:BB:CC"));
         assert!(!dbg.contains("DIRECT-secret"));
+        assert!(dbg.contains("5180"));
+    }
+
+    #[test]
+    fn decrypts_encrypted_char_p2p_and_passes_plaintext_through() -> Result<()> {
+        // Advertiser (Linux GATT server) and phone ephemeral keypairs.
+        let server_kp = BleEcdhKeypair::generate()?;
+        let phone_kp = BleEcdhKeypair::generate()?;
+        let phone_cipher = phone_kp.derive_cipher(server_kp.public_key_base64())?;
+
+        // Phone reads CHAR_STATUS.key (server pubkey), derives AES-CTR cipher, encrypts fields,
+        // and includes its own public key in CHAR_P2P (matching MIT CatShare GattServerService).
+        let json = serde_json::json!({
+            "id": "9379",
+            "name": "Orange的vivo",
+            "ssid": phone_cipher.encrypt_base64("DIRECT-vv-abcd12"),
+            "psk": phone_cipher.encrypt_base64("s3cr3tPw"),
+            "mac": phone_cipher.encrypt_base64("02:11:22:33:44:55"),
+            "freq": 5180,
+            "count": 2,
+            "port": 10113,
+            "key": phone_kp.public_key_base64(),
+        });
+        let bytes = serde_json::to_vec(&json).map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        let mut hs: IncomingP2pHandshake =
+            serde_json::from_slice(&bytes).map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        assert!(hs.key.is_some());
+        assert!(!hs.encrypted);
+
+        decrypt_incoming_handshake(&mut hs, &server_kp)?;
+        assert_eq!(hs.ssid, "DIRECT-vv-abcd12");
+        assert_eq!(hs.psk, "s3cr3tPw");
+        assert_eq!(hs.mac, "02:11:22:33:44:55");
+        assert_eq!(hs.freq, Some(5180));
+        assert_eq!(hs.count, Some(2));
+        assert_eq!(hs.port, 10113);
+        assert!(hs.key.is_none());
+        assert!(hs.encrypted);
+        let dbg = format!("{hs:?}");
+        assert!(!dbg.contains("s3cr3tPw"));
+
+        // Legacy plaintext handshake (no `key`) is accepted untouched.
+        let plain_json = serde_json::json!({
+            "ssid": "DIRECT-plain",
+            "psk": "plainPsk1",
+            "mac": "02:00:00:00:00:01",
+            "port": 40000,
+        });
+        let plain_bytes =
+            serde_json::to_vec(&plain_json).map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        let mut plain: IncomingP2pHandshake = serde_json::from_slice(&plain_bytes)
+            .map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        decrypt_incoming_handshake(&mut plain, &server_kp)?;
+        assert_eq!(plain.ssid, "DIRECT-plain");
+        assert_eq!(plain.psk, "plainPsk1");
+        assert!(!plain.encrypted);
+
+        // Wrong/garbage peer key must fail closed without emitting plaintext.
+        let bad_json = serde_json::json!({
+            "ssid": "AAAA",
+            "psk": "BBBB",
+            "mac": "CCCC",
+            "port": 40000,
+            "key": "not-a-valid-spki-key",
+        });
+        let bad_bytes =
+            serde_json::to_vec(&bad_json).map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        let mut bad: IncomingP2pHandshake =
+            serde_json::from_slice(&bad_bytes).map_err(|e| NearbyError::Protocol(e.to_string()))?;
+        assert!(decrypt_incoming_handshake(&mut bad, &server_kp).is_err());
+        Ok(())
     }
 }

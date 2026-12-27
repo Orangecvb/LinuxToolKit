@@ -293,6 +293,42 @@ pub fn builtin_vendor_profiles() -> Vec<VendorProfile> {
     ]
 }
 
+/// Parses an MTA v1 6-byte `ServiceData` 16-bit UUID (`0000XXYY-0000-1000-8000-00805f9b34fb`).
+///
+/// Matches the public MTA wire encoding documented in MIT CatShare (`ShareActivity.kt` / `DeviceUtils.kt`):
+/// - `XX` bit 0 indicates 5 GHz Wi-Fi Direct support (`0x01`, `0x03`, `0x07`, etc.)
+/// - `YY` encodes the vendor brand ID (`10..=19` OPPO / `11` realme, `20..=29` vivo,
+///   `30..=39` Xiaomi, `41..=45` OnePlus, `50..=59` Meizu, `100..=109` Lenovo, `0xff` generic).
+pub fn parse_mta_6byte_service_uuid(uuid: &str) -> Option<(bool, MtaVendor)> {
+    let lower = uuid.trim().to_ascii_lowercase();
+    let short_hex = if lower.len() == 36
+        && lower.starts_with("0000")
+        && lower.ends_with("-0000-1000-8000-00805f9b34fb")
+    {
+        &lower[4..8]
+    } else if lower.len() == 4 {
+        lower.as_str()
+    } else {
+        return None;
+    };
+    let val = u16::from_str_radix(short_hex, 16).ok()?;
+    let flags_byte = (val >> 8) as u8;
+    let brand_byte = (val & 0xff) as u8;
+    let supports_5ghz = (flags_byte & 0x01) != 0;
+    let vendor = match brand_byte {
+        11 => MtaVendor::Realme,
+        10..=19 => MtaVendor::Oppo,
+        20..=29 => MtaVendor::Vivo,
+        30..=39 => MtaVendor::Xiaomi,
+        41..=45 => MtaVendor::OnePlus,
+        50..=59 => MtaVendor::Meizu,
+        100..=109 => MtaVendor::Lenovo,
+        70..=75 | 0xff => MtaVendor::GenericMta,
+        _ => return None,
+    };
+    Some((supports_5ghz, vendor))
+}
+
 /// Checks whether a normalized UUID string matches an MTA v1 or v2 service hint.
 pub fn classify_mta_uuid(uuid: &str) -> Option<MtaVersion> {
     let lower = uuid.trim().to_ascii_lowercase();
@@ -496,6 +532,39 @@ mod tests {
         assert_eq!(
             infer_vendor(Some("Unknown Phone"), None),
             MtaVendor::GenericMta
+        );
+
+        assert_eq!(
+            parse_mta_6byte_service_uuid("00000314-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::Vivo))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("00000714-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::Vivo))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("0000010a-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::Oppo))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("0000010b-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::Realme))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("0000011e-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::Xiaomi))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("00000129-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::OnePlus))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("000001ff-0000-1000-8000-00805f9b34fb"),
+            Some((true, MtaVendor::GenericMta))
+        );
+        assert_eq!(
+            parse_mta_6byte_service_uuid("00001800-0000-1000-8000-00805f9b34fb"),
+            None
         );
     }
 
