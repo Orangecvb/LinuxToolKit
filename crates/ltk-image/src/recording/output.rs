@@ -29,50 +29,86 @@ impl Format {
         }
     }
 
-    fn export_args(self) -> &'static [&'static str] {
+    fn export_args(self, filter: Option<&str>) -> Vec<String> {
+        let chain = |tail: &str| match (filter, tail.is_empty()) {
+            (Some(prefix), false) => Some(format!("{prefix},{tail}")),
+            (Some(prefix), true) => Some(prefix.to_owned()),
+            (None, false) => Some(tail.to_owned()),
+            (None, true) => None,
+        };
+        let mut args = Vec::new();
         match self {
-            Self::Mkv => &["-map", "0:a:0?", "-c", "copy", "-f", "matroska"],
-            Self::Mp4 => &[
-                "-map",
-                "0:a:0?",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-vf",
-                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-            ],
-            Self::Gif => &[
-                "-an",
-                "-vf",
-                "fps=15,split[a][b];[a]palettegen[p];[b][p]paletteuse",
-                "-loop",
-                "0",
-                "-f",
-                "gif",
-            ],
-            Self::Webp => &[
-                "-an",
-                "-vf",
-                "fps=15",
-                "-c:v",
-                "libwebp_anim",
-                "-quality",
-                "80",
-                "-loop",
-                "0",
-                "-f",
-                "webp",
-            ],
+            Self::Mkv if filter.is_none() => extend(
+                &mut args,
+                &["-map", "0:a:0?", "-c", "copy", "-f", "matroska"],
+            ),
+            Self::Mkv => {
+                extend(&mut args, &["-map", "0:a:0?"]);
+                if let Some(chain) = chain("") {
+                    extend(&mut args, &["-vf"]);
+                    args.push(chain);
+                }
+                extend(
+                    &mut args,
+                    &[
+                        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a",
+                        "aac", "-f", "matroska",
+                    ],
+                );
+            }
+            Self::Mp4 => {
+                extend(
+                    &mut args,
+                    &["-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast"],
+                );
+                if let Some(chain) = chain("pad=ceil(iw/2)*2:ceil(ih/2)*2") {
+                    extend(&mut args, &["-vf"]);
+                    args.push(chain);
+                }
+                extend(
+                    &mut args,
+                    &[
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                    ],
+                );
+            }
+            Self::Gif => {
+                extend(&mut args, &["-an"]);
+                if let Some(chain) = chain("fps=15,split[a][b];[a]palettegen[p];[b][p]paletteuse") {
+                    extend(&mut args, &["-vf"]);
+                    args.push(chain);
+                }
+                extend(&mut args, &["-loop", "0", "-f", "gif"]);
+            }
+            Self::Webp => {
+                extend(&mut args, &["-an"]);
+                if let Some(chain) = chain("fps=15") {
+                    extend(&mut args, &["-vf"]);
+                    args.push(chain);
+                }
+                extend(
+                    &mut args,
+                    &[
+                        "-c:v",
+                        "libwebp_anim",
+                        "-quality",
+                        "80",
+                        "-loop",
+                        "0",
+                        "-f",
+                        "webp",
+                    ],
+                );
+            }
         }
+        args
     }
 
     pub fn supports_audio(self) -> bool {
@@ -156,8 +192,12 @@ pub(super) fn check_space(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_encoder(format: Format) -> Result<()> {
-    if format == Format::Mkv {
+fn extend(args: &mut Vec<String>, values: &[&str]) {
+    args.extend(values.iter().map(|value| (*value).to_owned()));
+}
+
+pub(super) fn check_encoder(format: Format, filtered: bool) -> Result<()> {
+    if format == Format::Mkv && !filtered {
         return Ok(());
     }
     let encoders = Command::new("ffmpeg")
@@ -168,8 +208,7 @@ pub(super) fn check_encoder(format: Format) -> Result<()> {
     }
     let encoders = String::from_utf8(encoders.stdout)?;
     let required: &[&str] = match format {
-        Format::Mkv => &[],
-        Format::Mp4 => &["libx264", "aac"],
+        Format::Mkv | Format::Mp4 => &["libx264", "aac"],
         Format::Gif => &["gif"],
         Format::Webp => &["libwebp_anim"],
     };
@@ -184,7 +223,12 @@ pub(super) fn check_encoder(format: Format) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn export(input: &Path, destination: &Destination) -> Result<()> {
+pub(super) async fn export(
+    input: &Path,
+    destination: &Destination,
+    filter: Option<&str>,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if !input.metadata()?.is_file() {
         return Err("choose a local Matroska recording file".into());
     }
@@ -220,7 +264,7 @@ pub(super) async fn export(input: &Path, destination: &Destination) -> Result<()
             "-threads",
             "4",
         ])
-        .args(destination.format.export_args())
+        .args(destination.format.export_args(filter))
         .arg(stage.path())
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -242,6 +286,7 @@ pub(super) async fn export(input: &Path, destination: &Destination) -> Result<()
     if !status.success() || stage.as_file().metadata()?.len() == 0 {
         return Err(format!("FFmpeg did not produce a usable export ({status})").into());
     }
+    before_publish()?;
     destination.publish(stage.path())
 }
 

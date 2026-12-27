@@ -2,6 +2,7 @@
 mod output;
 mod pipeline;
 mod portal;
+mod studio;
 
 use crate::Result;
 use clap::{Args, Subcommand, ValueEnum};
@@ -21,6 +22,8 @@ pub(crate) enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Preview or export an edited recording: crop, auto-scale, optional keystrokes.
+    Studio(studio::Studio),
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -116,7 +119,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
                     Err(error) => eprintln!("Optional audio unavailable: {error}"),
                 }
                 for (format, name) in [(Format::Mp4, "MP4"), (Format::Gif, "GIF"), (Format::Webp, "WebP")] {
-                    match output::check_encoder(format) {
+                    match output::check_encoder(format, false) {
                         Ok(()) => println!("{name} encoder available"),
                         Err(error) => eprintln!("{name} export unavailable: {error}"),
                     }
@@ -126,9 +129,10 @@ pub(crate) fn run(command: Command) -> Result<()> {
             Command::Record(options) => record(options).await,
             Command::Export { input, output } => {
                 let destination = Destination::new(&output)?;
-                output::check_encoder(destination.format)?;
-                output::export(&input, &destination).await
+                output::check_encoder(destination.format, false)?;
+                studio::export_guarded(&input, &destination, None).await
             }
+            Command::Studio(options) => studio::run(options).await,
         }
     })
 }
@@ -141,7 +145,7 @@ async fn record(options: Record) -> Result<()> {
         );
     }
     pipeline::check_plugins(options.audio.is_some())?;
-    output::check_encoder(destination.format)?;
+    output::check_encoder(destination.format, false)?;
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -177,7 +181,7 @@ async fn record(options: Record) -> Result<()> {
     let result = if destination.format == Format::Mkv {
         destination.publish(&scratch.path)
     } else {
-        output::export(&scratch.path, &destination).await
+        output::export(&scratch.path, &destination, None, || Ok(())).await
     };
     if result.is_err() {
         scratch.preserve();

@@ -65,6 +65,22 @@ target/debug/ltk-image recording export crop.mkv -o crop.webp
 
 按 Ctrl+C 正常结束并保存。保存路径须位于已存在的目录，输出权限为 `0600`，已有路径会被拒绝。如果磁盘可用空间低于 256 MiB，录制或导出会停止。录制或导出失败时，已写入的录制数据保留在目标目录下私有的 `.ltk-recording-*/recording.mkv`。进程被强制终止时，可在同一位置查找原始录制，进程退出后用 `recording export` 尝试恢复到新文件。恢复范围取决于中断前已写入的帧。
 
+## 演播室
+
+`recording studio` 对本地 Matroska 录制做后期处理：裁剪、按比例自动缩放、可选的按键展示叠加、单帧预览与导出。源录制只读，结果写入新文件。
+
+```bash
+target/debug/ltk-image recording studio window.mkv --height 720 --crop 40,20,1280,720 -o edited.mp4
+target/debug/ltk-image recording studio window.mkv --width 640 --preview frame.png --at 1.5
+target/debug/ltk-image recording studio window.mkv --keys keys.jsonl --preview frame.png --at 2.0 -o edited.webp
+```
+
+- `--crop x,y,宽,高` 先裁剪；`--height` 或 `--width` 指定一边后另一边按宽高比自动计算并取偶数，例如 640×360 指定 `--height 100` 得到 150×100。输出每边 2–8192 像素且总像素不超过 16M。
+- `--preview` 与 `--at 秒` 用与导出一致的滤镜链渲染单帧 PNG，至少指定 `--output` 或 `--preview` 之一。
+- 按键展示默认关闭，录屏与演播室都不采集键盘。启用时用 `--keys` 提供本地 JSONL 轨道，每行 `{"t":秒,"label":"Ctrl+C","duration":秒,"sensitive":false}`；`duration` 省略为 1 秒（允许 0.05–10），`label` 限 1–24 个 ASCII 字母、数字、空格或 `+ - _ = / .`，`--font` 指向受信任的本地字体。`"sensitive": true` 的事件被跳过且不参与叠加。
+- 导出格式同录制：MP4 与带滤镜的 MKV 将视频重编码为 H.264 并保留音频，无滤镜的 MKV 直接重封装，GIF 和 WebP 只含画面。输出 0600 且拒绝覆盖已有路径。
+- 导出前后校验源录制的 SHA-256，不一致时失败且不发布。`.ltk-recording-*` 私有暂存目录中的恢复文件受熔断保护：同一文件连续 3 次导出失败后后续尝试直接拒绝；检查后删除该目录中的 `.recovery-state` 可重试，成功导出会清除状态。
+
 ## 预览
 
 `preview` 支持图片和不超过 1 MiB 的 UTF-8 文本（TXT、Markdown、CSV、JSON、TOML、LOG）。文档按纯文本展示，不执行脚本或加载外部资源。加减按钮调整显示比例，点击百分比复位。按下“置顶菜单”可请求桌面显示窗口菜单，GNOME 默认也可用 Alt+空格。选择“总在最前”切换置顶，是否提供该选项由合成器决定。
