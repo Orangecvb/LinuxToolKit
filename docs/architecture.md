@@ -40,6 +40,60 @@
 - `SingleInstanceLock` 基于 `flock(2)`，`Drop` 时显式执行 `flock(Unlock)` 防止并发 `fork` 窗口残留锁。
 - `WorkerSupervisor` 按需拉起 `ltk-worker`，默认 `max_restarts = 3` / `window_secs = 60` 指数退避与熔断。
 
+## GNOME 窗口与快捷键
+
+GNOME Shell 46 Wayland 的窗口操作需要可选的 [LinuxToolKit Desktop Bridge](../desktop/gnome/linuxtoolkit@linuxtoolkit.local/)。将扩展目录复制到当前用户的 `${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/`，保留目录名 `linuxtoolkit@linuxtoolkit.local`。首次安装后注销并重新登录，然后在 GNOME 扩展管理器中启用。停用扩展会立即解除 LinuxToolKit 注册的快捷键并关闭桥接接口。卸载前先停用，再在扩展管理器中移除用户扩展。
+
+```bash
+ltk-daemon window status
+ltk-daemon window apply tile top-left
+ltk-daemon window apply move 2
+ltk-daemon window apply switch 2
+ltk-daemon window bind '<Super><Shift>F11' tile left
+ltk-daemon window unbind '<Super><Shift>F11'
+```
+
+工作区使用从 1 开始的当前编号。分区支持左右、上下、四角和整个工作区域，按焦点窗口所在显示器扣除面板后的工作区域计算。应用的窗口尺寸限制仍由合成器处理。快捷键由用户显式注册，在当前扩展会话生效；组合键不可用时返回冲突错误。锁定屏幕时拒绝调用，活动概览中暂停窗口操作。KDE 和 X11 需要各自的后端。
+
+Rust CLI 通过会话 D-Bus 查询 `org.gnome.Shell` 的当前拥有者，再向该连接上的 `org.linuxtoolkit.Window1` 发送有超时的请求。扩展仅处理预定义的窗口动作、工作区切换和快捷键，不枚举窗口标题，也无需运行 LinuxToolKit 守护进程。
+
+## 系统托盘与附近互传入口
+
+`ltk-daemon tray list` 从当前会话已有的 StatusNotifier watcher 读取宿主状态和注册项，并将每项解析到当前 D-Bus 所有者和对象路径。输出为 JSON。不同注册名指向同一个所有者和对象路径时只保留一项，已退出、格式错误和超出限额的注册项计入 `skipped`。命令无需启用 GNOME 桥接扩展，无需注册额外 watcher 或宿主。
+
+`ltk-daemon tray inspect <registration>` 查询单项属性，`tray menu <registration>` 读取有大小、深度和节点上限的 DBusMenu，`tray invoke <registration> <action>` 调用该项公开的激活、次级激活、上下文菜单或滚轮动作。注册名取自 `tray list`。应用退出或不提供对应能力时，命令返回明确错误。
+
+启用 GNOME 扩展后运行 `ltk-daemon desktop run` 打开可选的桌面服务。桥接复用 Ubuntu AppIndicator 的现有图标、菜单和动作；附加 `--bounded-tray` 可改由扩展内的有界渲染器显示图标与菜单（单图标 ≤ 20 KiB PNG / 64×64、菜单有深度与节点上限，异常或超时时回退，需当前扩展支持）。在图标上按住 Shift 拖动可调整顶栏顺序、移入折叠区或从折叠区拖回顶栏。“Manage tray icons”提供键盘排序、移动、隐藏和恢复。拖拽目标显示插入提示，按 Esc 可取消。无法稳定区分的同应用实例共享一条布局规则。服务退出或扩展停用后，图标交还原宿主。
+
+在没有 StatusNotifier watcher 的会话中，`ltk-daemon tray serve-watcher` 可为外部 SNI 图标和宿主提供注册服务。它校验注册方的 D-Bus 名称所有权，在名称丢失时移除条目，遇到已有 watcher 即退出。`ltk-daemon tray watch` 以 JSON Lines 输出当前 watcher 的注册与宿主变化。
+
+布局保存到 `$XDG_CONFIG_HOME/linuxtoolkit/desktop.json`。该文件支持图标大小 `icon_size`、左右间距 `spacing`、折叠区列数 `columns` 和逐项 `alias`、主题图标名 `icon`、符号图标颜色 `color`（`#RRGGBB`）。逐项 `actions` 可为 `click`、`double_click`、`long_press`、`middle_click`、`scroll` 配置 `activate`、`secondary_activate`、`menu`、`context_menu` 或 `ignore`。省略 `actions` 时使用原宿主的点击和滚动行为。使用 `ltk-daemon desktop config` 查看当前配置与默认值。在服务停止时编辑配置，重启后应用。
+
+托盘中的 “Nearby sharing” 显示原生互传可用性与可见性，提供设备、确认请求和传输状态入口。未连接互传后端时，相关操作显示为不可用。
+
+## GNOME 手势与输入映射
+
+`ltk-daemon desktop run --enable-input` 在当前会话启用 `desktop.json` 中明确配置的规则。默认关闭。每条规则可使用 GNOME 应用 ID 限定作用范围，例如 `org.gnome.TextEditor.desktop`。同一事件优先匹配当前应用的规则，再匹配全局规则。
+
+```json
+{
+  "schema_version": 1,
+  "rules": [
+    {"application": "org.gnome.TextEditor.desktop",
+     "trigger": {"kind": "swipe", "fingers": 4, "direction": "left"},
+     "action": "tile_left"},
+    {"trigger": {"kind": "shortcut", "accelerator": "<Super><Shift>F9"},
+     "action": "next_workspace"},
+    {"trigger": {"kind": "button", "button": 8},
+     "action": "middle_click"}
+  ]
+}
+```
+
+动作包括 `tile_left`、`tile_right`、`previous_workspace`、`next_workspace`、`primary_click`、`middle_click` 和 `media_play_pause`。滑动方向使用触控板的实际移动方向。Shell 只处理已配置的事件，输入权限基于当前 GNOME 会话，映射无需读取 evdev 或提权。锁屏、活动概览或焦点窗口改变时丢弃未执行动作。合成鼠标点击只在光标位置保持不变且仍指向焦点窗口时发送。映射输入的额外鼠标键与注入输出的按键范围独立，防止输出再次触发同一映射。
+
+按 `Super+Shift+F12`、从托盘选择 “Stop input mappings” 或运行 `ltk-daemon desktop stop-input` 可立即停用输入映射。应急快捷键不可用时，输入映射保持关闭。GNOME 已占用的快捷键会报冲突。停止桌面服务或停用扩展会解除快捷键并释放虚拟输入设备。
+
 ## 日志脱敏
 
 `RedactingMakeWriter` 在写入 stderr 前对 Bearer 令牌、`api_key`/`password`/`token`/`secret`/`private_key`、常见前缀密钥与 PEM 私钥块统一脱敏。

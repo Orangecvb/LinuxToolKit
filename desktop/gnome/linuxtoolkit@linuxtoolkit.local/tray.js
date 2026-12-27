@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+const MAX_ICONS = 64;
+const REGIONS = {panel: 'Show in top bar', overflow: 'Move to overflow', hidden: 'Hide'};
+
+function reparent(actor, parent, index = -1) {
+    const previous = actor.get_parent();
+    if (previous === parent) {
+        if (index !== -1 && parent.get_children()[index] !== actor)
+            parent.set_child_at_index(actor, index);
+        return;
+    }
+    previous?.remove_child(actor);
+    if (index === -1)
+        parent.add_child(actor);
+    else
+        parent.insert_child_at_index(actor, Math.min(index, parent.get_n_children()));
+}
+
+function stableId(role, actor) {
+    const value = actor._indicator?.id;
+    const id = typeof value === 'string' ? value.slice(0, 1024).trim().replace(/[\x00-\x1f\x7f-\x9f]/g, '') : '';
+    const proxy = actor._indicator?._proxy;
+    const bus = proxy?.g_name;
+    if (id) {
+        // A static well-known name can distinguish independently named instances.
+        // Process/session names cannot be used to restore a particular instance.
+        const stableBus = typeof bus === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(bus)
+            && !/(?:^|\.)StatusNotifierItem(?:[.-]|$)/i.test(bus);
+        const path = proxy?.g_object_path;
+        const distinctPath = typeof path === 'string' && path !== '/StatusNotifierItem'
+            && path !== '/' && /^\/(?:[A-Za-z0-9_]+\/?)+$/.test(path);
+        const key = stableBus ? `${id}@${bus}${distinctPath ? path : ''}` : id;
+        return new GLib.Variant('s', key).get_size() <= 193
+            ? key
+            : `sha256:${GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, key, -1)}`;
+    }
+    return role.replace(/^appindicator-(:[\d.]+@)?/, '').slice(0, 48);
+}
+
+export class TrayLayer {
+    constructor(settings, call, bounded = false) {
+        this._settings = settings;
+        this._call = call;
+        this._prefix = bounded ? 'linuxtoolkit-sni-' : 'appindicator-';
+        this._records = new Map();
+        this._rows = [];
+        this._panelBoxes = [Main.panel._leftBox, Main.panel._centerBox, Main.panel._rightBox];
+        this._connections = [];
+        this._alive = true;
+        this._requests = new Set();
+
+        this._button = new PanelMenu.Button(0.5, 'LinuxToolKit tray');
+        this._overflowMenus = new PopupMenu.PopupMenuManager(this._button);
+        this._button.add_child(new St.Icon({
+            icon_name: 'view-more-symbolic', style_class: 'system-status-icon',
+        }));
+        const overflowSection = new PopupMenu.PopupMenuSection();
+        this._overflow = new St.BoxLayout({vertical: true, reactive: true});
+        this._hidden = new St.Widget({visible: false});
+        overflowSection.actor.add_child(this._overflow);
+        overflowSection.actor.add_child(this._hidden);
+        this._button.menu.addMenuItem(overflowSection);
+        this._manage = new PopupMenu.PopupSubMenuMenuItem('Manage tray icons');
+        this._button.menu.addMenuItem(this._manage);
+        this._nearby = new PopupMenu.PopupSubMenuMenuItem('Nearby sharing');
+        this._nearby.menu.addAction('Off · built-in phone sharing unavailable', null, null).setSensitive(false);
+        this._button.menu.addMenuItem(this._nearby);
+        this._connections.push([this._nearby.menu, this._nearby.menu.connect('open-state-changed',
+            (_menu, open) => { if (open) this._updateNearby(); })]);
+        this._connections.push([this._manage.menu, this._manage.menu.connect('open-state-changed',
+            (_menu, open) => { if (open) this._buildManagement(); })]);
+        this._connections.push([this._button.menu, this._button.menu.connect('open-state-changed',
+            (_menu, open) => { if (!open) this._overflowMenus.activeMenu?.close(); })]);
+        Main.panel.addToStatusArea('linuxtoolkit-tray', this._button);
+        for (const box of this._panelBoxes) {
+            this._connections.push([box, box.connect('child-added', (_box, child) => {
+                for (const record of this._records.values()) {
+                    if (record.actor.container === child && record.parent !== box) {
+                        record.parent = box;
+                        record.index = box.get_children().indexOf(child);
+                        break;
+                    }
+                }
+                this._schedule();
+            })]);
+            this._connections.push([box, box.connect('child-removed', () => this._schedule())]);
+        }
+        this._schedule();
+    }
+
+    async _updateNearby() {
+        try {
+            this.updateNearby((await this._call('Nearby'))[0]);
+        } catch {
+            return;
+        }
+    }
+
+    updateNearby(serialized) {
+        if (!this._alive || typeof serialized !== 'string' || serialized.length > 32768)
+            return;
+        let status;
+        try {
+            status = JSON.parse(serialized);
+        } catch {
+            return;
+        }
+        const requests = status.requests.slice(0, 16);
+        if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter) {
+            for (const request of requests) {
+                if (!this._requests.has(request.id))
+                    Main.notify('Nearby sharing', `Incoming request from ${request.device.slice(0, 100)}`);
+            }
+        }
+        this._requests = new Set(requests.map(request => request.id));
+        if (!this._nearby.menu.isOpen)
+            return;
+        this._nearby.menu.removeAll();
+        const state = status.available
+            ? (status.visible ? 'Visible to nearby devices' : 'Visibility off')
+            : 'Off · built-in phone sharing unavailable';
+        this._nearby.menu.addAction(state, null, null).setSensitive(false);
+        if (!status.available)
+            return;
+        const command = (action, id = '') => async () => {
+            try {
+                await this._call('NearbyCommand', '(ss)', [action, id]);
+                await this._updateNearby();
+            } catch (error) {
+                if (this._alive)
+                    Main.notifyError('LinuxToolKit nearby sharing', error.message);
+            }
+        };
+        this._nearby.menu.addAction(status.visible ? 'Hide this device' : 'Show this device',
+            command(status.visible ? 'hide' : 'show'));
+        for (const device of status.devices.slice(0, 16))
+            this._nearby.menu.addAction(device.name, null, null).setSensitive(false);
+        for (const request of requests) {
+            const item = new PopupMenu.PopupSubMenuMenuItem(`Incoming request · ${request.device}`);
+            item.menu.addAction('Accept', command('accept', request.id));
+            item.menu.addAction('Reject', command('reject', request.id));
+            this._nearby.menu.addMenuItem(item);
+        }
+        for (const transfer of status.transfers.slice(0, 16)) {
+            const item = new PopupMenu.PopupSubMenuMenuItem(`${transfer.device} · ${transfer.progress}%`);
+            if (transfer.cancellable)
+                item.menu.addAction('Cancel transfer', command('cancel', transfer.id));
+            this._nearby.menu.addMenuItem(item);
+        }
+    }
+
+    _schedule() {
+        if (!this._alive || this._update)
+            return;
+        this._update = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._update = 0;
+            if (this._alive)
+                this._sync();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _collect() {
+        for (const [role, actor] of Object.entries(Main.panel.statusArea)) {
+            if (!role.startsWith(this._prefix) || !actor?.container || this._records.has(actor))
+                continue;
+            if (this._records.size >= MAX_ICONS)
+                break;
+            const parent = actor.container.get_parent();
+            if (!this._panelBoxes.includes(parent))
+                continue;
+            const id = actor.ltkTrayKey ?? stableId(role, actor);
+            if (!id)
+                continue;
+            const record = {
+                actor, id, parent, index: parent.get_children().indexOf(actor.container),
+                style: actor.get_style(), name: actor.get_accessible_name(),
+                icon: null, appearance: null, region: 'panel',
+            };
+            this._records.set(actor, record);
+            record.press = actor.connect('captured-event', (_actor, event) => this._event(record, event));
+            record.menuSet = actor.connect('menu-set', () => {
+                if (actor.ltkOriginalIcon) {
+                    record.originalIcon = actor.ltkOriginalIcon;
+                    record.appearance = null;
+                }
+                this._schedule();
+            });
+            record.destroy = actor.connect('destroy', () => {
+                if (this._drag?.record === record || this._drag?.target?.actor === actor)
+                    this._finishDrag();
+                this._cancelTimers(record);
+                this._records.delete(actor);
+                this._schedule();
+            });
+        }
+    }
+
+    _sync() {
+        this._collect();
+        const order = new Map(this._settings.items.map((item, index) => [item.id, {item, index}]));
+        const sorted = [...this._records.values()].sort((a, b) =>
+            (order.get(a.id)?.index ?? Infinity) - (order.get(b.id)?.index ?? Infinity));
+        const panel = new Map(this._panelBoxes.map(parent => [parent, []]));
+        const overflow = [];
+        for (const record of sorted) {
+            const {item} = order.get(record.id) ?? {};
+            record.region = item?.region ?? 'panel';
+            record.actions = item?.actions;
+            this._moveMenu(record);
+            this._appearance(record, item);
+            if (record.region === 'hidden') {
+                reparent(record.actor.container, this._hidden);
+            } else if (record.region === 'overflow') {
+                overflow.push(record);
+            } else {
+                panel.get(record.parent).push(record);
+            }
+        }
+        for (const [box, records] of panel) {
+            for (const record of records)
+                reparent(record.actor.container, box);
+            const actors = new Set(records.map(record => record.actor.container));
+            let next = 0;
+            const desired = box.get_children().map(actor =>
+                actors.has(actor) ? records[next++].actor.container : actor);
+            for (let i = 0; i < desired.length; i++)
+                reparent(desired[i], box, i);
+        }
+        const columns = this._settings.columns;
+        for (let i = 0; i < overflow.length; i++) {
+            const rowIndex = Math.floor(i / columns);
+            if (!this._rows[rowIndex]) {
+                const row = new St.BoxLayout({reactive: true, x_expand: true});
+                this._overflow.add_child(row);
+                this._rows.push(row);
+            }
+            reparent(overflow[i].actor.container, this._rows[rowIndex], i % columns);
+        }
+        while (this._rows.length > Math.ceil(overflow.length / columns))
+            this._rows.pop().destroy();
+        this._ordered = sorted;
+    }
+
+    _moveMenu(record, restore = false) {
+        const menu = record.actor.menu;
+        if (!(menu instanceof PopupMenu.PopupMenu))
+            return;
+        const panel = Main.panel.menuManager;
+        const owned = this._overflowMenus._menus.includes(menu);
+        if (!restore && record.region === 'overflow' && !owned) {
+            menu.close();
+            panel.removeMenu(menu);
+            this._overflowMenus.addMenu(menu);
+        } else if ((restore || record.region !== 'overflow') && owned) {
+            menu.close();
+            this._overflowMenus.removeMenu(menu);
+            panel.addMenu(menu);
+        }
+    }
+
+    _appearance(record, item) {
+        const {actor} = record;
+        const icon = actor.icon;
+        if (icon !== record.icon) {
+            record.icon = icon;
+            record.iconSize = icon?.icon_size;
+            record.iconStyle = icon instanceof St.Icon ? icon.get_style() : null;
+            record.originalIcon = icon?.gicon;
+            record.replacement = null;
+            record.appearance = null;
+        }
+        const key = [item?.alias, item?.icon, item?.color, this._settings.icon_size, this._settings.spacing].join('|');
+        if (key === record.appearance)
+            return;
+        record.appearance = key;
+        actor.set_style([record.style, `padding: 0 ${this._settings.spacing}px`].filter(Boolean).join('; '));
+        if (item?.alias)
+            actor.set_accessible_name(item.alias);
+        if (icon instanceof St.Icon) {
+            icon.icon_size = this._settings.icon_size;
+            icon.set_style([record.iconStyle, item?.color && `color: ${item.color}`].filter(Boolean).join('; '));
+            if (item?.icon) {
+                record.replacement = new Gio.ThemedIcon({name: item.icon});
+                icon.gicon = record.replacement;
+            } else if (record.replacement && icon.gicon === record.replacement) {
+                icon.gicon = record.originalIcon;
+                record.replacement = null;
+            }
+        }
+    }
+
+    _event(record, event) {
+        const type = event.type();
+        const actions = record.actions;
+        if (type === Clutter.EventType.BUTTON_PRESS && event.get_button() === 1 &&
+            event.get_state() & Clutter.ModifierType.SHIFT_MASK)
+            return this._press(record, event);
+        if (!actions)
+            return Clutter.EVENT_PROPAGATE;
+        const data = () => ({coords: event.get_coords().map(Math.round), time: event.get_time()});
+        if (type === Clutter.EventType.SCROLL && actions.scroll) {
+            const now = GLib.get_monotonic_time();
+            if (!record.scrollAt || now - record.scrollAt > 200_000) {
+                this._invoke(record, actions.scroll, data());
+                record.scrollAt = now;
+            }
+            return Clutter.EVENT_STOP;
+        }
+        if (type !== Clutter.EventType.BUTTON_PRESS && type !== Clutter.EventType.BUTTON_RELEASE)
+            return Clutter.EVENT_PROPAGATE;
+        const button = event.get_button();
+        if (button === 2 && actions.middle_click) {
+            if (type === Clutter.EventType.BUTTON_PRESS)
+                this._invoke(record, actions.middle_click, data());
+            return Clutter.EVENT_STOP;
+        }
+        if (button !== 1 || ![actions.click, actions.double_click, actions.long_press].some(Boolean))
+            return Clutter.EVENT_PROPAGATE;
+        if (type === Clutter.EventType.BUTTON_PRESS) {
+            record.held = true;
+            if (actions.long_press && !record.longTimer) {
+                const pressed = data();
+                record.longTimer = this._timer(550, () => {
+                    record.longTimer = 0;
+                    if (record.held) {
+                        record.held = false;
+                        this._cancelTimers(record);
+                        this._invoke(record, actions.long_press, pressed);
+                    }
+                });
+            }
+            return Clutter.EVENT_STOP;
+        }
+        if (record.longTimer) {
+            GLib.Source.remove(record.longTimer);
+            record.longTimer = 0;
+        }
+        if (!record.held)
+            return Clutter.EVENT_STOP;
+        record.held = false;
+        const released = data();
+        if (!actions.double_click) {
+            this._invoke(record, actions.click ?? 'menu', released);
+        } else if (record.clickTimer) {
+            GLib.Source.remove(record.clickTimer);
+            record.clickTimer = 0;
+            this._invoke(record, actions.double_click, released);
+        } else {
+            record.clickTimer = this._timer(320, () => {
+                record.clickTimer = 0;
+                this._invoke(record, actions.click ?? 'menu', released);
+            });
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    _timer(delay, callback) {
+        return GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelTimers(record) {
+        for (const key of ['clickTimer', 'longTimer']) {
+            if (record[key])
+                GLib.Source.remove(record[key]);
+            record[key] = 0;
+        }
+        record.held = false;
+    }
+
+    async _invoke(record, action, {coords, time}) {
+        try {
+            const {actor} = record;
+            const indicator = actor._indicator;
+            if (actor.ltkTrayAction && action !== 'menu' && action !== 'ignore') {
+                await actor.ltkTrayAction(action, coords);
+                return;
+            }
+            switch (action) {
+            case 'ignore':
+                return;
+            case 'menu':
+                if (actor.menu?.numMenuItems > 0) {
+                    actor.menu.toggle();
+                    return;
+                }
+                break;
+            case 'activate':
+                if (indicator?.open && indicator.supportsActivation !== false) {
+                    await indicator.open(...coords, time);
+                    if (indicator.supportsActivation !== false)
+                        return;
+                }
+                break;
+            case 'secondary_activate':
+                if (indicator?.secondaryActivate) {
+                    await indicator.secondaryActivate(time, ...coords);
+                    return;
+                }
+                break;
+            case 'context_menu': {
+                const proxy = indicator?._proxy;
+                if (proxy?.g_name_owner) {
+                    await new Promise((resolve, reject) => {
+                        Gio.DBus.session.call(proxy.g_name_owner, proxy.g_object_path,
+                            'org.kde.StatusNotifierItem', 'ContextMenu', new GLib.Variant('(ii)', coords),
+                            null, Gio.DBusCallFlags.NO_AUTO_START, 1500, null, (source, result) => {
+                                try { resolve(source.call_finish(result)); } catch (error) { reject(error); }
+                            });
+                    });
+                    return;
+                }
+                break;
+            }
+            }
+            throw new Error('This app does not provide the requested tray action.');
+        } catch (error) {
+            record.unavailable ??= new Set();
+            if (this._alive && !record.unavailable.has(action)) {
+                record.unavailable.add(action);
+                Main.notifyError('LinuxToolKit tray', error.message);
+            }
+        }
+    }
+
+    _press(record, event) {
+        if (this._drag || event.type() !== Clutter.EventType.BUTTON_PRESS ||
+            event.get_button() !== 1 || !(event.get_state() & Clutter.ModifierType.SHIFT_MASK))
+            return Clutter.EVENT_PROPAGATE;
+        const clone = new Clutter.Clone({source: record.actor, reactive: false});
+        const marker = new St.Widget({
+            reactive: false, visible: false, style_class: 'focus-ring',
+            style: 'background-color: white; border-radius: 2px;',
+        });
+        const [width, height] = record.actor.get_transformed_size();
+        clone.set_size(width, height);
+        clone.opacity = 180;
+        Main.uiGroup.add_child(clone);
+        Main.uiGroup.add_child(marker);
+        const grab = global.stage.grab(record.actor);
+        if (!grab) {
+            clone.destroy();
+            marker.destroy();
+            return Clutter.EVENT_PROPAGATE;
+        }
+        this._drag = {
+            record, clone, marker, grab, target: null,
+            signal: record.actor.connect('event', (_actor, ev) => this._dragEvent(ev)),
+        };
+        this._dragEvent(event);
+        return Clutter.EVENT_STOP;
+    }
+
+    _dragEvent(event) {
+        const drag = this._drag;
+        if (!drag)
+            return Clutter.EVENT_PROPAGATE;
+        if (event.type() === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+            this._finishDrag();
+            return Clutter.EVENT_STOP;
+        }
+        if (event.type() === Clutter.EventType.BUTTON_RELEASE && event.get_button() === 1) {
+            const target = this._dropTarget(...event.get_coords());
+            this._finishDrag();
+            if (target)
+                this._arrange(drag.record.id, target.region, target.before);
+            return Clutter.EVENT_STOP;
+        }
+        if (event.type() === Clutter.EventType.MOTION || event.type() === Clutter.EventType.BUTTON_PRESS) {
+            const [x, y] = event.get_coords();
+            drag.clone.set_position(x + 6, y + 6);
+            const target = this._dropTarget(x, y);
+            drag.target = target;
+            drag.marker.visible = !!target;
+            if (target) {
+                const [tx, ty] = target.actor.get_transformed_position();
+                const [, height] = target.actor.get_transformed_size();
+                drag.marker.set_size(3, height);
+                drag.marker.set_position(tx - 1, ty);
+            }
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _dropTarget(x, y) {
+        const contains = actor => {
+            if (!actor.mapped)
+                return false;
+            const [ax, ay] = actor.get_transformed_position();
+            const [width, height] = actor.get_transformed_size();
+            return x >= ax && y >= ay && x < ax + width && y < ay + height;
+        };
+        for (const record of this._ordered ?? []) {
+            if (record.id !== this._drag.record.id && contains(record.actor))
+                return {region: record.region, before: record.id, actor: record.actor};
+        }
+        if (contains(this._button) || contains(this._overflow))
+            return {region: 'overflow', before: '', actor: this._button};
+        if (contains(this._drag.record.parent))
+            return {region: 'panel', before: '', actor: this._button};
+        return null;
+    }
+
+    _finishDrag() {
+        const drag = this._drag;
+        if (!drag)
+            return;
+        this._drag = null;
+        drag.record.actor.disconnect(drag.signal);
+        drag.grab.dismiss();
+        drag.clone.destroy();
+        drag.marker.destroy();
+    }
+
+    async _arrange(id, region, before) {
+        if (!this._alive || this._saving)
+            return;
+        this._saving = true;
+        try {
+            const live = [...new Set((this._ordered ?? []).map(record => record.id))];
+            await this._call('Arrange', '((sss)as)', [[id, region, before], live]);
+        } catch (error) {
+            if (this._alive)
+                Main.notifyError('LinuxToolKit tray', error.message);
+        } finally {
+            this._saving = false;
+        }
+    }
+
+    refresh(settings) {
+        if (!this._alive || typeof settings !== 'string' || settings.length > 262144)
+            return;
+        let parsed;
+        try {
+            parsed = JSON.parse(settings);
+        } catch {
+            return;
+        }
+        this._settings = parsed;
+        this._sync();
+        if (this._manage.menu.isOpen)
+            this._buildManagement();
+    }
+
+    _buildManagement() {
+        this._manage.menu.removeAll();
+        const groups = new Map();
+        for (const record of this._ordered ?? []) {
+            if (groups.has(record.id))
+                groups.get(record.id).count++;
+            else
+                groups.set(record.id, {record, count: 1});
+        }
+        const records = [...groups.values()].map(group => group.record);
+        if (!records.length)
+            this._manage.menu.addAction('No AppIndicator icons available', null, null).setSensitive(false);
+        for (const record of records) {
+            const label = record.actor.get_accessible_name() || record.id;
+            const count = groups.get(record.id).count;
+            const box = new PopupMenu.PopupSubMenuMenuItem(count > 1 ? `${label} (${count})` : label);
+            this._manage.menu.addMenuItem(box);
+            for (const [region, label] of Object.entries(REGIONS)) {
+                if (region !== record.region)
+                    box.menu.addAction(label, () => this._arrange(record.id, region, ''));
+            }
+            const peers = records.filter(other => other.region === record.region);
+            const index = peers.indexOf(record);
+            if (index > 0)
+                box.menu.addAction('Move earlier', () => this._arrange(record.id, record.region, peers[index - 1].id));
+            if (index + 1 < peers.length)
+                box.menu.addAction('Move later', () => this._arrange(record.id, record.region, peers[index + 2]?.id ?? ''));
+        }
+    }
+
+    showInputStop(stop) {
+        this._inputStop = this._button.menu.addAction('Stop input mappings', stop);
+    }
+
+    hideInputStop() {
+        this._inputStop?.destroy();
+        this._inputStop = null;
+    }
+
+    destroy() {
+        this._alive = false;
+        if (this._update)
+            GLib.Source.remove(this._update);
+        for (const [actor, signal] of this._connections)
+            actor.disconnect(signal);
+        this._finishDrag();
+        for (const record of [...this._records.values()].sort((a, b) => a.index - b.index)) {
+            const {actor, icon} = record;
+            actor.disconnect(record.press);
+            actor.disconnect(record.menuSet);
+            actor.disconnect(record.destroy);
+            this._cancelTimers(record);
+            this._moveMenu(record, true);
+            actor.set_style(record.style);
+            actor.set_accessible_name(record.name);
+            if (icon instanceof St.Icon && icon === actor.icon) {
+                icon.icon_size = record.iconSize;
+                icon.set_style(record.iconStyle);
+                if (record.replacement && icon.gicon === record.replacement)
+                    icon.gicon = record.originalIcon;
+            }
+            reparent(actor.container, record.parent, record.index);
+        }
+        this._records.clear();
+        this._button.destroy();
+    }
+}

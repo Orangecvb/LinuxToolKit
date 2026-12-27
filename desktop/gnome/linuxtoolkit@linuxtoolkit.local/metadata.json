@@ -1,0 +1,7 @@
+{
+  "uuid": "linuxtoolkit@linuxtoolkit.local",
+  "name": "LinuxToolKit Desktop Bridge",
+  "description": "Optional LinuxToolKit window, workspace, and shortcut integration.",
+  "shell-version": ["46"],
+  "version": 1
+}

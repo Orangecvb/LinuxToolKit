@@ -1,6 +1,6 @@
 # LinuxToolKit
 
-纯 Rust Linux 原生效率工具箱（许可证：`GPL-3.0-only`）。
+以 Rust 为核心的 Linux 原生效率工具箱（许可证：`GPL-3.0-only`）。
 
 - 首要目标平台：Ubuntu 24.04 GNOME Wayland（仅 Linux）。
 - 架构原则：Cargo Workspace、纯 Rust 自有核心、无 Electron/WebView、按需工作进程、版本化 IPC、默认最小权限与本地优先。
@@ -13,6 +13,7 @@
 - [剪贴板与文本效率](docs/clipboard-architecture.md)
 - [截图与图像工具](docs/image.md)
 - [翻译工作台](docs/image.md#翻译工作台)
+- [GNOME 窗口与快捷键](docs/architecture.md#gnome-窗口与快捷键)
 - [安全与资源基线](docs/security-baseline.md)
 - [许可证 (GPL-3.0-only)](LICENSE)
 

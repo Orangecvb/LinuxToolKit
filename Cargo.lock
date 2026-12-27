@@ -3100,16 +3100,20 @@ name = "ltk-daemon"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures-util",
  "ltk-clipboard",
  "ltk-core",
  "ltk-ipc",
  "ltk-platform",
  "ltk-search",
  "ltk-ui",
+ "png",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus 5.19.0",
 ]
 
 [[package]]

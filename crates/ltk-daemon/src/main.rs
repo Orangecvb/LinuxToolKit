@@ -1,5 +1,11 @@
 //! Core daemon, real module lifecycle supervisor, hardened IPC server, and CLI control plane.
 
+mod desktop;
+mod tray;
+mod tray_render;
+mod tray_watcher;
+mod window;
+
 use clap::{Parser, Subcommand};
 use ltk_clipboard::{ClipboardPolicy, ClipboardRpcRequest, ClipboardService};
 use ltk_core::module::{
@@ -112,6 +118,21 @@ enum CliCommand {
     Shutdown,
     /// Probes live Linux desktop, Wayland, IME, Portal, and UI selection capabilities.
     ProbePlatform,
+    /// Controls windows and workspaces through the optional GNOME Shell bridge.
+    Window {
+        #[command(subcommand)]
+        command: window::Command,
+    },
+    /// Inspects the desktop's existing StatusNotifier watcher.
+    Tray {
+        #[command(subcommand)]
+        command: tray::Command,
+    },
+    /// Runs the optional GNOME tray and input integration.
+    Desktop {
+        #[command(subcommand)]
+        command: desktop::Command,
+    },
 }
 
 /// Real health telemetry module tracking daemon uptime and served IPC requests.
@@ -441,6 +462,13 @@ async fn main() {
 }
 
 async fn dispatch(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        CliCommand::Window { command } => return window::dispatch(command).await,
+        CliCommand::Tray { command } => return tray::dispatch(command).await,
+        CliCommand::Desktop { command } => return desktop::dispatch(command).await,
+        _ => {}
+    }
+
     if matches!(cli.command, CliCommand::ProbePlatform) {
         let payload = serde_json::json!({
             "platform": probe_linux_capabilities(),
@@ -523,7 +551,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         CliCommand::Shutdown => {
             print_response(send_request(&socket_path, IpcCommand::Shutdown, 3_000).await)
         }
-        CliCommand::ProbePlatform => Ok(()),
+        CliCommand::ProbePlatform
+        | CliCommand::Window { .. }
+        | CliCommand::Tray { .. }
+        | CliCommand::Desktop { .. } => Ok(()),
     }
 }
 

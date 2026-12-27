@@ -1,0 +1,808 @@
+//! Opt-in policy service for the GNOME desktop bridge.
+
+use crate::tray::WATCHER_PATH;
+use crate::tray_render;
+use crate::tray_watcher::{claim_name, Watcher};
+use clap::Subcommand;
+use ltk_core::{write_atomic_private, AppPaths, SingleInstanceLock};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore};
+use zbus::{
+    connection::Builder, fdo, message::Header, object_server::SignalEmitter, Connection, Proxy,
+};
+
+const NAME: &str = "org.linuxtoolkit.Desktop1";
+const PATH: &str = "/org/linuxtoolkit/Desktop";
+const MAX_CONFIG: u64 = 256 * 1024;
+const MAX_ITEMS: usize = 256;
+const MAX_RULES: usize = 32;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Starts the optional tray and GNOME input policy service in the foreground.
+    Run {
+        /// Enables only the explicitly configured gesture and input mappings.
+        #[arg(long)]
+        enable_input: bool,
+        /// Renders SNI items via LinuxToolKit. Requires an unused watcher name.
+        #[arg(long)]
+        bounded_tray: bool,
+    },
+    /// Prints the current on-disk desktop configuration, including defaults.
+    Config,
+    /// Immediately releases the optional input mappings.
+    StopInput,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Region {
+    #[default]
+    Panel,
+    Overflow,
+    Hidden,
+}
+
+impl Region {
+    fn parse(value: &str) -> fdo::Result<Self> {
+        match value {
+            "panel" => Ok(Self::Panel),
+            "overflow" => Ok(Self::Overflow),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err(invalid("unknown tray region")),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    id: String,
+    #[serde(default)]
+    region: Region,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actions: Option<TrayActions>,
+}
+
+impl Item {
+    fn new(id: String, region: Region) -> Self {
+        Self {
+            id,
+            region,
+            alias: None,
+            icon: None,
+            color: None,
+            actions: None,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrayActions {
+    #[serde(default)]
+    click: Option<TrayAction>,
+    #[serde(default)]
+    double_click: Option<TrayAction>,
+    #[serde(default)]
+    long_press: Option<TrayAction>,
+    #[serde(default)]
+    middle_click: Option<TrayAction>,
+    #[serde(default)]
+    scroll: Option<TrayAction>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TrayAction {
+    Activate,
+    Menu,
+    SecondaryActivate,
+    ContextMenu,
+    Ignore,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Trigger {
+    Swipe { fingers: u8, direction: Direction },
+    Shortcut { accelerator: String },
+    Button { button: u8 },
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    TileLeft,
+    TileRight,
+    PreviousWorkspace,
+    NextWorkspace,
+    PrimaryClick,
+    MiddleClick,
+    MediaPlayPause,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    trigger: Trigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    application: Option<String>,
+    action: Action,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    schema_version: u32,
+    #[serde(default = "default_size")]
+    icon_size: u32,
+    #[serde(default = "default_spacing")]
+    spacing: u32,
+    #[serde(default = "default_columns")]
+    columns: u32,
+    #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+fn default_size() -> u32 {
+    16
+}
+fn default_spacing() -> u32 {
+    6
+}
+fn default_columns() -> u32 {
+    5
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            icon_size: default_size(),
+            spacing: default_spacing(),
+            columns: default_columns(),
+            items: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1
+            || !(12..=32).contains(&self.icon_size)
+            || self.spacing > 24
+            || !(1..=8).contains(&self.columns)
+            || self.items.len() > MAX_ITEMS
+            || self.rules.len() > MAX_RULES
+        {
+            return Err("invalid desktop configuration version or limits".into());
+        }
+        let mut item_ids = HashSet::new();
+        for item in &self.items {
+            if !valid_id(&item.id)
+                || !item_ids.insert(&item.id)
+                || item.alias.as_ref().is_some_and(|alias| {
+                    alias.chars().count() > 80 || alias.chars().any(char::is_control)
+                })
+                || item
+                    .icon
+                    .as_ref()
+                    .is_some_and(|icon| !valid_theme_icon(icon))
+                || item.color.as_ref().is_some_and(|color| !valid_color(color))
+            {
+                return Err("invalid or duplicate tray item configuration".into());
+            }
+        }
+        for rule in &self.rules {
+            if rule.application.as_ref().is_some_and(|app| !valid_id(app))
+                || !match &rule.trigger {
+                    Trigger::Swipe { fingers, .. } => (3..=4).contains(fingers),
+                    Trigger::Shortcut { accelerator } => valid_accelerator(accelerator),
+                    Trigger::Button { button } => (8..=9).contains(button),
+                }
+            {
+                return Err("invalid input rule".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn arrange(&mut self, id: &str, region: Region, before: &str) -> fdo::Result<()> {
+        if !valid_id(id) || (!before.is_empty() && !valid_id(before)) || id == before {
+            return Err(invalid("invalid tray item or destination"));
+        }
+        if self.items.len() == MAX_ITEMS && !self.items.iter().any(|item| item.id == id) {
+            return Err(invalid("tray configuration is full"));
+        }
+        if !before.is_empty() && !self.items.iter().any(|item| item.id == before) {
+            return Err(invalid("the destination tray item is no longer present"));
+        }
+        let mut item = if let Some(index) = self.items.iter().position(|item| item.id == id) {
+            self.items.remove(index)
+        } else {
+            Item::new(id.to_owned(), Region::Panel)
+        };
+        item.region = region;
+        let index = self
+            .items
+            .iter()
+            .position(|item| item.id == before)
+            .unwrap_or(self.items.len());
+        self.items.insert(index, item);
+        Ok(())
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 192 && !value.chars().any(char::is_control)
+}
+
+fn valid_theme_icon(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+fn valid_accelerator(value: &str) -> bool {
+    if !valid_id(value) || !value.starts_with('<') {
+        return false;
+    }
+    let mut key = value;
+    let mut modified = false;
+    while let Some(modifier) = key.strip_prefix('<') {
+        let Some((modifier, rest)) = modifier.split_once('>') else {
+            return false;
+        };
+        match modifier.to_ascii_lowercase().as_str() {
+            "shift" => {}
+            "super" | "control" | "ctrl" | "primary" | "alt" => modified = true,
+            _ => return false,
+        }
+        key = rest;
+    }
+    modified
+        && (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric()
+            || matches!(
+                key,
+                "Left" | "Right" | "Up" | "Down" | "Home" | "End" | "space"
+            )
+            || key
+                .strip_prefix('F')
+                .and_then(|number| number.parse::<u8>().ok())
+                .is_some_and(|number| (1..=24).contains(&number)))
+}
+
+fn valid_color(value: &str) -> bool {
+    value
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|ch| ch.is_ascii_hexdigit()))
+}
+
+fn invalid(message: &str) -> fdo::Error {
+    fdo::Error::InvalidArgs(message.to_string())
+}
+
+fn failed(error: impl std::fmt::Display) -> fdo::Error {
+    fdo::Error::Failed(error.to_string())
+}
+
+fn load(path: &Path) -> Result<Settings, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut contents = Vec::new();
+    file.take(MAX_CONFIG + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| error.to_string())?;
+    if contents.len() as u64 > MAX_CONFIG {
+        return Err("desktop configuration is too large".into());
+    }
+    let settings: Settings =
+        serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+struct Desktop {
+    config: PathBuf,
+    state: Mutex<State>,
+    watcher: Option<Watcher>,
+    tray_reads: Semaphore,
+}
+
+struct State {
+    settings: Settings,
+    input_enabled: bool,
+}
+
+#[derive(Serialize)]
+struct Nearby {
+    available: bool,
+    visible: bool,
+    devices: Vec<NearbyDevice>,
+    requests: Vec<NearbyRequest>,
+    transfers: Vec<NearbyTransfer>,
+}
+
+#[derive(Serialize)]
+struct NearbyDevice {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct NearbyRequest {
+    id: String,
+    device: String,
+}
+
+#[derive(Serialize)]
+struct NearbyTransfer {
+    id: String,
+    device: String,
+    progress: u8,
+    cancellable: bool,
+}
+
+async fn require_shell(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
+    let sender = header.sender().ok_or_else(|| invalid("missing sender"))?;
+    let dbus = fdo::DBusProxy::new(connection).await?;
+    let owner = dbus
+        .get_name_owner("org.gnome.Shell".try_into().map_err(failed)?)
+        .await?;
+    if sender != &owner {
+        return Err(fdo::Error::AccessDenied(
+            "only the active GNOME Shell may request this action".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Desktop {
+    fn watcher(&self) -> fdo::Result<&Watcher> {
+        self.watcher
+            .as_ref()
+            .ok_or_else(|| fdo::Error::NotSupported("bounded tray mode is disabled".into()))
+    }
+
+    async fn tray_read<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, String>>,
+    ) -> fdo::Result<T> {
+        let _permit = self
+            .tray_reads
+            .try_acquire()
+            .map_err(|_| fdo::Error::LimitsExceeded("tray requests are busy".into()))?;
+        tokio::time::timeout(Duration::from_millis(1100), operation)
+            .await
+            .map_err(|_| fdo::Error::Timeout("tray application did not respond".into()))?
+            .map_err(failed)
+    }
+}
+
+#[zbus::interface(name = "org.linuxtoolkit.Desktop1")]
+impl Desktop {
+    async fn settings(&self) -> fdo::Result<(String, bool)> {
+        let state = self.state.lock().await;
+        Ok((
+            serde_json::to_string(&state.settings).map_err(failed)?,
+            state.input_enabled,
+        ))
+    }
+
+    fn bounded_tray(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    async fn tray_attach(
+        &self,
+        attached: bool,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        require_shell(connection, &header).await?;
+        let owner = header.sender().ok_or_else(|| invalid("missing sender"))?;
+        self.watcher()?
+            .renderer(connection, owner.as_str(), attached)
+            .await
+            .map_err(failed)
+    }
+
+    async fn tray_entries(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<Vec<(String, String)>> {
+        require_shell(connection, &header).await?;
+        Ok(self.watcher()?.entries().await)
+    }
+
+    async fn tray_icon(
+        &self,
+        key: (&str, &str),
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<tray_render::Icon> {
+        require_shell(connection, &header).await?;
+        let item = self
+            .watcher()?
+            .item(key.0, key.1)
+            .await
+            .ok_or_else(|| invalid("tray item is no longer registered"))?;
+        self.tray_read(tray_render::icon(connection, item)).await
+    }
+
+    async fn tray_menu(
+        &self,
+        key: (&str, &str),
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        let item = self
+            .watcher()?
+            .item(key.0, key.1)
+            .await
+            .ok_or_else(|| invalid("tray item is no longer registered"))?;
+        self.tray_read(tray_render::menu(connection, item)).await
+    }
+
+    async fn tray_action(
+        &self,
+        key: (&str, &str),
+        action: &str,
+        parameters: (i32, i32, i32),
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        require_shell(connection, &header).await?;
+        let item = self
+            .watcher()?
+            .item(key.0, key.1)
+            .await
+            .ok_or_else(|| invalid("tray item is no longer registered"))?;
+        let (x, y, detail) = parameters;
+        self.tray_read(tray_render::action(
+            connection,
+            item,
+            action,
+            (x, y),
+            detail,
+        ))
+        .await
+    }
+
+    async fn arrange(
+        &self,
+        placement: (&str, &str, &str),
+        live: Vec<String>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        let (id, region, before) = placement;
+        let mut state = self.state.lock().await;
+        let mut settings = state.settings.clone();
+        if live.len() > MAX_ITEMS || live.iter().any(|id| !valid_id(id)) {
+            return Err(invalid("invalid live tray items"));
+        }
+        for id in live {
+            if !settings.items.iter().any(|item| item.id == id) {
+                if settings.items.len() == MAX_ITEMS {
+                    return Err(invalid("tray configuration is full"));
+                }
+                settings.items.push(Item::new(id, Region::Panel));
+            }
+        }
+        settings.arrange(id, Region::parse(region)?, before)?;
+        let data = serde_json::to_vec_pretty(&settings).map_err(failed)?;
+        let path = self.config.clone();
+        tokio::task::spawn_blocking(move || write_atomic_private(&path, &data))
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
+        state.settings = settings;
+        let serialized = serde_json::to_string(&state.settings).map_err(failed)?;
+        Self::layout_changed(&signal, &serialized)
+            .await
+            .map_err(failed)?;
+        Ok(serialized)
+    }
+
+    #[zbus(signal)]
+    async fn layout_changed(signal: &SignalEmitter<'_>, layout: &str) -> zbus::Result<()>;
+
+    async fn resolve_input(
+        &self,
+        application: &str,
+        trigger: &str,
+        sample: (u8, f64, f64),
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        let state = self.state.lock().await;
+        if !state.input_enabled {
+            return Ok(String::new());
+        }
+        if application.len() > 192 || trigger.len() > 192 {
+            return Err(invalid("input event identifiers are too large"));
+        }
+        let (fingers, dx, dy) = sample;
+        let action = resolve_rule(&state.settings.rules, application, trigger, fingers, dx, dy);
+        Ok(match action {
+            Some(action) => serde_json::to_value(action)
+                .map_err(failed)?
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            None => String::new(),
+        })
+    }
+
+    async fn stop_input(
+        &self,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        self.state.lock().await.input_enabled = false;
+        Self::input_stopped(&signal).await.map_err(failed)
+    }
+
+    #[zbus(signal)]
+    async fn input_stopped(signal: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    fn nearby(&self) -> fdo::Result<String> {
+        serde_json::to_string(&Nearby {
+            available: false,
+            visible: false,
+            devices: Vec::new(),
+            requests: Vec::new(),
+            transfers: Vec::new(),
+        })
+        .map_err(failed)
+    }
+
+    #[zbus(signal)]
+    async fn nearby_changed(signal: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
+
+    fn nearby_command(&self, action: &str, transfer: &str) -> fdo::Result<()> {
+        if !matches!(action, "show" | "hide" | "accept" | "reject" | "cancel")
+            || matches!(action, "show" | "hide") != transfer.is_empty()
+            || (!transfer.is_empty() && !valid_id(transfer))
+        {
+            return Err(invalid("invalid nearby action"));
+        }
+        Err(fdo::Error::NotSupported(
+            "native nearby sharing is not available".into(),
+        ))
+    }
+}
+
+fn input_matches(trigger: &Trigger, event: &str, fingers: u8, dx: f64, dy: f64) -> bool {
+    match trigger {
+        Trigger::Shortcut { accelerator } => event == accelerator,
+        Trigger::Button { button } => matches!((event, button), ("button8", 8) | ("button9", 9)),
+        Trigger::Swipe {
+            fingers: expected,
+            direction,
+        } => {
+            if event != "swipe" || fingers != *expected || !dx.is_finite() || !dy.is_finite() {
+                return false;
+            }
+            let (primary, cross) = match direction {
+                Direction::Left => (-dx, dy),
+                Direction::Right => (dx, dy),
+                Direction::Up => (-dy, dx),
+                Direction::Down => (dy, dx),
+            };
+            primary >= 90.0 && primary >= cross.abs() * 1.4
+        }
+    }
+}
+
+fn resolve_rule(
+    rules: &[Rule],
+    application: &str,
+    event: &str,
+    fingers: u8,
+    dx: f64,
+    dy: f64,
+) -> Option<Action> {
+    let matching = |rule: &&Rule| input_matches(&rule.trigger, event, fingers, dx, dy);
+    rules
+        .iter()
+        .filter(matching)
+        .find(|rule| rule.application.as_deref() == Some(application))
+        .or_else(|| {
+            rules
+                .iter()
+                .filter(matching)
+                .find(|rule| rule.application.is_none())
+        })
+        .map(|rule| rule.action)
+}
+
+pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
+    if matches!(command, Command::StopInput) {
+        return tokio::time::timeout(Duration::from_secs(2), async {
+            let connection = Connection::session().await?;
+            let proxy = Proxy::new(&connection, NAME, PATH, NAME).await?;
+            proxy.call::<_, _, ()>("StopInput", &()).await
+        })
+        .await
+        .map_err(|_| "desktop session bus timed out".to_string())?
+        .map_err(|error| error.to_string());
+    }
+    let paths = AppPaths::resolve().map_err(|error| error.to_string())?;
+    let config = paths.config_dir.join("desktop.json");
+    let settings = load(&config)?;
+    match command {
+        Command::StopInput => {}
+        Command::Config => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?
+            );
+        }
+        Command::Run {
+            enable_input,
+            bounded_tray,
+        } => {
+            paths.ensure_dirs().map_err(|error| error.to_string())?;
+            let _lock = SingleInstanceLock::acquire(paths.runtime_dir.join("desktop.lock"))
+                .map_err(|error| error.to_string())?;
+            let watcher = bounded_tray.then(Watcher::default);
+            let service = Desktop {
+                config,
+                watcher: watcher.clone(),
+                tray_reads: Semaphore::new(6),
+                state: Mutex::new(State {
+                    settings,
+                    input_enabled: enable_input,
+                }),
+            };
+            let connection = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut builder = Builder::session()?.serve_at(PATH, service)?;
+                if let Some(watcher) = &watcher {
+                    builder = builder.serve_at(WATCHER_PATH, watcher.clone())?;
+                }
+                builder.build().await
+            })
+            .await
+            .map_err(|_| "desktop session bus timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+            if let Some(watcher) = watcher {
+                watcher
+                    .run(&connection, Some(NAME))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else {
+                claim_name(&connection, NAME)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                tokio::signal::ctrl_c()
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_rule_has_priority_and_swipe_thresholds_are_directional() {
+        let gesture = Trigger::Swipe {
+            fingers: 4,
+            direction: Direction::Left,
+        };
+        let rules = [
+            Rule {
+                trigger: gesture.clone(),
+                application: None,
+                action: Action::TileLeft,
+            },
+            Rule {
+                trigger: gesture,
+                application: Some("org.example.Editor.desktop".into()),
+                action: Action::PreviousWorkspace,
+            },
+        ];
+        let app = "org.example.Editor.desktop";
+        assert!(matches!(
+            resolve_rule(&rules, app, "swipe", 4, -120.0, 30.0),
+            Some(Action::PreviousWorkspace)
+        ));
+        assert!(matches!(
+            resolve_rule(
+                &rules,
+                "org.example.Other.desktop",
+                "swipe",
+                4,
+                -120.0,
+                30.0
+            ),
+            Some(Action::TileLeft)
+        ));
+        for (fingers, dx, dy) in [
+            (3, -120.0, 0.0),
+            (4, -60.0, 0.0),
+            (4, -120.0, 100.0),
+            (4, 120.0, 0.0),
+            (4, f64::INFINITY, 0.0),
+        ] {
+            assert!(resolve_rule(&rules, app, "swipe", fingers, dx, dy).is_none());
+        }
+    }
+
+    #[test]
+    fn tray_moves_keep_item_styles_and_reject_stale_destinations() -> fdo::Result<()> {
+        let mut first = Item::new("first".into(), Region::Panel);
+        first.alias = Some("Pinned".into());
+        let mut settings = Settings {
+            items: vec![first, Item::new("second".into(), Region::Overflow)],
+            ..Settings::default()
+        };
+        assert!(settings
+            .arrange("first", Region::Overflow, "missing")
+            .is_err());
+        assert_eq!(settings.items[0].id, "first");
+        settings.arrange("first", Region::Overflow, "second")?;
+        assert_eq!(settings.items[0].alias.as_deref(), Some("Pinned"));
+        assert!(matches!(settings.items[0].region, Region::Overflow));
+        settings.arrange("first", Region::Overflow, "")?;
+        assert_eq!(settings.items[1].id, "first");
+        Ok(())
+    }
+
+    #[test]
+    fn injected_media_keys_and_mouse_buttons_are_not_input_triggers() {
+        assert!(valid_accelerator("<Super><Shift>F9"));
+        assert!(!valid_accelerator("<Super>XF86AudioPlay"));
+        assert!(!input_matches(
+            &Trigger::Button { button: 8 },
+            "button1",
+            0,
+            0.0,
+            0.0
+        ));
+        assert!(!input_matches(
+            &Trigger::Button { button: 9 },
+            "button2",
+            0,
+            0.0,
+            0.0
+        ));
+    }
+}
