@@ -14,6 +14,7 @@
 - [截图与图像工具](docs/image.md)
 - [翻译工作台](docs/image.md#翻译工作台)
 - [GNOME 窗口与快捷键](docs/architecture.md#gnome-窗口与快捷键)
+- [自动化与任务管理](docs/architecture.md#自动化与任务管理)
 - [安全与资源基线](docs/security-baseline.md)
 - [许可证 (GPL-3.0-only)](LICENSE)
 

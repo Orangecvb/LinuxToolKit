@@ -825,6 +825,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -3043,6 +3044,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ltk-automation"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ltk-core",
+ "regex",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ltk-clipboard"
 version = "0.1.0"
 dependencies = [
@@ -3099,8 +3116,10 @@ dependencies = [
 name = "ltk-daemon"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "futures-util",
+ "ltk-automation",
  "ltk-clipboard",
  "ltk-core",
  "ltk-ipc",

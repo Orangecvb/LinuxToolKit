@@ -9,8 +9,10 @@ description = "Core daemon, module supervisor, IPC server, and CLI control plane
 publish.workspace = true
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 futures-util = { version = "0.3", default-features = false }
+ltk-automation.workspace = true
 ltk-clipboard.workspace = true
 ltk-core.workspace = true
 ltk-ipc.workspace = true

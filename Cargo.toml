@@ -12,6 +12,7 @@ members = [
     "crates/ltk-ui",
     "crates/ltk-image",
     "crates/ltk-preview-ui",
+    "crates/ltk-automation",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ ltk-ipc = { path = "crates/ltk-ipc" }
 ltk-platform = { path = "crates/ltk-platform" }
 ltk-search = { path = "crates/ltk-search" }
 ltk-clipboard = { path = "crates/ltk-clipboard" }
+ltk-automation = { path = "crates/ltk-automation" }
 ltk-ui = { path = "crates/ltk-ui" }
 
 serde = { version = "1", features = ["derive"] }
@@ -43,7 +45,7 @@ sha2 = "0.10"
 base64 = "0.23"
 chacha20poly1305 = "0.10"
 zeroize = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 wayland-client = "0.31"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"

@@ -94,6 +94,25 @@ Rust CLI 通过会话 D-Bus 查询 `org.gnome.Shell` 的当前拥有者，再向
 
 按 `Super+Shift+F12`、从托盘选择 “Stop input mappings” 或运行 `ltk-daemon desktop stop-input` 可立即停用输入映射。应急快捷键不可用时，输入映射保持关闭。GNOME 已占用的快捷键会报冲突。停止桌面服务或停用扩展会解除快捷键并释放虚拟输入设备。
 
+## 自动化与任务管理
+
+`ltk-automation`（Cargo 特性 `lua` 默认启用，可单独关闭）提供纯 Rust、零 `unsafe`、无新增外部依赖的本地工作流引擎与待办系统，经 `ltk-daemon` 子命令暴露：
+
+```bash
+ltk-daemon automation workflow ...   # list/save/show/delete/preview/run/resume/runs/run-show
+ltk-daemon automation lua-eval 'return 1 + 2'
+ltk-daemon todo add "核对配置" --priority high --due 2026-12-28T09:00:00+08:00 --repeat monthly:1:28
+ltk-daemon todo search --text 核对 --min-priority high
+ltk-daemon todo export todos.json
+ltk-daemon todo import todos.json --conflict keep_both
+ltk-daemon todo plan "- 紧急修复构建\n- 编写测试并归档"
+```
+
+- 工作流为版本化 DAG JSON（`$XDG_DATA_HOME/linuxtoolkit/automation/workflows/*.json`，`0o600` 原子写入），支持手动、间隔、定时、文件、剪贴板模式及待办事件触发器、模板变量 `{{var}}`、条件分支、超时、协作取消与重试；每次运行生成脱敏日志 `$XDG_STATE_HOME/linuxtoolkit/automation/runs/<run_id>.json`，`resume` 跳过已完成节点。
+- 权限预览在执行前计算风险等级与缺失授权。网络、文件写入、命令执行均默认拒绝，须同时显式授权白名单与 `--confirm-dangerous`；文件写入拒绝 `..`、符号链接与敏感排除目录（如 `~/.ssh`），命令执行直传 argv 不经 shell；P7 离线运行器禁止直接发起原始网络请求。
+- 可选纯 Rust Lua 子集沙箱移除 `os`、`io`、`package`、`debug`、`require`、`load`/`loadstring`、`dofile`、`getmetatable`/`setmetatable`、`_G` 等逃逸面，并强制步数、调用深度、字符串长度、表项数、内存估算及超时/取消上限；`ctx.log` 自动脱敏。
+- 待办数据保存于 `$XDG_DATA_HOME/linuxtoolkit/automation/todos.json`（`0o600`），保留 RFC 3339 显式时区偏移；重复规则支持日/周/月（月末夹紧）/年并保持提醒提前量；导入支持 `skip`/`overwrite`/`keep_both`/`keep_newer`/`fail` 冲突策略；离线规划仅输出草案供人工确认，不联网、不自动写入或执行外部操作。
+
 ## 日志脱敏
 
 `RedactingMakeWriter` 在写入 stderr 前对 Bearer 令牌、`api_key`/`password`/`token`/`secret`/`private_key`、常见前缀密钥与 PEM 私钥块统一脱敏。

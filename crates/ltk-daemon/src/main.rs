@@ -1,5 +1,6 @@
 //! Core daemon, real module lifecycle supervisor, hardened IPC server, and CLI control plane.
 
+mod automation;
 mod desktop;
 mod tray;
 mod tray_render;
@@ -132,6 +133,16 @@ enum CliCommand {
     Desktop {
         #[command(subcommand)]
         command: desktop::Command,
+    },
+    /// Manages DAG workflows, execution journals, and the optional Lua sandbox.
+    Automation {
+        #[command(subcommand)]
+        command: automation::AutomationCommand,
+    },
+    /// Manages local todos, timezone-aware reminders, recurrence, and offline plans.
+    Todo {
+        #[command(subcommand)]
+        command: automation::TodoCommand,
     },
 }
 
@@ -466,6 +477,8 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         CliCommand::Window { command } => return window::dispatch(command).await,
         CliCommand::Tray { command } => return tray::dispatch(command).await,
         CliCommand::Desktop { command } => return desktop::dispatch(command).await,
+        CliCommand::Automation { command } => return automation::dispatch_automation(command).await,
+        CliCommand::Todo { command } => return automation::dispatch_todo(command).await,
         _ => {}
     }
 
@@ -554,7 +567,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         CliCommand::ProbePlatform
         | CliCommand::Window { .. }
         | CliCommand::Tray { .. }
-        | CliCommand::Desktop { .. } => Ok(()),
+        | CliCommand::Desktop { .. }
+        | CliCommand::Automation { .. }
+        | CliCommand::Todo { .. } => Ok(()),
     }
 }
 
