@@ -18,6 +18,7 @@ ltk-core.workspace = true
 zeroize.workspace = true
 ltk-ipc.workspace = true
 ltk-nearby.workspace = true
+ltk-fonts.workspace = true
 ltk-platform.workspace = true
 ltk-search.workspace = true
 ltk-ui.workspace = true

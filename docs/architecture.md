@@ -20,9 +20,39 @@
 ## 配置格式与迁移
 
 - 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`（当前 `schema_version = 3`），支持 `--portable <abs_dir>` / `LTK_PORTABLE_DIR` 隔离便携模式。
-- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）、`[clipboard]`、`[tray]`（默认 `sync_enabled = false`）、`[nearby]`（默认 `enabled = false`、`visible = false`、`auto_accept = false`、`allow_single_nic_disconnect = false`、`allow_legacy_compat_mode = false`）、`[shortcuts]`（语法校验与冲突检测）及 `[modules.*]`。
+- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）、`[clipboard]`、`[tray]`（默认 `sync_enabled = false`）、`[nearby]`（默认 `enabled = false`、`visible = false`、`auto_accept = false`、`allow_single_nic_disconnect = false`、`allow_legacy_compat_mode = false`）、`[fonts]`（默认 `enabled = false`、`width_percent = 100`、`letter_spacing_tenths_px = 0`）、`[shortcuts]`（语法校验与冲突检测）及 `[modules.*]`。
 - 读取采用 `O_NOFOLLOW` + `O_NONBLOCK` + post-open `fstat` 与上限读取。旧版（v1/v2）先生成带 SHA-256 短哈希的 `config.v{1,2}.<hash>.bak.toml` 备份，再无损迁移写入 v3；损坏、符号链接或未来版本拒绝覆盖原文件。
-- 统一备份/恢复与卸载清理通过 `ltk-daemon settings` 暴露：`show`、`compat`、`module`、`shortcut`、`set-general`、`backup`、`restore --conflict {skip|overwrite|keep_both|fail}`、`delete-data --mode {keep_all|delete_cache|delete_data_keep_config|delete_all} [--confirm]`、`tray-export` 与 `tray-import`（复用 `desktop::Settings` 完整校验并备份旧文件）。备份恢复强制白名单相对路径、逐级非符号链接校验与失败回滚。
+- 统一备份/恢复与卸载清理通过 `ltk-daemon settings` 暴露：`show`、`compat`、`module`、`shortcut`、`set-general`、`backup`、`restore --conflict {skip|overwrite|keep_both|fail}`、`delete-data --mode {keep_all|delete_cache|delete_data_keep_config|delete_all} [--confirm]`、`tray-export`、`tray-import`（复用 `desktop::Settings` 完整校验并备份旧文件）以及 `fonts ...`（系统字体管理，见下节）。备份恢复强制白名单相对路径、逐级非符号链接校验与失败回滚。
+
+## 系统字体管理（`ltk-fonts` / `fonts.manager`）
+
+`ltk-fonts` 为纯 Rust 核心，依赖系统已有的 Fontconfig（`fc-list`/`fc-cache`）与 GNOME GSettings（`gsettings`），无需安装 GNOME Tweaks。模块由 `[fonts] enabled` / `settings module fonts.manager --enabled` 控制；读操作（扫描、预览、状态、watch）始终可用，写操作必须显式启用且只由用户命令触发，后台不写入。
+
+```bash
+ltk-daemon settings module fonts.manager --enabled true
+ltk-daemon settings fonts capabilities
+ltk-daemon settings fonts list [--query 雅黑] [--families] [--limit 50]
+ltk-daemon settings fonts show
+ltk-daemon settings fonts apply --slot interface --family "Noto Sans CJK SC" --size 11 [--weight Medium] [--slant Italic]
+ltk-daemon settings fonts apply --text-scale-percent 110 --antialiasing grayscale --hinting slight --rgba-order rgba
+ltk-daemon settings fonts preview [--family "Microsoft YaHei"] [--size 12] [--text "..."]
+ltk-daemon settings fonts watch [--interval-ms 1000] [--max-events 0]   # 只读轮询，外部修改（GNOME Tweaks）输出 changed 事件
+ltk-daemon settings fonts import /path/to/font.ttf                       # 复制到 $XDG_DATA_HOME/fonts/linuxtoolkit
+ltk-daemon settings fonts imported
+ltk-daemon settings fonts remove font.ttf | <sha256-prefix>
+ltk-daemon settings fonts letter-spacing --px 0.5 | --clear
+ltk-daemon settings fonts width --percent 90                             # 100 清除
+ltk-daemon settings fonts advanced-status
+ltk-daemon settings fonts reset-advanced
+```
+
+- **字体目录扫描**：`fc-list` 输出解析 `file/index/family/style/weight/width/slant/spacing/lang`，保留 TTC/OTC 每个 face 的 index 与英文/本地化家族别名，搜索覆盖中文与英文名称、样式和文件路径。
+- **GNOME 选择**：读写 `org.gnome.desktop.interface` 的 `font-name`、`document-font-name`、`monospace-font-name`、`text-scaling-factor`、`font-antialiasing`、`font-hinting`、`font-rgba-order` 与 `org.gnome.desktop.wm.preferences titlebar-font`；整批校验通过后才逐键写入并回读核对（写入/校验失败会回滚已写键），`fc-list` 扫描失败或未知字体家族会被拒绝；不修改 `org.gnome.desktop.wm.preferences` 以外与字体无关的键。
+- **字体导入**：仅接受普通文件（拒绝符号链接）、`.ttf/.otf/.ttc/.otc`、单文件 `<= 64 MiB`；SHA-256 重复检测；原子复制后登记 `$XDG_DATA_HOME/fonts/linuxtoolkit/.linuxtoolkit-fonts.json`（`0o600`）并仅对该目录执行 `fc-cache -f`；`remove` 只删除清单中记录且在删除前复验 SHA-256/大小仍一致的文件，拒绝外来文件、内容已被替换的同名文件与系统字体；导入/删除通过清单锁串行化并校验 sfnt/TTC 魔数与表目录，拒绝伪造/损坏字体。仓库和安装包不包含任何字体文件（不分发微软雅黑等未授权字体）。
+- **GTK 字间距**：在 `$XDG_CONFIG_HOME/gtk-3.0/gtk.css` 与 `gtk-4.0/gtk.css` 中以 `/* BEGIN/END LinuxToolKit font settings (managed) */` 托管块写入 `textview text { letter-spacing: <n>px; }`。实测 GTK3 `GtkTextView` 生效（0/2/4px 宽度 179→223→267），`GtkLabel` 不响应 CSS letter-spacing，GTK4 CSS 属性可解析但本轮未实测效果；非 GTK 应用不受影响。首次修改前写 `.linuxtoolkit.bak` 保存用户原始 CSS（后续重复应用不覆盖该备份），保留用户原有 CSS 的精确字节（含尾部空白）；读取后写入前校验文件指纹以防覆盖并发外部修改；标记不一致或符号链接文件直接拒绝。
+- **Fontconfig 横向压缩**：在 `$XDG_CONFIG_HOME/fontconfig/conf.d/50-linuxtoolkit-width.conf` 写入带标记的 `<match target="font"><edit name="matrix">` X 轴缩放（50%–100%，默认 100% 即删除托管文件）。已在 Ubuntu 24.04 GTK3/Pango 实测：85% 时英文宽度 159→135 px、中文 170→140 px，高度保持 20/25 px；90% 时 159→145、170→150，高度不变。不使用 `font-stretch` 或仅 `fc-match` 矩阵存在性冒充效果；运行中的应用需重启才加载新 Fontconfig 配置；本模块不修改终端/等宽的字体选择默认值，但 Fontconfig `matrix` 是全局的，会同样作用于匹配到的等宽字体（已在能力矩阵、配置说明与命令输出中注明）；修改前保留首次原始配置备份并在写入前检测并发修改。
+- **便携与隔离**：`--portable <abs_dir>` / `LTK_PORTABLE_DIR` 下字体存储使用便携数据目录的 `fonts/linuxtoolkit`，GTK/Fontconfig 托管配置使用便携数据目录的 `font-xdg-config`，不触碰真实 `~/.config` 或 `~/.local/share`；`XDG_*`/`HOME` 必须是规范化的绝对路径，拒绝相对路径与 `..`。
+- **兼容矩阵**：`settings fonts capabilities` 如实区分 GNOME Shell、GTK3、GTK4、Qt、Electron/Chromium、Arke、KDE/X11 的家族/字间距/宽度能力；未安装或未实测项标记为 untested/unverified，不宣称全平台一致。
 
 ## IPC 帧协议与服务端保护
 

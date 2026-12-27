@@ -683,6 +683,9 @@ async fn run_daemon(
         .register(Arc::new(ltk_nearby::NearbyModule::new(nearby_service)))
         .map_err(|e| e.to_string())?;
     registry
+        .register(Arc::new(ltk_fonts::FontsModule))
+        .map_err(|e| e.to_string())?;
+    registry
         .validate_dependencies()
         .map_err(|e| e.to_string())?;
 

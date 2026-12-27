@@ -41,6 +41,9 @@ pub struct AppConfig {
     /// Native cross-vendor MTA nearby sharing settings (C004 `P8-T01-R03`).
     #[serde(default)]
     pub nearby: NearbyConfig,
+    /// System font selection and advanced font settings (C006 `P8-T01-R02`/`P8-T01-R03`).
+    #[serde(default)]
+    pub fonts: FontsConfig,
     /// Unified global shortcut bindings (`action_id -> accelerator`).
     #[serde(default = "default_shortcuts")]
     pub shortcuts: BTreeMap<String, String>,
@@ -59,6 +62,7 @@ impl Default for AppConfig {
             clipboard: ClipboardConfig::default(),
             tray: TrayConfig::default(),
             nearby: NearbyConfig::default(),
+            fonts: FontsConfig::default(),
             shortcuts: default_shortcuts(),
             modules: BTreeMap::new(),
         }
@@ -236,6 +240,36 @@ pub struct NearbyConfig {
     pub desktop_keep_network: bool,
 }
 
+/// System font management settings (C006 `P8-T01-R02`/`P8-T01-R03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontsConfig {
+    /// Whether user-initiated font writes (GNOME settings/import/advanced config) are enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fontconfig global glyph matrix X-scale percentage (`100` = disabled). Applies to all
+    /// Fontconfig-matched fonts (including monospace); the selected system monospace font itself
+    /// is not modified.
+    #[serde(default = "default_fonts_width_percent")]
+    pub width_percent: u8,
+    /// GTK CSS letter spacing in tenths of a pixel (`0` = disabled, max 40 = 4.0px).
+    #[serde(default)]
+    pub letter_spacing_tenths_px: u16,
+}
+
+fn default_fonts_width_percent() -> u8 {
+    100
+}
+
+impl Default for FontsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width_percent: 100,
+            letter_spacing_tenths_px: 0,
+        }
+    }
+}
+
 /// Authorization mode for the privileged `ltk-nearby-helper` (keep-network send path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -381,6 +415,18 @@ impl AppConfig {
                     dev.device_id
                 )));
             }
+        }
+
+        // Validate font management bounds.
+        if !(50..=100).contains(&self.fonts.width_percent) {
+            return Err(CoreError::ConfigParse(
+                "fonts.width_percent must be 50..=100".into(),
+            ));
+        }
+        if self.fonts.letter_spacing_tenths_px > 40 {
+            return Err(CoreError::ConfigParse(
+                "fonts.letter_spacing_tenths_px must be 0..=40 (0..=4.0px)".into(),
+            ));
         }
 
         // Validate shortcut format and prevent duplicate accelerator collisions.

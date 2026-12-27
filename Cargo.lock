@@ -3299,6 +3299,7 @@ dependencies = [
  "ltk-automation",
  "ltk-clipboard",
  "ltk-core",
+ "ltk-fonts",
  "ltk-ipc",
  "ltk-nearby",
  "ltk-platform",
@@ -3314,6 +3315,20 @@ dependencies = [
  "url",
  "zbus 5.19.0",
  "zeroize",
+]
+
+[[package]]
+name = "ltk-fonts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ltk-core",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]
