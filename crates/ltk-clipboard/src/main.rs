@@ -7,9 +7,31 @@ use ltk_clipboard::{
     probe_clipboard_backend, ClipboardKind, ClipboardPolicy, ClipboardRpcRequest,
     ClipboardRpcResponse, ClipboardService, ExpansionContext, HistoryQuery, Snippet, TriggerKind,
 };
-use ltk_core::{AppPaths, RedactingMakeWriter};
+use ltk_core::{AppPaths, ConfigStore, RedactingMakeWriter};
 use ltk_ipc::{send_request, Command as IpcCommand, Response};
+use ltk_platform::{probe_linux_capabilities, CapabilityState};
 use std::path::PathBuf;
+
+#[cfg(feature = "desktop-gui")]
+mod client;
+#[cfg(feature = "desktop-gui")]
+mod panel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelAction {
+    Toggle,
+    Previous,
+    Next,
+    Private,
+}
+
+struct PanelLaunch {
+    no_tray: bool,
+    action: Option<PanelAction>,
+    standalone: bool,
+    daemon_socket: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,6 +61,26 @@ enum Cmd {
     Probe,
     /// Prints clipboard health, encryption, backend, and warning telemetry.
     Health,
+    /// Prints configured shortcuts and live global-shortcut capability.
+    Shortcuts,
+    /// Opens the Slint clipboard history panel with optional tray entry.
+    Panel {
+        /// Do not register the StatusNotifierItem tray icon.
+        #[arg(long)]
+        no_tray: bool,
+        /// Toggle an already running panel instead of opening a new one.
+        #[arg(long)]
+        toggle: bool,
+        /// Ask the running panel to select the previous item.
+        #[arg(long)]
+        previous: bool,
+        /// Ask the running panel to select the next item.
+        #[arg(long)]
+        next: bool,
+        /// Ask the running panel to toggle private mode.
+        #[arg(long)]
+        private_mode: bool,
+    },
     /// Records a UTF-8 text item.
     RecordText {
         /// Text content.
@@ -89,6 +131,9 @@ enum Cmd {
         /// Max results.
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Treat the query as a bounded regular expression.
+        #[arg(long)]
+        regex: bool,
     },
     /// Marks or unmarks an item as favorite.
     Favorite {
@@ -97,6 +142,23 @@ enum Cmd {
         /// Remove favorite mark instead of setting it.
         #[arg(long)]
         off: bool,
+    },
+    /// Sets or clears a custom label on an item.
+    Label {
+        /// Item ID.
+        id: u64,
+        /// Label text (omit with `--clear` to clear).
+        label: Option<String>,
+        /// Clear the label.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Edits the text payload of an active text item.
+    EditText {
+        /// Item ID.
+        id: u64,
+        /// Replacement text.
+        text: String,
     },
     /// Moves an item to recycle bin.
     Delete {
@@ -124,6 +186,12 @@ enum Cmd {
         #[arg(long)]
         rotate_key: bool,
     },
+    /// Enables private mode (or disables it with `--off`).
+    PrivateMode {
+        /// Disable private mode instead of enabling it.
+        #[arg(long)]
+        off: bool,
+    },
     /// Pauses recording and expansion.
     Pause,
     /// Resumes recording and expansion.
@@ -138,6 +206,16 @@ enum Cmd {
         /// Application ID.
         app_id: String,
     },
+    /// Imports a validated JSON export file.
+    Import {
+        /// Input JSON path (regular non-symlink file).
+        input_path: PathBuf,
+        /// Include sensitive entries when explicitly requested.
+        #[arg(long)]
+        include_sensitive: bool,
+    },
+    /// Runs retention/capacity cleanup immediately.
+    Cleanup,
     /// Exports history & snippets to a private `0o600` JSON file.
     Export {
         /// Destination file path.
@@ -232,6 +310,37 @@ async fn run(cli: Cli) -> Result<(), String> {
         println!("{text}");
         return Ok(());
     }
+    if matches!(cli.command, Cmd::Shortcuts) {
+        return print_shortcuts();
+    }
+    if let Cmd::Panel {
+        no_tray,
+        toggle,
+        previous,
+        next,
+        private_mode,
+    } = &cli.command
+    {
+        let action = if *toggle {
+            Some(PanelAction::Toggle)
+        } else if *previous {
+            Some(PanelAction::Previous)
+        } else if *next {
+            Some(PanelAction::Next)
+        } else if *private_mode {
+            Some(PanelAction::Private)
+        } else {
+            None
+        };
+        return run_panel(PanelLaunch {
+            no_tray: *no_tray,
+            action,
+            standalone: cli.standalone,
+            daemon_socket: cli.daemon_socket.clone(),
+            state_dir: cli.state_dir.clone(),
+        })
+        .await;
+    }
 
     let req = build_rpc_request(cli.command)?;
 
@@ -250,9 +359,13 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let resp = if let Some(sock) = sock_opt {
         let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        let env = send_request(&sock, IpcCommand::ClipboardCall { request_json: json }, 10_000)
-            .await
-            .map_err(|e| e.to_string())?;
+        let env = send_request(
+            &sock,
+            IpcCommand::ClipboardCall { request_json: json },
+            10_000,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         match env.response {
             Response::ClipboardData { json } => {
                 serde_json::from_str::<ClipboardRpcResponse>(&json).map_err(|e| e.to_string())?
@@ -263,12 +376,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             other => return Err(format!("unexpected daemon response: {other:?}")),
         }
     } else {
-        let state_dir = match cli.state_dir {
-            Some(dir) => dir,
-            None => AppPaths::resolve().map_err(|e| e.to_string())?.state_dir,
-        };
-        let svc =
-            ClipboardService::open(&state_dir, ClipboardPolicy::default()).map_err(|e| e.to_string())?;
+        let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+        let state_dir = cli.state_dir.unwrap_or_else(|| paths.state_dir.clone());
+        let policy = load_policy(&paths)?;
+        let svc = ClipboardService::open(&state_dir, policy).map_err(|e| e.to_string())?;
         svc.handle_request(req)
     };
 
@@ -281,10 +392,72 @@ async fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
+fn load_policy(paths: &AppPaths) -> Result<ClipboardPolicy, String> {
+    let report = ConfigStore::new(paths.config_file())
+        .load()
+        .map_err(|e| e.to_string())?;
+    Ok(ClipboardPolicy::from_config(
+        &report.config.clipboard,
+        &report.config.privacy,
+    ))
+}
+
+fn print_shortcuts() -> Result<(), String> {
+    let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+    let policy = load_policy(&paths)?;
+    let caps = probe_linux_capabilities();
+    let global = match &caps.portal_global_shortcuts {
+        CapabilityState::Available => "portal_global_shortcuts_available",
+        CapabilityState::Degraded { .. } => "degraded",
+        CapabilityState::Unavailable { .. } => "unavailable",
+    };
+    let doc = serde_json::json!({
+        "configured": {
+            "toggle_panel": policy.shortcut_toggle,
+            "previous": policy.shortcut_previous,
+            "next": policy.shortcut_next,
+            "private_mode": policy.shortcut_private
+        },
+        "global_shortcut_registration": global,
+        "panel_toggle_command": "ltk-clipboard panel --toggle",
+        "panel_previous_command": "ltk-clipboard panel --previous",
+        "panel_next_command": "ltk-clipboard panel --next",
+        "panel_private_command": "ltk-clipboard panel --private-mode",
+        "direct_paste": "unavailable_on_gnome_wayland_without_consented_portal; copy_plus_manual_paste_fallback",
+        "note": "配置全局快捷键时可将桌面自定义快捷键绑定到 ltk-clipboard panel --toggle；面板内支持方向键/Enter/Delete 等操作。"
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn run_panel(launch: PanelLaunch) -> Result<(), String> {
+    #[cfg(feature = "desktop-gui")]
+    {
+        client::run_panel(launch).await
+    }
+    #[cfg(not(feature = "desktop-gui"))]
+    {
+        let PanelLaunch {
+            no_tray,
+            action,
+            standalone,
+            daemon_socket,
+            state_dir,
+        } = launch;
+        let _ = (no_tray, action, standalone, daemon_socket, state_dir);
+        Err("panel requires building ltk-clipboard with --features desktop-gui".to_string())
+    }
+}
+
 fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
     Ok(match cmd {
         Cmd::Probe => ClipboardRpcRequest::Probe,
         Cmd::Health => ClipboardRpcRequest::Health,
+        Cmd::Shortcuts => return Err("shortcuts is handled directly".to_string()),
+        Cmd::Panel { .. } => return Err("panel is handled directly".to_string()),
         Cmd::RecordText {
             text,
             source_app,
@@ -308,7 +481,10 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("stat {}: {e}", path.display()))?;
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!("refusing non-regular or symlink image path: {}", path.display()));
+                return Err(format!(
+                    "refusing non-regular or symlink image path: {}",
+                    path.display()
+                ));
             }
             let max_bytes = ClipboardPolicy::default().max_item_bytes;
             if meta.len() as usize > max_bytes {
@@ -318,7 +494,8 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
                     max_bytes
                 ));
             }
-            let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
             ClipboardRpcRequest::RecordImage {
                 mime,
                 data_b64: BASE64.encode(bytes),
@@ -334,6 +511,7 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
             recycle_bin,
             offset,
             limit,
+            regex,
         } => {
             let parsed_kind = match kind.as_deref() {
                 None => None,
@@ -350,10 +528,16 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
                     recycle_bin,
                     offset,
                     limit,
+                    regex,
                 },
             }
         }
         Cmd::Favorite { id, off } => ClipboardRpcRequest::SetFavorite { id, favorite: !off },
+        Cmd::Label { id, label, clear } => ClipboardRpcRequest::SetLabel {
+            id,
+            label: if clear { None } else { label },
+        },
+        Cmd::EditText { id, text } => ClipboardRpcRequest::UpdateText { id, text },
         Cmd::Delete { id } => ClipboardRpcRequest::Delete { id },
         Cmd::Restore { id } => ClipboardRpcRequest::Restore { id },
         Cmd::Purge { id } => ClipboardRpcRequest::Purge { id },
@@ -365,10 +549,19 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
             include_favorites,
             rotate_key,
         },
+        Cmd::PrivateMode { off } => ClipboardRpcRequest::SetPrivateMode { enabled: !off },
         Cmd::Pause => ClipboardRpcRequest::Pause,
         Cmd::Resume => ClipboardRpcRequest::Resume,
         Cmd::ExcludeApp { app_id } => ClipboardRpcRequest::ExcludeApp { app_id },
         Cmd::RevokeApp { app_id } => ClipboardRpcRequest::RevokeApp { app_id },
+        Cmd::Import {
+            input_path,
+            include_sensitive,
+        } => ClipboardRpcRequest::Import {
+            input_path,
+            include_sensitive,
+        },
+        Cmd::Cleanup => ClipboardRpcRequest::Cleanup,
         Cmd::Export {
             output_path,
             include_sensitive,

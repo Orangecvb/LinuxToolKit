@@ -1,0 +1,24 @@
+[package]
+name = "ltk-clipboard-ui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+desktop-gui = ["dep:slint"]
+
+[dependencies]
+slint = { workspace = true, optional = true, features = ["system-tray"] }
+
+# Slint's vtable macro sets allow(unsafe_code) inside generated bindings.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

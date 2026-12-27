@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod error;
 pub mod history;
+pub mod notifications;
 pub mod privacy;
 pub mod security;
 pub mod service;

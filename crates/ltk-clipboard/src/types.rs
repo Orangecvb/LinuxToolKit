@@ -22,8 +22,18 @@ pub const DEFAULT_MAX_SNIPPET_BYTES: usize = 64 * 1024;
 pub const MAX_QUERY_LIMIT: usize = 200;
 /// Maximum search/list offset accepted from callers.
 pub const MAX_QUERY_OFFSET: usize = 10_000;
-/// Maximum text preview length in chars.
-const PREVIEW_MAX_CHARS: usize = 120;
+/// Default maximum text preview length in chars.
+pub const DEFAULT_PREVIEW_MAX_CHARS: usize = 120;
+/// Default periodic cleanup interval in seconds (one hour).
+pub const DEFAULT_CLEANUP_INTERVAL_SECS: u64 = 60 * 60;
+/// Default shortcut hint for toggling the history panel.
+pub const DEFAULT_SHORTCUT_TOGGLE: &str = "<Super>v";
+/// Default shortcut hint for previous history item.
+pub const DEFAULT_SHORTCUT_PREVIOUS: &str = "<Ctrl>Page_Up";
+/// Default shortcut hint for next history item.
+pub const DEFAULT_SHORTCUT_NEXT: &str = "<Ctrl>Page_Down";
+/// Default shortcut hint for private mode.
+pub const DEFAULT_SHORTCUT_PRIVATE: &str = "<Super>p";
 
 /// Kind of clipboard content stored in history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +101,7 @@ impl ClipboardPayload {
     pub fn byte_size(&self) -> usize {
         match self {
             Self::Text { text, mime } => text.len().saturating_add(mime.len()),
-            Self::Image {
-                mime, byte_len, ..
-            } => mime.len().saturating_add(*byte_len),
+            Self::Image { mime, byte_len, .. } => mime.len().saturating_add(*byte_len),
             Self::FileRefs { paths, uris } => paths
                 .iter()
                 .chain(uris.iter())
@@ -112,9 +120,7 @@ impl ClipboardPayload {
                 hasher.update(b"\0");
                 hasher.update(text.as_bytes());
             }
-            Self::Image {
-                mime, data_b64, ..
-            } => {
+            Self::Image { mime, data_b64, .. } => {
                 hasher.update(b"image\0");
                 hasher.update(mime.as_bytes());
                 hasher.update(b"\0");
@@ -138,14 +144,20 @@ impl ClipboardPayload {
 
     /// Generates a redacted, single-line preview safe for display and diagnostic output.
     pub fn safe_preview(&self, is_sensitive: bool) -> String {
+        self.safe_preview_with_limit(is_sensitive, DEFAULT_PREVIEW_MAX_CHARS)
+    }
+
+    /// Generates a redacted preview bounded to `max_chars` Unicode scalar values.
+    pub fn safe_preview_with_limit(&self, is_sensitive: bool, max_chars: usize) -> String {
         if is_sensitive {
             return "[SENSITIVE REDACTED]".to_string();
         }
+        let max_chars = max_chars.max(16);
         match self {
             Self::Text { text, .. } => {
                 let single = text.replace(['\r', '\n', '\t'], " ");
                 let redacted = redact_text(&single);
-                truncate_chars(&redacted, PREVIEW_MAX_CHARS)
+                truncate_chars(&redacted, max_chars)
             }
             Self::Image {
                 mime,
@@ -169,12 +181,9 @@ impl ClipboardPayload {
                     .map(String::as_str)
                     .unwrap_or("");
                 if count <= 1 {
-                    truncate_chars(&format!("[file] {first}"), PREVIEW_MAX_CHARS)
+                    truncate_chars(&format!("[file] {first}"), max_chars)
                 } else {
-                    truncate_chars(
-                        &format!("[{count} files] {first}"),
-                        PREVIEW_MAX_CHARS,
-                    )
+                    truncate_chars(&format!("[{count} files] {first}"), max_chars)
                 }
             }
         }
@@ -241,6 +250,9 @@ pub struct ClipboardItem {
     /// Whether the content matched sensitive-data heuristics at capture time.
     #[serde(default)]
     pub is_sensitive: bool,
+    /// Optional user-defined label (max 128 chars).
+    #[serde(default)]
+    pub label: Option<String>,
     /// Redacted preview summary.
     pub preview: String,
 }
@@ -283,6 +295,9 @@ pub struct ClipboardItemSummary {
     pub is_sensitive: bool,
     /// Byte size.
     pub byte_len: usize,
+    /// User-defined label.
+    #[serde(default)]
+    pub label: Option<String>,
     /// Redacted preview text.
     pub preview: String,
 }
@@ -300,6 +315,7 @@ impl From<&ClipboardItem> for ClipboardItemSummary {
             deleted_at: item.deleted_at,
             is_sensitive: item.is_sensitive,
             byte_len: item.byte_size(),
+            label: item.label.clone(),
             preview: item.preview.clone(),
         }
     }
@@ -328,6 +344,24 @@ pub struct ClipboardPolicy {
     pub store_sensitive: bool,
     /// Whether persisted store files are AEAD-encrypted at rest (ChaCha20-Poly1305).
     pub encrypted_at_rest: bool,
+    /// Maximum characters kept in stored previews.
+    pub preview_max_chars: usize,
+    /// Periodic cleanup interval in seconds (`0` disables periodic cleanup; startup cleanup still runs).
+    pub cleanup_interval_secs: u64,
+    /// Persist only favorited items while keeping non-favorites in memory for the current session.
+    pub persist_favorites_only: bool,
+    /// Whether capture notifications are enabled.
+    pub notifications_enabled: bool,
+    /// Whether notification bodies may include the item preview.
+    pub notification_preview: bool,
+    /// Configured shortcut hint for toggling the history panel.
+    pub shortcut_toggle: String,
+    /// Configured shortcut hint for previous history item.
+    pub shortcut_previous: String,
+    /// Configured shortcut hint for next history item.
+    pub shortcut_next: String,
+    /// Configured shortcut hint for private mode.
+    pub shortcut_private: String,
 }
 
 impl Default for ClipboardPolicy {
@@ -344,6 +378,15 @@ impl Default for ClipboardPolicy {
             excluded_apps: privacy.excluded_apps,
             store_sensitive: false,
             encrypted_at_rest: true,
+            preview_max_chars: DEFAULT_PREVIEW_MAX_CHARS,
+            cleanup_interval_secs: DEFAULT_CLEANUP_INTERVAL_SECS,
+            persist_favorites_only: false,
+            notifications_enabled: false,
+            notification_preview: false,
+            shortcut_toggle: DEFAULT_SHORTCUT_TOGGLE.to_string(),
+            shortcut_previous: DEFAULT_SHORTCUT_PREVIOUS.to_string(),
+            shortcut_next: DEFAULT_SHORTCUT_NEXT.to_string(),
+            shortcut_private: DEFAULT_SHORTCUT_PRIVATE.to_string(),
         }
     }
 }
@@ -376,6 +419,18 @@ impl ClipboardPolicy {
             excluded_apps: excluded,
             store_sensitive: cfg.store_sensitive,
             encrypted_at_rest: cfg.encrypted_at_rest,
+            preview_max_chars: cfg.preview_max_chars.clamp(16, 1000),
+            cleanup_interval_secs: cfg
+                .cleanup_interval_minutes
+                .min(7 * 24 * 60)
+                .saturating_mul(60),
+            persist_favorites_only: cfg.persist_favorites_only,
+            notifications_enabled: cfg.notifications_enabled,
+            notification_preview: cfg.notification_preview,
+            shortcut_toggle: clean_shortcut(&cfg.shortcut_toggle, DEFAULT_SHORTCUT_TOGGLE),
+            shortcut_previous: clean_shortcut(&cfg.shortcut_previous, DEFAULT_SHORTCUT_PREVIOUS),
+            shortcut_next: clean_shortcut(&cfg.shortcut_next, DEFAULT_SHORTCUT_NEXT),
+            shortcut_private: clean_shortcut(&cfg.shortcut_private, DEFAULT_SHORTCUT_PRIVATE),
         }
     }
 }
@@ -415,6 +470,9 @@ pub struct HistoryQuery {
     /// Pagination limit (clamped to `1..=MAX_QUERY_LIMIT`).
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Interpret `query` as a bounded regular expression (max 512 bytes, 64 KiB compiled).
+    #[serde(default)]
+    pub regex: bool,
 }
 
 fn default_limit() -> usize {
@@ -449,6 +507,10 @@ pub struct ClipboardHealth {
     pub warning: Option<String>,
     /// Whether recording/expansion is currently paused.
     pub paused: bool,
+    /// Whether private mode is active (pauses capture and hides history/notifications).
+    pub private_mode: bool,
+    /// Whether foreground application detection is reliable in this session.
+    pub foreground_app_detection: bool,
     /// Active (non-deleted) item count.
     pub active_items: usize,
     /// Recycle-bin item count.
@@ -467,6 +529,12 @@ pub struct ClipboardHealth {
     pub writer_lock_held: bool,
     /// Current excluded app patterns count.
     pub excluded_apps_count: usize,
+    /// Active preview character limit.
+    pub preview_max_chars: usize,
+    /// Periodic cleanup interval in seconds.
+    pub cleanup_interval_secs: u64,
+    /// Whether only favorites are persisted.
+    pub persist_favorites_only: bool,
     /// Last persistence or backend error if any.
     pub last_error: Option<String>,
 }
@@ -497,6 +565,15 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+fn clean_shortcut(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Parses a `text/uri-list` payload into normalized local paths and raw URIs.

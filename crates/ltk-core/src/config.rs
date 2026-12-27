@@ -87,6 +87,33 @@ pub struct ClipboardConfig {
     /// Whether persisted clipboard history and snippets are encrypted at rest (default true).
     #[serde(default = "default_true")]
     pub encrypted_at_rest: bool,
+    /// Maximum characters kept in clipboard previews (16..=1000).
+    #[serde(default = "default_clipboard_preview_chars")]
+    pub preview_max_chars: usize,
+    /// Periodic cleanup interval in minutes (`0` disables periodic cleanup).
+    #[serde(default = "default_clipboard_cleanup_minutes")]
+    pub cleanup_interval_minutes: u64,
+    /// Persist only favorite items while keeping non-favorites in memory for the session.
+    #[serde(default)]
+    pub persist_favorites_only: bool,
+    /// Enable desktop notifications for clipboard captures.
+    #[serde(default)]
+    pub notifications_enabled: bool,
+    /// Allow notification bodies to include item previews.
+    #[serde(default)]
+    pub notification_preview: bool,
+    /// Shortcut hint for toggling the history panel.
+    #[serde(default = "default_shortcut_toggle")]
+    pub shortcut_toggle: String,
+    /// Shortcut hint for previous history item.
+    #[serde(default = "default_shortcut_previous")]
+    pub shortcut_previous: String,
+    /// Shortcut hint for next history item.
+    #[serde(default = "default_shortcut_next")]
+    pub shortcut_next: String,
+    /// Shortcut hint for private mode.
+    #[serde(default = "default_shortcut_private")]
+    pub shortcut_private: String,
 }
 
 fn default_clipboard_max_items() -> usize {
@@ -104,6 +131,24 @@ fn default_clipboard_retention_days() -> u64 {
 fn default_clipboard_recycle_days() -> u64 {
     7
 }
+fn default_clipboard_preview_chars() -> usize {
+    120
+}
+fn default_clipboard_cleanup_minutes() -> u64 {
+    60
+}
+fn default_shortcut_toggle() -> String {
+    "<Super>v".to_string()
+}
+fn default_shortcut_previous() -> String {
+    "<Ctrl>Page_Up".to_string()
+}
+fn default_shortcut_next() -> String {
+    "<Ctrl>Page_Down".to_string()
+}
+fn default_shortcut_private() -> String {
+    "<Super>p".to_string()
+}
 
 impl Default for ClipboardConfig {
     fn default() -> Self {
@@ -116,6 +161,15 @@ impl Default for ClipboardConfig {
             extra_excluded_apps: Vec::new(),
             store_sensitive: false,
             encrypted_at_rest: true,
+            preview_max_chars: default_clipboard_preview_chars(),
+            cleanup_interval_minutes: default_clipboard_cleanup_minutes(),
+            persist_favorites_only: false,
+            notifications_enabled: false,
+            notification_preview: false,
+            shortcut_toggle: default_shortcut_toggle(),
+            shortcut_previous: default_shortcut_previous(),
+            shortcut_next: default_shortcut_next(),
+            shortcut_private: default_shortcut_private(),
         }
     }
 }
@@ -309,8 +363,8 @@ impl ConfigStore {
 
     /// Atomically writes `config` to disk using an exclusive random `0o600` temp file.
     pub fn save(&self, config: &AppConfig) -> Result<()> {
-        let serialized =
-            toml::to_string_pretty(config).map_err(|err| CoreError::ConfigParse(err.to_string()))?;
+        let serialized = toml::to_string_pretty(config)
+            .map_err(|err| CoreError::ConfigParse(err.to_string()))?;
         write_atomic_private(&self.path, serialized.as_bytes())
     }
 
@@ -421,7 +475,10 @@ enabled_modules = ["search", "clipboard"]
             err,
             Some(CoreError::UnsupportedConfigVersion { found: 99, .. })
         ));
-        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), Some(content));
+        assert_eq!(
+            std::fs::read_to_string(&path).ok().as_deref(),
+            Some(content)
+        );
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
@@ -440,8 +497,46 @@ enabled_modules = ["search", "clipboard"]
         let store = ConfigStore::new(&path);
         let err = store.load().err();
         assert!(matches!(err, Some(CoreError::ConfigParse(_))));
-        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), Some(content));
+        assert_eq!(
+            std::fs::read_to_string(&path).ok().as_deref(),
+            Some(content)
+        );
 
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+    #[test]
+    fn clipboard_c002_fields_default_and_parse() {
+        let path = temp_config_path("c002-clipboard");
+        if let Some(parent) = path.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+        }
+        let raw = r#"
+schema_version = 2
+[clipboard]
+preview_max_chars = 44
+cleanup_interval_minutes = 5
+persist_favorites_only = true
+notifications_enabled = true
+notification_preview = true
+shortcut_toggle = "<Super>c"
+shortcut_previous = "<Alt>Left"
+shortcut_next = "<Alt>Right"
+shortcut_private = "<Super>l"
+"#;
+        assert!(std::fs::write(&path, raw).is_ok());
+        let report = ConfigStore::new(&path).load();
+        assert!(report.is_ok());
+        if let Ok(report) = report {
+            assert_eq!(report.config.clipboard.preview_max_chars, 44);
+            assert_eq!(report.config.clipboard.cleanup_interval_minutes, 5);
+            assert!(report.config.clipboard.persist_favorites_only);
+            assert!(report.config.clipboard.notifications_enabled);
+            assert!(report.config.clipboard.notification_preview);
+            assert_eq!(report.config.clipboard.shortcut_toggle, "<Super>c");
+            assert_eq!(report.config.clipboard.shortcut_private, "<Super>l");
+        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }

@@ -4,6 +4,7 @@
 use crate::backend::{ClipboardBackendProbe, SelectedClipboardBackend};
 use crate::error::{ClipboardError, Result};
 use crate::history::{ClipboardHistory, HistorySnapshot, RecordOutcome};
+use crate::notifications;
 use crate::privacy::{PrivacyGuard, SkipReason};
 use crate::security::{
     load_plaintext_private, quarantine_corrupt_file, save_plaintext_private, KeyProvider,
@@ -18,7 +19,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ltk_core::write_atomic_private_file;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -36,9 +40,20 @@ pub const LOCK_FILENAME: &str = "clipboard.lock";
 struct PersistedState {
     schema_version: u32,
     paused: bool,
+    #[serde(default)]
+    private_mode: bool,
     excluded_apps: Vec<String>,
     history: HistorySnapshot,
     snippets: SnippetEngine,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportDocument {
+    schema_version: u32,
+    #[serde(default)]
+    items: Vec<ClipboardItem>,
+    #[serde(default)]
+    snippets: Vec<Snippet>,
 }
 
 impl Default for PersistedState {
@@ -46,6 +61,7 @@ impl Default for PersistedState {
         Self {
             schema_version: 1,
             paused: false,
+            private_mode: false,
             excluded_apps: Vec::new(),
             history: HistorySnapshot::default(),
             snippets: SnippetEngine::new(),
@@ -170,6 +186,36 @@ pub enum ClipboardRpcRequest {
         #[serde(default)]
         rotate_key: bool,
     },
+    /// Enables or disables private mode (pauses capture, hides history, suppresses notifications).
+    SetPrivateMode {
+        /// Private mode state.
+        enabled: bool,
+    },
+    /// Sets or clears a user-defined label on an item.
+    SetLabel {
+        /// Item ID.
+        id: u64,
+        /// New label (None or empty clears it).
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Edits the text payload of an active text item.
+    UpdateText {
+        /// Item ID.
+        id: u64,
+        /// Replacement text.
+        text: String,
+    },
+    /// Imports a bounded JSON export file, validating schema, sizes and paths.
+    Import {
+        /// Input JSON path (regular file, no symlinks).
+        input_path: PathBuf,
+        /// Import sensitive items when explicitly requested and storage policy permits.
+        #[serde(default)]
+        include_sensitive: bool,
+    },
+    /// Runs retention/capacity cleanup immediately and persists the result.
+    Cleanup,
     /// Pauses clipboard recording and snippet expansion.
     Pause,
     /// Resumes clipboard recording and snippet expansion.
@@ -282,6 +328,7 @@ pub struct ClipboardService {
     key_provider: Option<RwLock<KeyProvider>>,
     _writer_lock: StoreWriterLock,
     inner: Arc<RwLock<InnerState>>,
+    last_cleanup: AtomicU64,
 }
 
 impl ClipboardService {
@@ -337,9 +384,7 @@ impl ClipboardService {
                         if let Ok(q) = quarantine_corrupt_file(&store_path) {
                             last_error = Some(format!(
                                 "{msg} (quarantined at {})",
-                                q.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("corrupt")
+                                q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
                             ));
                         } else {
                             last_error = Some(msg);
@@ -366,9 +411,7 @@ impl ClipboardService {
                         if let Ok(q) = quarantine_corrupt_file(&store_path) {
                             last_error = Some(format!(
                                 "{msg} (quarantined at {})",
-                                q.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("corrupt")
+                                q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
                             ));
                         } else {
                             last_error = Some(msg);
@@ -398,14 +441,15 @@ impl ClipboardService {
         };
 
         privacy.set_paused(state.paused);
+        privacy.set_private_mode(state.private_mode);
         for app in state.excluded_apps {
             privacy.exclude_app(&app);
         }
 
+        let now = unix_now_secs();
         let mut history = ClipboardHistory::from_snapshot(state.history);
-        history.enforce_limits(&policy, unix_now_secs());
-
-        Ok(Self {
+        let cleaned = history.enforce_limits(&policy, now);
+        let svc = Self {
             store_path,
             policy,
             privacy,
@@ -417,7 +461,12 @@ impl ClipboardService {
                 snippets: state.snippets,
                 last_error,
             })),
-        })
+            last_cleanup: AtomicU64::new(now),
+        };
+        if cleaned > 0 {
+            svc.persist()?;
+        }
+        Ok(svc)
     }
 
     /// Serializes the current in-memory state into a zeroizing buffer.
@@ -429,8 +478,11 @@ impl ClipboardService {
         let ps = PersistedState {
             schema_version: 1,
             paused: self.privacy.is_paused(),
+            private_mode: self.privacy.is_private_mode(),
             excluded_apps: self.privacy.excluded_apps(),
-            history: guard.history.to_snapshot(),
+            history: guard
+                .history
+                .to_snapshot_filtered(self.policy.persist_favorites_only),
             snippets: guard.snippets.clone(),
         };
         Ok(Zeroizing::new(serde_json::to_vec(&ps)?))
@@ -460,14 +512,14 @@ impl ClipboardService {
     /// Returns a live health and capability snapshot.
     pub fn health_snapshot(&self) -> ClipboardHealth {
         let probe = self.backend.probe();
-        let (active_items, recycle_items, favorites, total_bytes, snippet_count, last_error) =
-            self.inner
-                .read()
-                .map(|g| {
-                    let (a, r, f, b) = g.history.stats();
-                    (a, r, f, b, g.snippets.list().len(), g.last_error.clone())
-                })
-                .unwrap_or((0, 0, 0, 0, 0, Some("state lock poisoned".to_string())));
+        let (active_items, recycle_items, favorites, total_bytes, snippet_count, last_error) = self
+            .inner
+            .read()
+            .map(|g| {
+                let (a, r, f, b) = g.history.stats();
+                (a, r, f, b, g.snippets.list().len(), g.last_error.clone())
+            })
+            .unwrap_or((0, 0, 0, 0, 0, Some("state lock poisoned".to_string())));
 
         let key_backend = self
             .key_provider
@@ -475,12 +527,23 @@ impl ClipboardService {
             .and_then(|kp| kp.read().ok().map(|k| k.backend_label().to_string()))
             .unwrap_or_else(|| "none".to_string());
 
+        let warning = Some(match probe.warning.clone() {
+            Some(mut warning) => {
+                warning.push_str(
+                    " Foreground app detection is unavailable without compositor permission; app exclusions rely on caller-supplied source_app and are explicitly degraded.",
+                );
+                warning
+            }
+            None => "Foreground app detection is unavailable without compositor permission; app exclusions rely on caller-supplied source_app and are explicitly degraded.".to_string(),
+        });
         ClipboardHealth {
             backend: probe.backend_name.clone(),
             backend_kind: probe.backend_kind,
             can_monitor: probe.can_monitor,
-            warning: probe.warning.clone(),
+            warning,
             paused: self.privacy.is_paused(),
+            private_mode: self.privacy.is_private_mode(),
+            foreground_app_detection: false,
             active_items,
             recycle_items,
             favorites,
@@ -490,12 +553,59 @@ impl ClipboardService {
             key_backend,
             writer_lock_held: true,
             excluded_apps_count: self.privacy.excluded_apps().len(),
+            preview_max_chars: self.policy.preview_max_chars,
+            cleanup_interval_secs: self.policy.cleanup_interval_secs,
+            persist_favorites_only: self.policy.persist_favorites_only,
             last_error,
         }
     }
 
+    /// Runs periodic cleanup when the configured interval has elapsed.
+    fn maybe_cleanup(&self) -> Result<()> {
+        if self.policy.cleanup_interval_secs == 0 {
+            return Ok(());
+        }
+        let now = unix_now_secs();
+        let last = self.last_cleanup.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < self.policy.cleanup_interval_secs {
+            return Ok(());
+        }
+        self.last_cleanup.store(now, Ordering::Relaxed);
+        let evicted = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+            guard.history.enforce_limits(&self.policy, now)
+        };
+        if evicted > 0 {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// Runs an explicit cleanup immediately and returns the number of evicted items.
+    fn cleanup_now(&self) -> Result<usize> {
+        let now = unix_now_secs();
+        self.last_cleanup.store(now, Ordering::Relaxed);
+        let evicted = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+            guard.history.enforce_limits(&self.policy, now)
+        };
+        self.persist()?;
+        Ok(evicted)
+    }
+
     /// Executes an RPC request and returns a structured RPC response.
     pub fn handle_request(&self, req: ClipboardRpcRequest) -> ClipboardRpcResponse {
+        if let Err(err) = self.maybe_cleanup() {
+            if let Ok(mut guard) = self.inner.write() {
+                guard.last_error = Some(err.to_string());
+            }
+        }
         match self.handle_request_inner(req) {
             Ok(resp) => resp,
             Err(err) => ClipboardRpcResponse::Error {
@@ -506,6 +616,23 @@ impl ClipboardService {
     }
 
     fn handle_request_inner(&self, req: ClipboardRpcRequest) -> Result<ClipboardRpcResponse> {
+        let history_mutation = matches!(
+            &req,
+            ClipboardRpcRequest::SetLabel { .. }
+                | ClipboardRpcRequest::UpdateText { .. }
+                | ClipboardRpcRequest::SetFavorite { .. }
+                | ClipboardRpcRequest::Delete { .. }
+                | ClipboardRpcRequest::Restore { .. }
+                | ClipboardRpcRequest::Purge { .. }
+                | ClipboardRpcRequest::EmptyRecycleBin
+                | ClipboardRpcRequest::ClearAll { .. }
+                | ClipboardRpcRequest::Import { .. }
+        );
+        if history_mutation && self.privacy.is_private_mode() {
+            return Err(ClipboardError::PrivacyBlocked(
+                "private mode hides clipboard history".to_string(),
+            ));
+        }
         match req {
             ClipboardRpcRequest::Probe => {
                 Ok(ClipboardRpcResponse::Probe(self.backend.probe().clone()))
@@ -536,16 +663,18 @@ impl ClipboardService {
                         "invalid image MIME type: '{mime_trimmed}'"
                     )));
                 }
-                let max_b64_len = (self.policy.max_item_bytes / 3).saturating_mul(4).saturating_add(4);
+                let max_b64_len = (self.policy.max_item_bytes / 3)
+                    .saturating_mul(4)
+                    .saturating_add(4);
                 if data_b64.len() > max_b64_len {
                     return Err(ClipboardError::CapacityExceeded(format!(
                         "encoded image size {} exceeds policy limit",
                         data_b64.len()
                     )));
                 }
-                let decoded = BASE64
-                    .decode(data_b64.as_bytes())
-                    .map_err(|e| ClipboardError::InvalidInput(format!("invalid image base64: {e}")))?;
+                let decoded = BASE64.decode(data_b64.as_bytes()).map_err(|e| {
+                    ClipboardError::InvalidInput(format!("invalid image base64: {e}"))
+                })?;
                 let byte_len = decoded.len();
                 if byte_len.saturating_add(mime_trimmed.len()) > self.policy.max_item_bytes {
                     return Err(ClipboardError::CapacityExceeded(format!(
@@ -567,10 +696,8 @@ impl ClipboardService {
                 paths,
                 source_app,
             } => {
-                let (mut parsed_paths, uris) = uri_list
-                    .as_deref()
-                    .map(parse_uri_list)
-                    .unwrap_or_default();
+                let (mut parsed_paths, uris) =
+                    uri_list.as_deref().map(parse_uri_list).unwrap_or_default();
                 for p in paths {
                     let trimmed = p.trim();
                     if !trimmed.is_empty() && !parsed_paths.iter().any(|e| e == trimmed) {
@@ -600,6 +727,11 @@ impl ClipboardService {
                 id,
                 allow_sensitive,
             } => {
+                if self.privacy.is_private_mode() {
+                    return Err(ClipboardError::PrivacyBlocked(
+                        "private mode hides clipboard history".to_string(),
+                    ));
+                }
                 let text = {
                     let guard = self
                         .inner
@@ -642,16 +774,32 @@ impl ClipboardService {
                 })
             }
             ClipboardRpcRequest::Search { query } => {
+                if self.privacy.is_private_mode() {
+                    return Ok(ClipboardRpcResponse::History(HistorySearchResult {
+                        items: Vec::new(),
+                        total_matched: 0,
+                        truncated: false,
+                        offset: query.offset.min(crate::types::MAX_QUERY_OFFSET),
+                        limit: query.limit.clamp(1, crate::types::MAX_QUERY_LIMIT),
+                    }));
+                }
                 let guard = self
                     .inner
                     .read()
                     .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
-                Ok(ClipboardRpcResponse::History(guard.history.search(&query)))
+                Ok(ClipboardRpcResponse::History(
+                    guard.history.search_checked(&query)?,
+                ))
             }
             ClipboardRpcRequest::GetItem {
                 id,
                 include_sensitive,
             } => {
+                if self.privacy.is_private_mode() {
+                    return Err(ClipboardError::PrivacyBlocked(
+                        "private mode hides clipboard history".to_string(),
+                    ));
+                }
                 let guard = self
                     .inner
                     .read()
@@ -769,6 +917,57 @@ impl ClipboardService {
                     message: format!("cleared {count} item(s) (rotate_key={rotate_key})"),
                 })
             }
+            ClipboardRpcRequest::SetPrivateMode { enabled } => {
+                self.privacy.set_private_mode(enabled);
+                self.persist()?;
+                notifications::notify_private_mode(&self.policy, enabled);
+                Ok(ClipboardRpcResponse::Ok {
+                    message: if enabled {
+                        "private mode enabled; capture paused and history hidden".to_string()
+                    } else {
+                        "private mode disabled".to_string()
+                    },
+                })
+            }
+            ClipboardRpcRequest::SetLabel { id, label } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard.history.set_label(id, label)?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} label updated"),
+                })
+            }
+            ClipboardRpcRequest::UpdateText { id, text } => {
+                {
+                    let mut guard = self
+                        .inner
+                        .write()
+                        .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+                    guard
+                        .history
+                        .update_text(id, text, &self.policy, unix_now_secs())?;
+                }
+                self.persist()?;
+                Ok(ClipboardRpcResponse::Ok {
+                    message: format!("item {id} text updated"),
+                })
+            }
+            ClipboardRpcRequest::Import {
+                input_path,
+                include_sensitive,
+            } => self.import_from_path(&input_path, include_sensitive),
+            ClipboardRpcRequest::Cleanup => {
+                let evicted = self.cleanup_now()?;
+                Ok(ClipboardRpcResponse::Count {
+                    count: evicted,
+                    message: format!("cleanup removed {evicted} item(s)"),
+                })
+            }
             ClipboardRpcRequest::Pause => {
                 self.privacy.set_paused(true);
                 self.persist()?;
@@ -823,6 +1022,11 @@ impl ClipboardService {
                 include_sensitive,
                 include_deleted,
             } => {
+                if self.privacy.is_private_mode() {
+                    return Err(ClipboardError::PrivacyBlocked(
+                        "private mode hides clipboard history".to_string(),
+                    ));
+                }
                 let (items, snippets) = {
                     let guard = self
                         .inner
@@ -915,6 +1119,105 @@ impl ClipboardService {
         }
     }
 
+    fn import_from_path(
+        &self,
+        input_path: &Path,
+        include_sensitive: bool,
+    ) -> Result<ClipboardRpcResponse> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(input_path)
+            .map_err(|_| {
+                ClipboardError::InvalidInput(format!(
+                    "cannot open import file {} (regular non-symlink file required)",
+                    input_path.display()
+                ))
+            })?;
+        let meta = file.metadata().map_err(|source| ClipboardError::Io {
+            path: input_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(ClipboardError::InvalidInput(
+                "import path must be a regular file".to_string(),
+            ));
+        }
+        let limit = self
+            .policy
+            .max_total_bytes
+            .saturating_mul(2)
+            .saturating_add(8 * 1024 * 1024)
+            .clamp(1024 * 1024, 512 * 1024 * 1024) as u64;
+        if meta.len() > limit {
+            return Err(ClipboardError::CapacityExceeded(format!(
+                "import file {} bytes exceeds limit {}",
+                meta.len(),
+                limit
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ClipboardError::Io {
+                path: input_path.to_path_buf(),
+                source,
+            })?;
+        if bytes.len() as u64 > limit {
+            return Err(ClipboardError::CapacityExceeded(
+                "import file grew beyond size limit".to_string(),
+            ));
+        }
+        let doc: ImportDocument = serde_json::from_slice(&bytes)
+            .map_err(|err| ClipboardError::InvalidInput(format!("invalid import JSON: {err}")))?;
+        if doc.schema_version != 1 {
+            return Err(ClipboardError::InvalidInput(format!(
+                "unsupported import schema_version {}",
+                doc.schema_version
+            )));
+        }
+        if doc.items.len() > 50_000 || doc.snippets.len() > self.policy.max_snippets {
+            return Err(ClipboardError::CapacityExceeded(
+                "import contains too many items or snippets".to_string(),
+            ));
+        }
+        let (old_history, old_snippets, imported) = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+            let old_history = guard.history.clone();
+            let old_snippets = guard.snippets.clone();
+            let mut staged_history = guard.history.clone();
+            let imported = staged_history.import_items(
+                doc.items,
+                &self.policy,
+                include_sensitive,
+                unix_now_secs(),
+            )?;
+            let mut staged_snippets = guard.snippets.clone();
+            for snippet in doc.snippets {
+                staged_snippets.upsert(snippet, &self.policy)?;
+            }
+            guard.history = staged_history;
+            guard.snippets = staged_snippets;
+            (old_history, old_snippets, imported)
+        };
+        if let Err(err) = self.persist() {
+            if let Ok(mut guard) = self.inner.write() {
+                guard.history = old_history;
+                guard.snippets = old_snippets;
+            }
+            return Err(err);
+        }
+        Ok(ClipboardRpcResponse::Count {
+            count: imported,
+            message: format!("imported {imported} item(s) from {}", input_path.display()),
+        })
+    }
+
     fn record_payload(
         &self,
         payload: ClipboardPayload,
@@ -927,16 +1230,28 @@ impl ClipboardService {
         if let Some(reason) = skip {
             return Ok(ClipboardRpcResponse::Skipped { reason });
         }
-        let outcome = {
+        let (outcome, preview) = {
             let mut guard = self
                 .inner
                 .write()
                 .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
-            guard
+            let outcome =
+                guard
+                    .history
+                    .record_now(payload, source_app, is_sensitive, &self.policy)?;
+            let preview = guard
                 .history
-                .record_now(payload, source_app, is_sensitive, &self.policy)?
+                .get(outcome.item_id)
+                .map(|item| item.preview.clone())
+                .unwrap_or_default();
+            (outcome, preview)
         };
         self.persist()?;
+        notifications::notify_capture(
+            &self.policy,
+            &preview,
+            self.privacy.is_private_mode() || self.privacy.is_paused(),
+        );
         Ok(ClipboardRpcResponse::Recorded(outcome))
     }
 }

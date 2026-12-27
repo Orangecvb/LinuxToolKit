@@ -8,6 +8,16 @@ authors.workspace = true
 description = "Clipboard history, text expansion, privacy guards, and encrypted local storage for LinuxToolKit"
 publish.workspace = true
 
+[features]
+default = []
+desktop-gui = [
+    "dep:slint",
+    "dep:ltk-clipboard-ui",
+    "dep:i-slint-backend-winit",
+    "dep:image",
+    "dep:arboard",
+]
+
 [dependencies]
 base64.workspace = true
 chacha20poly1305.workspace = true
@@ -28,6 +38,14 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wayland-client.workspace = true
 zeroize.workspace = true
+slint = { workspace = true, optional = true }
+ltk-clipboard-ui = { path = "../ltk-clipboard-ui", optional = true, features = ["desktop-gui"] }
+i-slint-backend-winit = { version = "=1.19.1", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+arboard = { version = "3.7", default-features = false, features = ["image-data"], optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

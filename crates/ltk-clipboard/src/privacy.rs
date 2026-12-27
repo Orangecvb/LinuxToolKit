@@ -26,6 +26,8 @@ const BUILTIN_SENSITIVE_APPS: &[&str] = &[
 pub enum SkipReason {
     /// Recording is currently paused by the user.
     Paused,
+    /// Private mode is active; capture is paused and history/notifications are hidden.
+    PrivateMode,
     /// Source or target application matches the exclusion list.
     ExcludedApp {
         /// Matched application identifier.
@@ -53,6 +55,7 @@ impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Paused => write!(f, "recording is paused"),
+            Self::PrivateMode => write!(f, "private mode is active"),
             Self::ExcludedApp { app_id } => write!(f, "excluded sensitive app '{app_id}'"),
             Self::PasswordHint { hint } => write!(f, "password manager hint '{hint}'"),
             Self::PasswordField => write!(f, "target input is a password field"),
@@ -69,6 +72,7 @@ impl std::fmt::Display for SkipReason {
 #[derive(Debug)]
 pub struct PrivacyGuard {
     paused: AtomicBool,
+    private_mode: AtomicBool,
     excluded_apps: RwLock<Vec<String>>,
     store_sensitive: AtomicBool,
 }
@@ -78,6 +82,7 @@ impl PrivacyGuard {
     pub fn new(excluded_apps: Vec<String>, store_sensitive: bool) -> Self {
         Self {
             paused: AtomicBool::new(false),
+            private_mode: AtomicBool::new(false),
             excluded_apps: RwLock::new(normalize_app_list(excluded_apps)),
             store_sensitive: AtomicBool::new(store_sensitive),
         }
@@ -91,6 +96,16 @@ impl PrivacyGuard {
     /// Sets pause state.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Returns whether private mode is active.
+    pub fn is_private_mode(&self) -> bool {
+        self.private_mode.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables private mode (capture pause + hidden history + suppressed notifications).
+    pub fn set_private_mode(&self, enabled: bool) {
+        self.private_mode.store(enabled, Ordering::Release);
     }
 
     /// Returns whether sensitive payloads are permitted in storage.
@@ -141,15 +156,15 @@ impl PrivacyGuard {
         if lower.is_empty() {
             return false;
         }
-        if BUILTIN_SENSITIVE_APPS
-            .iter()
-            .any(|pat| lower.contains(pat))
-        {
+        if BUILTIN_SENSITIVE_APPS.iter().any(|pat| lower.contains(pat)) {
             return true;
         }
         self.excluded_apps
             .read()
-            .map(|list| list.iter().any(|pat| lower == *pat || lower.contains(pat.as_str())))
+            .map(|list| {
+                list.iter()
+                    .any(|pat| lower == *pat || lower.contains(pat.as_str()))
+            })
             .unwrap_or(true)
     }
 
@@ -183,6 +198,9 @@ impl PrivacyGuard {
     ) -> (Option<SkipReason>, bool) {
         if self.is_paused() {
             return (Some(SkipReason::Paused), false);
+        }
+        if self.is_private_mode() {
+            return (Some(SkipReason::PrivateMode), false);
         }
 
         if let Some(app) = source_app {
@@ -234,6 +252,9 @@ impl PrivacyGuard {
     ) -> Option<SkipReason> {
         if self.is_paused() {
             return Some(SkipReason::Paused);
+        }
+        if self.is_private_mode() {
+            return Some(SkipReason::PrivateMode);
         }
         if ime_composing {
             return Some(SkipReason::ImeComposing);

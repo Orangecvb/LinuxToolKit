@@ -6,6 +6,7 @@ members = [
     "crates/ltk-platform",
     "crates/ltk-search",
     "crates/ltk-clipboard",
+    "crates/ltk-clipboard-ui",
     "crates/ltk-worker",
     "crates/ltk-daemon",
     "crates/ltk-ui",

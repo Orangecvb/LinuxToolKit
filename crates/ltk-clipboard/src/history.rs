@@ -2,10 +2,14 @@
 //! recycle bin, capacity/retention eviction, and permission-revocation purging.
 
 use crate::error::{ClipboardError, Result};
+use crate::privacy::PrivacyGuard;
 use crate::types::{
-    unix_now_secs, ClipboardItem, ClipboardItemSummary, ClipboardPayload, ClipboardPolicy,
-    HistoryQuery, HistorySearchResult, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET,
+    unix_now_secs, ClipboardItem, ClipboardItemSummary, ClipboardKind, ClipboardPayload,
+    ClipboardPolicy, HistoryQuery, HistorySearchResult, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET,
 };
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Serializable clipboard history state persisted inside the encrypted store.
@@ -41,7 +45,7 @@ pub struct RecordOutcome {
 }
 
 /// In-memory history store enforcing dedup, favorites protection, recycle bin, and limits.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ClipboardHistory {
     next_id: u64,
     items: Vec<ClipboardItem>,
@@ -67,10 +71,20 @@ impl ClipboardHistory {
 
     /// Exports a serializable snapshot of all history items.
     pub fn to_snapshot(&self) -> HistorySnapshot {
+        self.to_snapshot_filtered(false)
+    }
+
+    /// Exports a snapshot, optionally keeping only favorited items for persistence.
+    pub fn to_snapshot_filtered(&self, favorites_only: bool) -> HistorySnapshot {
         HistorySnapshot {
             schema_version: 1,
             next_id: self.next_id,
-            items: self.items.clone(),
+            items: self
+                .items
+                .iter()
+                .filter(|item| !favorites_only || item.favorite)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -101,7 +115,9 @@ impl ClipboardHistory {
                 item.source_app = source_app;
             }
             item.is_sensitive = item.is_sensitive || is_sensitive;
-            item.preview = item.payload.safe_preview(item.is_sensitive);
+            item.preview = item
+                .payload
+                .safe_preview_with_limit(item.is_sensitive, policy.preview_max_chars);
             let id = item.id;
             let evicted = self.enforce_limits(policy, now);
             return Ok(RecordOutcome {
@@ -113,7 +129,7 @@ impl ClipboardHistory {
 
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let preview = payload.safe_preview(is_sensitive);
+        let preview = payload.safe_preview_with_limit(is_sensitive, policy.preview_max_chars);
         let kind = payload.kind();
 
         self.items.push(ClipboardItem {
@@ -128,6 +144,7 @@ impl ClipboardHistory {
             favorite: false,
             deleted_at: None,
             is_sensitive,
+            label: None,
             preview,
         });
 
@@ -140,8 +157,40 @@ impl ClipboardHistory {
     }
 
     /// Searches and paginates active or recycle-bin items in newest-first order.
+    ///
+    /// Invalid regular expressions are handled by [`Self::search_checked`]; this convenience
+    /// method returns an empty result for an invalid regex.
     pub fn search(&self, q: &HistoryQuery) -> HistorySearchResult {
+        self.search_checked(q)
+            .unwrap_or_else(|_| HistorySearchResult {
+                items: Vec::new(),
+                total_matched: 0,
+                truncated: false,
+                offset: q.offset.min(MAX_QUERY_OFFSET),
+                limit: q.limit.clamp(1, MAX_QUERY_LIMIT),
+            })
+    }
+
+    /// Searches and paginates history, propagating invalid regex errors.
+    pub fn search_checked(&self, q: &HistoryQuery) -> Result<HistorySearchResult> {
         let needle = q.query.trim().to_lowercase();
+        let regex = if q.regex && !needle.is_empty() {
+            if q.query.trim().len() > 512 {
+                return Err(ClipboardError::Regex(
+                    "search regex exceeds 512 bytes".to_string(),
+                ));
+            }
+            Some(
+                RegexBuilder::new(q.query.trim())
+                    .case_insensitive(true)
+                    .size_limit(64 * 1024)
+                    .dfa_size_limit(64 * 1024)
+                    .build()
+                    .map_err(|err| ClipboardError::Regex(err.to_string()))?,
+            )
+        } else {
+            None
+        };
         let offset = q.offset.min(MAX_QUERY_OFFSET);
         let limit = q.limit.clamp(1, MAX_QUERY_LIMIT);
 
@@ -164,12 +213,17 @@ impl ClipboardHistory {
                 if needle.is_empty() {
                     return true;
                 }
-                item_matches_query(item, &needle)
+                item_matches_query(item, &needle, regex.as_ref())
             })
             .collect();
 
-        // Sort newest updated first, tie-break by highest ID.
-        matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+        // Pinned/favorite items first, then newest updated, tie-break by highest ID.
+        matched.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
 
         let total_matched = matched.len();
         let page: Vec<ClipboardItemSummary> = matched
@@ -180,13 +234,13 @@ impl ClipboardHistory {
             .collect();
         let truncated = offset.saturating_add(page.len()) < total_matched;
 
-        HistorySearchResult {
+        Ok(HistorySearchResult {
             items: page,
             total_matched,
             truncated,
             offset,
             limit,
-        }
+        })
     }
 
     /// Returns a cloned item by ID.
@@ -199,7 +253,11 @@ impl ClipboardHistory {
         self.items
             .iter()
             .filter(|it| it.deleted_at.is_none() && !it.is_sensitive)
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)))
+            .max_by(|a, b| {
+                a.updated_at
+                    .cmp(&b.updated_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
             .and_then(|it| match &it.payload {
                 ClipboardPayload::Text { text, .. } => Some(text.as_str()),
                 _ => None,
@@ -215,6 +273,214 @@ impl ClipboardHistory {
             .ok_or_else(|| ClipboardError::NotFound(format!("clipboard item {id}")))?;
         item.favorite = favorite;
         Ok(())
+    }
+
+    /// Sets or clears a user-defined label (max 128 chars, no control characters).
+    pub fn set_label(&mut self, id: u64, label: Option<String>) -> Result<()> {
+        let normalized = match label {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                    return Err(ClipboardError::InvalidInput(
+                        "label must be at most 128 chars without control characters".to_string(),
+                    ));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        let item = self
+            .items
+            .iter_mut()
+            .find(|it| it.id == id)
+            .ok_or_else(|| ClipboardError::NotFound(format!("clipboard item {id}")))?;
+        item.label = normalized;
+        Ok(())
+    }
+
+    /// Edits the text payload of an active text item, refreshing digest/preview and sensitivity.
+    pub fn update_text(
+        &mut self,
+        id: u64,
+        text: String,
+        policy: &ClipboardPolicy,
+        now: u64,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Err(ClipboardError::InvalidInput(
+                "edited text cannot be empty".to_string(),
+            ));
+        }
+        if text.len() > policy.max_item_bytes {
+            return Err(ClipboardError::CapacityExceeded(format!(
+                "edited text {} bytes exceeds max_item_bytes {}",
+                text.len(),
+                policy.max_item_bytes
+            )));
+        }
+        let sensitive = PrivacyGuard::looks_sensitive_text(&text);
+        if sensitive && !policy.store_sensitive {
+            return Err(ClipboardError::PrivacyBlocked(
+                "edited text matches sensitive credential pattern".to_string(),
+            ));
+        }
+        let pos = self
+            .items
+            .iter()
+            .position(|it| it.id == id)
+            .ok_or_else(|| ClipboardError::NotFound(format!("clipboard item {id}")))?;
+        if self.items[pos].deleted_at.is_some() {
+            return Err(ClipboardError::NotFound(format!(
+                "clipboard item {id} is in the recycle bin"
+            )));
+        }
+        if self.items[pos].is_sensitive {
+            return Err(ClipboardError::PrivacyBlocked(format!(
+                "clipboard item {id} is sensitive and cannot be edited without explicit replacement"
+            )));
+        }
+        let mime = match &self.items[pos].payload {
+            ClipboardPayload::Text { mime, .. } => mime.clone(),
+            _ => {
+                return Err(ClipboardError::InvalidInput(format!(
+                    "clipboard item {id} is not text"
+                )))
+            }
+        };
+        let payload = ClipboardPayload::Text { text, mime };
+        let digest = payload.content_digest();
+        if self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(index, item)| index != pos && item.digest == digest)
+        {
+            return Err(ClipboardError::InvalidInput(
+                "edited text duplicates another history item".to_string(),
+            ));
+        }
+        let preview = payload.safe_preview_with_limit(sensitive, policy.preview_max_chars);
+        let item = &mut self.items[pos];
+        item.kind = ClipboardKind::Text;
+        item.digest = digest;
+        item.payload = payload;
+        item.is_sensitive = sensitive;
+        item.preview = preview;
+        item.updated_at = now;
+        Ok(())
+    }
+
+    /// Imports validated items with new IDs, deduplicating by content digest and enforcing policy.
+    pub fn import_items(
+        &mut self,
+        items: Vec<ClipboardItem>,
+        policy: &ClipboardPolicy,
+        allow_sensitive: bool,
+        now: u64,
+    ) -> Result<usize> {
+        let mut accepted = Vec::new();
+        let mut imported_bytes = 0usize;
+        for mut item in items {
+            if item.is_sensitive && !allow_sensitive {
+                continue;
+            }
+            if matches!(item.payload, ClipboardPayload::Image { .. }) {
+                let (mime, data_b64) = match &item.payload {
+                    ClipboardPayload::Image { mime, data_b64, .. } => (mime, data_b64),
+                    _ => unreachable!(),
+                };
+                if !mime.starts_with("image/") || mime.len() > 128 {
+                    return Err(ClipboardError::InvalidInput(
+                        "imported image has invalid MIME type".to_string(),
+                    ));
+                }
+                let max_b64 = (policy.max_item_bytes / 3)
+                    .saturating_mul(4)
+                    .saturating_add(4);
+                if data_b64.len() > max_b64 {
+                    return Err(ClipboardError::CapacityExceeded(
+                        "imported image base64 exceeds policy limit".to_string(),
+                    ));
+                }
+                let decoded = BASE64.decode(data_b64.as_bytes()).map_err(|e| {
+                    ClipboardError::InvalidInput(format!("imported image base64 invalid: {e}"))
+                })?;
+                if decoded.len().saturating_add(mime.len()) > policy.max_item_bytes {
+                    return Err(ClipboardError::CapacityExceeded(
+                        "imported image exceeds max_item_bytes".to_string(),
+                    ));
+                }
+                if let ClipboardPayload::Image { byte_len, .. } = &mut item.payload {
+                    *byte_len = decoded.len();
+                }
+            }
+            let size = item.payload.byte_size();
+            if size > policy.max_item_bytes {
+                return Err(ClipboardError::CapacityExceeded(format!(
+                    "imported item {} bytes exceeds max_item_bytes {}",
+                    size, policy.max_item_bytes
+                )));
+            }
+            let actual_kind = item.payload.kind();
+            if item.kind != actual_kind {
+                return Err(ClipboardError::InvalidInput(
+                    "imported item kind does not match payload".to_string(),
+                ));
+            }
+            if item.is_sensitive && !policy.store_sensitive {
+                continue;
+            }
+            item.digest = item.payload.content_digest();
+            item.preview = item
+                .payload
+                .safe_preview_with_limit(item.is_sensitive, policy.preview_max_chars);
+            if item.label.as_deref().is_some_and(|label| {
+                label.chars().count() > 128 || label.chars().any(char::is_control)
+            }) {
+                return Err(ClipboardError::InvalidInput(
+                    "imported item has invalid label".to_string(),
+                ));
+            }
+            if item
+                .label
+                .as_deref()
+                .is_some_and(|label| label.trim().is_empty())
+            {
+                item.label = None;
+            }
+            item.deleted_at = item.deleted_at.map(|_| now);
+            imported_bytes = imported_bytes.saturating_add(size);
+            accepted.push(item);
+        }
+        if accepted.len() > policy.max_items || imported_bytes > policy.max_total_bytes {
+            return Err(ClipboardError::CapacityExceeded(
+                "import exceeds configured item/byte capacity".to_string(),
+            ));
+        }
+        let mut imported = 0usize;
+        for mut item in accepted {
+            if let Some(existing) = self.items.iter_mut().find(|it| it.digest == item.digest) {
+                existing.favorite = existing.favorite || item.favorite;
+                existing.use_count = existing.use_count.max(item.use_count);
+                existing.updated_at = existing.updated_at.max(item.updated_at);
+                if existing.label.is_none() {
+                    existing.label = item.label.take();
+                }
+                if existing.source_app.is_none() {
+                    existing.source_app = item.source_app.take();
+                }
+                continue;
+            }
+            item.id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            self.items.push(item);
+            imported += 1;
+        }
+        self.enforce_limits(policy, now);
+        Ok(imported)
     }
 
     /// Moves an active item into the recycle bin (soft delete).
@@ -378,7 +644,11 @@ impl ClipboardHistory {
     }
 
     /// Returns a list of all items for controlled export (filtering sensitive items unless requested).
-    pub fn export_items(&self, include_sensitive: bool, include_deleted: bool) -> Vec<ClipboardItem> {
+    pub fn export_items(
+        &self,
+        include_sensitive: bool,
+        include_deleted: bool,
+    ) -> Vec<ClipboardItem> {
         self.items
             .iter()
             .filter(|it| {
@@ -391,7 +661,10 @@ impl ClipboardHistory {
 
     /// Counts active (non-deleted) items.
     fn active_count(&self) -> usize {
-        self.items.iter().filter(|it| it.deleted_at.is_none()).count()
+        self.items
+            .iter()
+            .filter(|it| it.deleted_at.is_none())
+            .count()
     }
 
     /// Totals payload byte footprint across active and recycle items.
@@ -437,32 +710,27 @@ impl ClipboardHistory {
     }
 }
 
-fn item_matches_query(item: &ClipboardItem, needle: &str) -> bool {
-    if item.is_sensitive {
-        // Never leak sensitive body via search queries; match only source app or literal placeholder.
-        return item
-            .source_app
-            .as_deref()
-            .is_some_and(|s| s.to_lowercase().contains(needle));
-    }
-    if item
-        .source_app
-        .as_deref()
-        .is_some_and(|s| s.to_lowercase().contains(needle))
+fn item_matches_query(item: &ClipboardItem, needle: &str, regex: Option<&Regex>) -> bool {
+    let matches = |value: &str| match regex {
+        Some(re) => re.is_match(value),
+        None => value.to_lowercase().contains(needle),
+    };
+    if item.source_app.as_deref().is_some_and(matches) || item.label.as_deref().is_some_and(matches)
     {
         return true;
     }
-    if item.preview.to_lowercase().contains(needle) {
+    if item.is_sensitive {
+        // Never leak sensitive body via search queries; match only metadata.
+        return false;
+    }
+    if matches(&item.preview) {
         return true;
     }
     match &item.payload {
-        ClipboardPayload::Text { text, mime } => {
-            text.to_lowercase().contains(needle) || mime.to_lowercase().contains(needle)
+        ClipboardPayload::Text { text, mime } => matches(text) || matches(mime),
+        ClipboardPayload::Image { mime, .. } => matches(mime),
+        ClipboardPayload::FileRefs { paths, uris } => {
+            paths.iter().chain(uris.iter()).any(|p| matches(p))
         }
-        ClipboardPayload::Image { mime, .. } => mime.to_lowercase().contains(needle),
-        ClipboardPayload::FileRefs { paths, uris } => paths
-            .iter()
-            .chain(uris.iter())
-            .any(|p| p.to_lowercase().contains(needle)),
     }
 }

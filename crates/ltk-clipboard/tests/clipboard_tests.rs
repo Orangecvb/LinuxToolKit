@@ -3,8 +3,8 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ltk_clipboard::{
-    BackendKind, ClipboardBackendProbe, ClipboardHistory, ClipboardKind, ClipboardPayload,
-    ClipboardPolicy, ClipboardRpcRequest, ClipboardRpcResponse, ClipboardService,
+    BackendKind, ClipboardBackendProbe, ClipboardError, ClipboardHistory, ClipboardKind,
+    ClipboardPayload, ClipboardPolicy, ClipboardRpcRequest, ClipboardRpcResponse, ClipboardService,
     ExpansionContext, ExpansionOutcome, HistoryQuery, SelectedClipboardBackend, SkipReason,
     Snippet, TriggerKind,
 };
@@ -126,7 +126,10 @@ fn history_types_dedup_favorites_recycle_bin_search_and_limits() -> TestResult {
     )?;
     assert_eq!(r4.evicted_count, 1);
     assert!(hist.get(r1.item_id).is_some(), "favorite must be protected");
-    assert!(hist.get(r2.item_id).is_none(), "oldest non-favorite evicted");
+    assert!(
+        hist.get(r2.item_id).is_none(),
+        "oldest non-favorite evicted"
+    );
     assert!(hist.get(r3.item_id).is_some());
 
     // Search & kind filter
@@ -191,11 +194,8 @@ fn encrypted_persistence_lock_conflict_quarantine_and_export() -> TestResult {
         )?;
 
         // Second writer lock on same dir MUST fail
-        let dup = ClipboardService::open_with_backend(
-            &dir,
-            ClipboardPolicy::default(),
-            manual_backend(),
-        );
+        let dup =
+            ClipboardService::open_with_backend(&dir, ClipboardPolicy::default(), manual_backend());
         assert!(dup.is_err(), "concurrent writer must be rejected by flock");
 
         // Record normal text + file refs
@@ -267,7 +267,10 @@ fn encrypted_persistence_lock_conflict_quarantine_and_export() -> TestResult {
             include_favorites: true,
             rotate_key: true,
         });
-        assert!(matches!(cleared, ClipboardRpcResponse::Count { count: 2, .. }));
+        assert!(matches!(
+            cleared,
+            ClipboardRpcResponse::Count { count: 2, .. }
+        ));
     }
 
     // Corrupt store file is quarantined rather than deleted silently
@@ -298,11 +301,8 @@ fn encrypted_persistence_lock_conflict_quarantine_and_export() -> TestResult {
     let target = sym_dir.join("target.json");
     std::fs::write(&target, "{}")?;
     std::os::unix::fs::symlink(&target, sym_dir.join("clipboard-store.enc.json"))?;
-    let sym_res = ClipboardService::open_with_backend(
-        &sym_dir,
-        ClipboardPolicy::default(),
-        manual_backend(),
-    );
+    let sym_res =
+        ClipboardService::open_with_backend(&sym_dir, ClipboardPolicy::default(), manual_backend());
     assert!(sym_res.is_err(), "symlink store must be rejected");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -390,7 +390,10 @@ fn privacy_guards_pause_app_revocation_and_backend_honesty() -> TestResult {
     let revoked = svc.handle_request(ClipboardRpcRequest::RevokeApp {
         app_id: "com.example.CustomVault".to_string(),
     });
-    assert!(matches!(revoked, ClipboardRpcResponse::Count { count: 1, .. }));
+    assert!(matches!(
+        revoked,
+        ClipboardRpcResponse::Count { count: 1, .. }
+    ));
 
     let r6 = svc.handle_request(ClipboardRpcRequest::RecordText {
         text: "future copy".to_string(),
@@ -412,11 +415,8 @@ fn privacy_guards_pause_app_revocation_and_backend_honesty() -> TestResult {
 #[test]
 fn snippets_cjk_ime_password_regex_variables_confirmation_and_misfire() -> TestResult {
     let dir = temp_dir("snippets");
-    let svc = ClipboardService::open_with_backend(
-        &dir,
-        ClipboardPolicy::default(),
-        manual_backend(),
-    )?;
+    let svc =
+        ClipboardService::open_with_backend(&dir, ClipboardPolicy::default(), manual_backend())?;
 
     // Seed safe clipboard text
     svc.handle_request(ClipboardRpcRequest::RecordText {
@@ -585,7 +585,10 @@ fn snippets_cjk_ime_password_regex_variables_confirmation_and_misfire() -> TestR
     });
     match cn {
         ClipboardRpcResponse::Expansion(ExpansionOutcome::Expanded { output, .. }) => {
-            assert!(output.starts_with("你好日期：20"), "unexpected output: {output}");
+            assert!(
+                output.starts_with("你好日期：20"),
+                "unexpected output: {output}"
+            );
         }
         other => return Err(format!("expected CJK expansion, got {other:?}").into()),
     }
@@ -677,7 +680,10 @@ fn audit_regressions_export_perms_copyback_guards_amplification_and_plaintext_qu
         });
         match gi {
             ClipboardRpcResponse::Item(it) => {
-                assert!(it.digest.is_empty(), "redacted sensitive item must wipe digest");
+                assert!(
+                    it.digest.is_empty(),
+                    "redacted sensitive item must wipe digest"
+                );
                 assert_eq!(it.preview, "[SENSITIVE REDACTED]");
             }
             other => return Err(format!("expected redacted Item, got {other:?}").into()),
@@ -760,5 +766,515 @@ fn audit_regressions_export_perms_copyback_guards_amplification_and_plaintext_qu
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&export_dir);
     let _ = std::fs::remove_dir_all(&plain_dir);
+    Ok(())
+}
+
+#[test]
+fn c002_labels_edit_regex_preview_import_export_and_favorites_persistence() -> TestResult {
+    let dir = temp_dir("c002-history");
+    let export_dir = temp_dir("c002-export");
+    let policy = ClipboardPolicy {
+        preview_max_chars: 18,
+        max_items: 8,
+        max_total_bytes: 1024 * 1024,
+        cleanup_interval_secs: 0,
+        ..ClipboardPolicy::default()
+    };
+    let id;
+    {
+        let svc = ClipboardService::open_with_backend(&dir, policy.clone(), manual_backend())?;
+        let rec = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "abcdefghijklmnopqrstuvwxyz 12345".to_string(),
+            mime: None,
+            source_app: Some("org.gnome.Terminal".to_string()),
+            mime_hint: None,
+        });
+        let ClipboardRpcResponse::Recorded(outcome) = rec else {
+            return Err(format!("expected record: {rec:?}").into());
+        };
+        id = outcome.item_id;
+        let list = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery {
+                limit: 10,
+                ..HistoryQuery::default()
+            },
+        });
+        let ClipboardRpcResponse::History(history) = list else {
+            return Err(format!("expected history: {list:?}").into());
+        };
+        assert!(history.items[0].preview.chars().count() <= 19);
+        assert!(history.items[0].preview.ends_with('…'));
+
+        let label = svc.handle_request(ClipboardRpcRequest::SetLabel {
+            id,
+            label: Some("Work".to_string()),
+        });
+        assert!(matches!(label, ClipboardRpcResponse::Ok { .. }));
+        let by_label = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery {
+                query: "work".to_string(),
+                ..HistoryQuery::default()
+            },
+        });
+        assert!(matches!(by_label, ClipboardRpcResponse::History(h) if h.total_matched == 1));
+
+        let edited = svc.handle_request(ClipboardRpcRequest::UpdateText {
+            id,
+            text: "edited alpha 987".to_string(),
+        });
+        assert!(matches!(edited, ClipboardRpcResponse::Ok { .. }));
+        let regex = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery {
+                query: "alpha\\s+\\d{3}".to_string(),
+                regex: true,
+                ..HistoryQuery::default()
+            },
+        });
+        assert!(matches!(regex, ClipboardRpcResponse::History(h) if h.total_matched == 1));
+        let bad_regex = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery {
+                query: "[unclosed".to_string(),
+                regex: true,
+                ..HistoryQuery::default()
+            },
+        });
+        assert!(
+            matches!(bad_regex, ClipboardRpcResponse::Error { code, .. } if code == "invalid_regex")
+        );
+
+        let image_bytes = b"fake-image-bytes";
+        let image = svc.handle_request(ClipboardRpcRequest::RecordImage {
+            mime: "image/png".to_string(),
+            data_b64: BASE64.encode(image_bytes),
+            width: Some(2),
+            height: Some(2),
+            source_app: Some("screenshot".to_string()),
+        });
+        assert!(matches!(image, ClipboardRpcResponse::Recorded(_)));
+
+        let export_path = export_dir.join("backup.json");
+        let exported = svc.handle_request(ClipboardRpcRequest::Export {
+            output_path: export_path.clone(),
+            include_sensitive: false,
+            include_deleted: false,
+        });
+        assert!(matches!(
+            exported,
+            ClipboardRpcResponse::Count { count: 2, .. }
+        ));
+    }
+
+    let import_dir = temp_dir("c002-import");
+    {
+        let svc =
+            ClipboardService::open_with_backend(&import_dir, policy.clone(), manual_backend())?;
+        let exported = svc.handle_request(ClipboardRpcRequest::Import {
+            input_path: export_dir.join("backup.json"),
+            include_sensitive: false,
+        });
+        assert!(matches!(
+            exported,
+            ClipboardRpcResponse::Count { count: 2, .. }
+        ));
+        let images = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery {
+                kind: Some(ClipboardKind::Image),
+                ..HistoryQuery::default()
+            },
+        });
+        assert!(matches!(images, ClipboardRpcResponse::History(h) if h.total_matched == 1));
+
+        let bad_path = export_dir.join("bad.json");
+        std::fs::write(&bad_path, "{not-json")?;
+        let bad = svc.handle_request(ClipboardRpcRequest::Import {
+            input_path: bad_path,
+            include_sensitive: false,
+        });
+        assert!(matches!(bad, ClipboardRpcResponse::Error { code, .. } if code == "invalid_input"));
+
+        #[cfg(unix)]
+        {
+            let link = export_dir.join("backup-link.json");
+            std::os::unix::fs::symlink(export_dir.join("backup.json"), &link)?;
+            let linked = svc.handle_request(ClipboardRpcRequest::Import {
+                input_path: link,
+                include_sensitive: false,
+            });
+            assert!(
+                matches!(linked, ClipboardRpcResponse::Error { code, .. } if code == "invalid_input")
+            );
+        }
+    }
+
+    let fav_dir = temp_dir("c002-fav-only");
+    let fav_policy = ClipboardPolicy {
+        persist_favorites_only: true,
+        cleanup_interval_secs: 0,
+        ..ClipboardPolicy::default()
+    };
+    {
+        let svc =
+            ClipboardService::open_with_backend(&fav_dir, fav_policy.clone(), manual_backend())?;
+        let first = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "favorite survives".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        let ClipboardRpcResponse::Recorded(outcome) = first else {
+            return Err(format!("expected favorite record: {first:?}").into());
+        };
+        let fav = svc.handle_request(ClipboardRpcRequest::SetFavorite {
+            id: outcome.item_id,
+            favorite: true,
+        });
+        assert!(matches!(fav, ClipboardRpcResponse::Ok { .. }));
+        let second = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "ephemeral non favorite".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        assert!(matches!(second, ClipboardRpcResponse::Recorded(_)));
+    }
+    {
+        let svc = ClipboardService::open_with_backend(&fav_dir, fav_policy, manual_backend())?;
+        let list = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery::default(),
+        });
+        let ClipboardRpcResponse::History(history) = list else {
+            return Err(format!("expected history: {list:?}").into());
+        };
+        assert_eq!(history.total_matched, 1);
+        assert!(history.items[0].preview.contains("favorite survives"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&export_dir);
+    let _ = std::fs::remove_dir_all(&import_dir);
+    let _ = std::fs::remove_dir_all(&fav_dir);
+    Ok(())
+}
+
+#[test]
+fn c002_private_mode_cleanup_and_startup_cleanup() -> TestResult {
+    let dir = temp_dir("c002-private");
+    let policy = ClipboardPolicy {
+        cleanup_interval_secs: 0,
+        ..ClipboardPolicy::default()
+    };
+    let id;
+    {
+        let svc = ClipboardService::open_with_backend(&dir, policy.clone(), manual_backend())?;
+        let rec = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "private mode test".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        let ClipboardRpcResponse::Recorded(outcome) = rec else {
+            return Err(format!("expected record: {rec:?}").into());
+        };
+        id = outcome.item_id;
+        let on = svc.handle_request(ClipboardRpcRequest::SetPrivateMode { enabled: true });
+        assert!(matches!(on, ClipboardRpcResponse::Ok { .. }));
+        let hidden = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery::default(),
+        });
+        assert!(matches!(hidden, ClipboardRpcResponse::History(h) if h.total_matched == 0));
+        let get = svc.handle_request(ClipboardRpcRequest::GetItem {
+            id,
+            include_sensitive: false,
+        });
+        assert!(
+            matches!(get, ClipboardRpcResponse::Error { code, .. } if code == "privacy_blocked")
+        );
+        let skipped = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "must not record".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        assert!(matches!(
+            skipped,
+            ClipboardRpcResponse::Skipped {
+                reason: SkipReason::PrivateMode
+            }
+        ));
+        let export = svc.handle_request(ClipboardRpcRequest::Export {
+            output_path: dir.join("blocked-export.json"),
+            include_sensitive: false,
+            include_deleted: false,
+        });
+        assert!(
+            matches!(export, ClipboardRpcResponse::Error { code, .. } if code == "privacy_blocked")
+        );
+        let health = svc.health_snapshot();
+        assert!(health.private_mode);
+        assert!(!health.foreground_app_detection);
+        assert!(health
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Foreground app detection")));
+    }
+    {
+        let svc = ClipboardService::open_with_backend(&dir, policy.clone(), manual_backend())?;
+        assert!(svc.health_snapshot().private_mode);
+        let off = svc.handle_request(ClipboardRpcRequest::SetPrivateMode { enabled: false });
+        assert!(matches!(off, ClipboardRpcResponse::Ok { .. }));
+        let visible = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery::default(),
+        });
+        assert!(matches!(visible, ClipboardRpcResponse::History(h) if h.total_matched == 1));
+        let cleaned = svc.handle_request(ClipboardRpcRequest::Cleanup);
+        assert!(matches!(cleaned, ClipboardRpcResponse::Count { .. }));
+    }
+
+    let cleanup_dir = temp_dir("c002-cleanup");
+    let cleanup_policy = ClipboardPolicy {
+        encrypted_at_rest: false,
+        retention_secs: 1,
+        cleanup_interval_secs: 1,
+        ..ClipboardPolicy::default()
+    };
+    {
+        let svc = ClipboardService::open_with_backend(
+            &cleanup_dir,
+            cleanup_policy.clone(),
+            manual_backend(),
+        )?;
+        let rec = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "will expire".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        assert!(matches!(rec, ClipboardRpcResponse::Recorded(_)));
+    }
+    let store_path = cleanup_dir.join("clipboard-store.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&store_path)?)?;
+    if let Some(items) = doc["history"]["items"].as_array_mut() {
+        for item in items {
+            item["updated_at"] = serde_json::json!(0);
+        }
+    }
+    std::fs::write(&store_path, serde_json::to_vec(&doc)?)?;
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600))?;
+    {
+        let svc =
+            ClipboardService::open_with_backend(&cleanup_dir, cleanup_policy, manual_backend())?;
+        let list = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery::default(),
+        });
+        assert!(matches!(list, ClipboardRpcResponse::History(h) if h.total_matched == 0));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cleanup_dir);
+    Ok(())
+}
+
+#[test]
+fn c002_regex_search_limits_and_rejections() -> TestResult {
+    let mut hist = ClipboardHistory::new();
+    let policy = ClipboardPolicy::default();
+    for text in ["alpha 123", "beta 456", "gamma"] {
+        hist.record(
+            ClipboardPayload::Text {
+                text: text.to_string(),
+                mime: "text/plain".to_string(),
+            },
+            None,
+            false,
+            &policy,
+            100,
+        )?;
+    }
+    let found = hist.search_checked(&HistoryQuery {
+        query: r"^[a-z]+ \d{3}$".to_string(),
+        regex: true,
+        ..HistoryQuery::default()
+    })?;
+    assert_eq!(found.total_matched, 2);
+    assert!(hist
+        .search_checked(&HistoryQuery {
+            query: "[".to_string(),
+            regex: true,
+            ..HistoryQuery::default()
+        })
+        .is_err());
+    assert!(hist
+        .search_checked(&HistoryQuery {
+            query: "a".repeat(513),
+            regex: true,
+            ..HistoryQuery::default()
+        })
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn c002_large_image_payload_is_rejected_by_policy() -> TestResult {
+    let mut hist = ClipboardHistory::new();
+    let policy = ClipboardPolicy {
+        max_item_bytes: 512,
+        ..ClipboardPolicy::default()
+    };
+    let bytes = vec![0u8; 600];
+    let result = hist.record(
+        ClipboardPayload::Image {
+            mime: "image/png".to_string(),
+            width: Some(64),
+            height: Some(64),
+            data_b64: BASE64.encode(bytes),
+            byte_len: 600,
+        },
+        Some("screenshot".to_string()),
+        false,
+        &policy,
+        100,
+    );
+    assert!(matches!(result, Err(ClipboardError::CapacityExceeded(_))));
+    Ok(())
+}
+
+#[test]
+fn c002_import_rollback_sensitive_edit_and_favorite_order() -> TestResult {
+    // Import must be atomic when snippet validation fails after history validation.
+    let dir = temp_dir("c002-atomic");
+    let export_path = dir.join("export.json");
+    {
+        let svc = ClipboardService::open_with_backend(
+            &dir,
+            ClipboardPolicy {
+                cleanup_interval_secs: 0,
+                ..ClipboardPolicy::default()
+            },
+            manual_backend(),
+        )?;
+        let rec = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "existing".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        assert!(matches!(rec, ClipboardRpcResponse::Recorded(_)));
+        let exp = svc.handle_request(ClipboardRpcRequest::Export {
+            output_path: export_path.clone(),
+            include_sensitive: false,
+            include_deleted: false,
+        });
+        assert!(matches!(exp, ClipboardRpcResponse::Count { count: 1, .. }));
+    }
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&export_path)?)?;
+    doc["snippets"] = serde_json::json!([{
+        "id": "bad-regex",
+        "name": "Bad Regex",
+        "trigger": {"type": "regex", "pattern": "[unclosed"},
+        "template": "x",
+        "enabled": true,
+        "require_confirmation": false,
+        "word_boundary": false,
+        "allowed_apps": [],
+        "excluded_apps": [],
+        "tags": []
+    }]);
+    let bad_import = dir.join("bad-snippet-import.json");
+    std::fs::write(&bad_import, serde_json::to_vec(&doc)?)?;
+    {
+        let svc = ClipboardService::open_with_backend(
+            &dir,
+            ClipboardPolicy {
+                cleanup_interval_secs: 0,
+                ..ClipboardPolicy::default()
+            },
+            manual_backend(),
+        )?;
+        let result = svc.handle_request(ClipboardRpcRequest::Import {
+            input_path: bad_import,
+            include_sensitive: false,
+        });
+        assert!(
+            matches!(result, ClipboardRpcResponse::Error { code, .. } if code == "invalid_regex")
+        );
+        let list = svc.handle_request(ClipboardRpcRequest::Search {
+            query: HistoryQuery::default(),
+        });
+        assert!(matches!(list, ClipboardRpcResponse::History(h) if h.total_matched == 1));
+        let snippets = svc.handle_request(ClipboardRpcRequest::ListSnippets);
+        assert!(
+            matches!(snippets, ClipboardRpcResponse::Snippets { snippets } if snippets.is_empty())
+        );
+    }
+
+    // Sensitive stored items cannot be overwritten through text editing.
+    let sensitive_dir = temp_dir("c002-sensitive-edit");
+    {
+        let policy = ClipboardPolicy {
+            store_sensitive: true,
+            cleanup_interval_secs: 0,
+            ..ClipboardPolicy::default()
+        };
+        let svc = ClipboardService::open_with_backend(&sensitive_dir, policy, manual_backend())?;
+        let rec = svc.handle_request(ClipboardRpcRequest::RecordText {
+            text: "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop".to_string(),
+            mime: None,
+            source_app: None,
+            mime_hint: None,
+        });
+        let ClipboardRpcResponse::Recorded(outcome) = rec else {
+            return Err(format!("expected stored sensitive record: {rec:?}").into());
+        };
+        let edit = svc.handle_request(ClipboardRpcRequest::UpdateText {
+            id: outcome.item_id,
+            text: "overwrite attempt".to_string(),
+        });
+        assert!(
+            matches!(edit, ClipboardRpcResponse::Error { code, .. } if code == "privacy_blocked")
+        );
+        let item = svc.handle_request(ClipboardRpcRequest::GetItem {
+            id: outcome.item_id,
+            include_sensitive: true,
+        });
+        match item {
+            ClipboardRpcResponse::Item(item) => match item.payload {
+                ClipboardPayload::Text { text, .. } => {
+                    assert!(text.contains("OPENAI_API_KEY"));
+                }
+                other => return Err(format!("unexpected payload: {other:?}").into()),
+            },
+            other => return Err(format!("unexpected item response: {other:?}").into()),
+        }
+    }
+
+    // Favorite/pinned items sort before newer non-favorites.
+    let mut hist = ClipboardHistory::new();
+    let policy = ClipboardPolicy::default();
+    let old = hist.record(
+        ClipboardPayload::Text {
+            text: "older pinned".to_string(),
+            mime: "text/plain".to_string(),
+        },
+        None,
+        false,
+        &policy,
+        100,
+    )?;
+    hist.set_favorite(old.item_id, true)?;
+    hist.record(
+        ClipboardPayload::Text {
+            text: "newer plain".to_string(),
+            mime: "text/plain".to_string(),
+        },
+        None,
+        false,
+        &policy,
+        200,
+    )?;
+    let page = hist.search(&HistoryQuery::default());
+    assert_eq!(page.items[0].preview, "older pinned");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sensitive_dir);
     Ok(())
 }

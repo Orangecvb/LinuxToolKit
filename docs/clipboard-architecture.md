@@ -18,9 +18,10 @@
 ## 数据模型与容量策略
 
 - 支持三类内容：`text`（UTF-8 文本与 MIME）、`image`（受限 base64 图片，校验 `image/*` MIME 与编码前后长度）、`file_refs`（`text/uri-list` 解析与 percent 解码）。
+- 条目支持收藏/置顶、用户自定义标签（最多 128 字符）、文本编辑和可配置安全预览长度（默认 120 字符，16..=1000）。
 - 去重：基于 `(kind, canonical payload)` 的 SHA-256 摘要；重复记录提升更新时间、递增 `use_count` 并移出回收站。
-- 搜索与分页：按时间倒序支持子串、类型、收藏与回收站过滤；`offset` 上限 `10_000`，`limit` 范围 `1..=200`。
-- 收藏与回收站：收藏项免受自动容量淘汰和过期清理；删除先进入回收站，可恢复或永久擦除。
+- 搜索与分页：按时间倒序支持子串或受限正则、类型、收藏与回收站过滤；正则输入限 512 字节、编译大小限 64 KiB；`offset` 上限 `10_000`，`limit` 范围 `1..=200`。
+- 收藏与回收站：收藏项免受自动容量淘汰和过期清理；删除先进入回收站，可恢复或永久擦除。可配置为仅持久化收藏项（非收藏仅保留当前会话内存）。
 - 默认容量与保留期限（可通过 `config.toml` 的 `[clipboard]` 节调整）：
   - `max_items = 500`
   - `max_item_bytes = 4 MiB`
@@ -30,16 +31,31 @@
   - `store_sensitive = false`
   - `encrypted_at_rest = true`
 
+### 配置项（`[clipboard]`）
+
+在原有 `max_items`、`max_item_bytes`、`max_total_bytes`、保留期、排除应用、`store_sensitive` 与 `encrypted_at_rest` 基础上，新增：
+
+- `preview_max_chars`（默认 120，限制 16..=1000）：存储预览长度。
+- `cleanup_interval_minutes`（默认 60，0 关闭周期任务）：启动清理与周期清理间隔；daemon 使用取消令牌停止该任务。
+- `persist_favorites_only`（默认 false）：仅持久化收藏项，非收藏仅保留当前会话内存。
+- `notifications_enabled` / `notification_preview`（默认 false）：可选 `notify-send` 通知及是否允许脱敏预览。
+- `shortcut_toggle` / `shortcut_previous` / `shortcut_next` / `shortcut_private`：快捷键配置/提示值；GNOME 46 Wayland 下由 `shortcuts` 命令报告全局注册能力，面板可通过 `panel --toggle/--previous/--next/--private-mode` 接收桌面自定义快捷键调用。
+
 ## 隐私保护与文本扩展
 
 ### 隐私与安全边界
 
 - 默认排除密码管理器与密钥环应用（内置规则及 `PrivacyConfig.excluded_apps`、`ClipboardConfig.extra_excluded_apps`）。
 - 识别密码提示 MIME（如 `x-kde-passwordManagerHint`）、敏感路径（`~/.ssh/`、`.pem`、`.p12`、`.pfx`、`.env`、`id_ecdsa` 等）及高置信度凭据文本模式（`ltk_core::redact_text`）。
-- 支持暂停/恢复记录与展开；`revoke_app` 将应用加入排除列表并回溯清除其所有历史与回收站条目。
+- 支持暂停/恢复记录与展开；私密模式额外隐藏历史、阻止读取/导出并抑制剪贴板内容通知，状态持久化，重启后仍保持。
+- 启动时与按配置间隔（`cleanup_interval_minutes`）执行容量/保留期清理，并可显式执行 `cleanup`。
+- 可选桌面通知（默认关闭）：仅在显式启用后调用 `notify-send`；默认不包含预览，启 `notification_preview` 时仅使用已脱敏且受限的预览。
+- `revoke_app` 将应用加入排除列表并回溯清除其所有历史与回收站条目。
 - `copy_back` 拒绝回收站条目，并默认拒绝敏感条目（需显式 `allow_sensitive = true`）；临时文本使用 `Zeroizing<String>`。
 - `get_item` 在未显式允许时擦除敏感条目的内容、预览与摘要。
-- `export` 使用 `ltk_core::write_atomic_private_file`，导出文件权限 `0o600`，且不修改已存在父目录权限；默认不含敏感条目与回收站条目。
+- `export` 使用 `ltk_core::write_atomic_private_file`，导出文件权限 `0o600`，且不修改已存在父目录权限；默认不含敏感条目与回收站条目，只有用户显式发起的导出命令/面板按钮才会生成文件。
+- `import` 仅接受普通非符号链接文件，限格式版本、JSON 大小、条目/字节容量、图片 base64 与 MIME 及标签长度；默认不导入敏感条目，损坏或越界输入拒绝且不改变现有历史。
+- 前台应用识别在 GNOME 46 Wayland 无合成器授权时不可用；健康快照明确标记 `foreground_app_detection=false`，应用排除依赖调用方提供的 `source_app`，作为明确降级而非宣称可靠识别。
 
 ### 文本扩展引擎
 
@@ -58,6 +74,20 @@
 - 损坏恢复：密文解密或 JSON 解析失败时将损坏文件隔离至同级 `.corrupt-<ts>-<nonce>` 文件并在健康状态中记录错误，不静默覆盖；`PermissionDenied` 与瞬态 I/O 错误直接上抛。
 - daemon IPC：`Command::ClipboardCall` 与 `Command::GetClipboardHealth` 在 `tokio::task::spawn_blocking` 中执行，避免阻塞异步运行时线程。注意当前 IPC 单帧上限为 `1 MiB`，经 daemon 传输的载荷需小于该限制。
 
+## 桌面面板与托盘入口
+
+`ltk-clipboard panel`（需构建 `--features desktop-gui`）提供纯 Rust Slint 历史面板，并在可用时注册 StatusNotifierItem 托盘图标；不引入 JavaScript 扩展或提权。面板支持：
+
+- 历史列表与当前条目高亮、文本/图片/文件引用预览、置顶/取消置顶、自定义标签、文本编辑、普通与正则搜索。
+- 图片预览在后台线程经解码尺寸/内存上限约束后异步生成，并以 512 px 缩略图显示；大图不会阻塞界面。
+- 托盘左键或菜单“打开/隐藏剪贴板历史”显示/隐藏面板，菜单可切换私密模式、退出；同一用户运行时通过 `$XDG_RUNTIME_DIR/linuxtoolkit/clipboard-panel.sock`（`0o600`）接收 `toggle`/`show`/`hide`/`previous`/`next`/`private`/`refresh`/`quit`。
+- 面板内列表支持方向键前后循环、Enter 确认复制、Delete 删除、F2 保存文本编辑、P 置顶；标签与导入/导出通过对应控件完成。
+- 复制操作使用纯 Rust `arboard` 在 X11/XWayland 兼容路径写入文本或图片，并在界面明确提示：GNOME 46 Wayland 不允许后台注入直接粘贴，必须切换到目标应用按 Ctrl+V（终端通常为 Ctrl+Shift+V）手动粘贴；不绕过合成器权限。X11/wl-clipboard 直接粘贴边界保持探测结果，不伪造支持。
+- GNOME 46 Wayland 未暴露 `org.freedesktop.portal.GlobalShortcuts`（实测 `unavailable`），应用无法自行注册全局快捷键；用户可将桌面自定义快捷键绑定到 `ltk-clipboard panel --toggle`。`ltk-clipboard shortcuts` 输出配置值、实际全局注册能力、`panel --toggle/--previous/--next/--private-mode` 控制命令和复制回退说明；配置中的快捷键字符串作为桌面自定义快捷键绑定提示。
+- 面板进程退出/关闭后托盘图标随进程释放；`ltk-daemon` 的 `clipboard.manager` 停止时取消定时清理任务并释放服务与写锁，不保留专属监听资源。
+- 面板使用 Slint Wayland 后端验证 GNOME Wayland/XWayland；纯 X11 或 KDE Wayland 的窗口后端与交互尚未验证，后端探测、CLI 记录/检索及 X11 剪贴板回退保留适配边界，不宣称面板全桌面一致。
+- 面板以 `--standalone` 启动时持有单写者 `flock`，此时 daemon 的 clipboard 模块会因锁冲突无法启动；多进程共享请先启动 daemon 再启动面板。
+
 ## CLI 接口
 
 ```bash
@@ -73,6 +103,19 @@ ltk-clipboard snippet expand "hello ;sig" --ime-composing
 
 # 独立单写者模式（与 daemon 共用目录时会因锁冲突失败）
 ltk-clipboard --standalone --state-dir /path/to/state health
+ltk-clipboard label 12 "工作"
+ltk-clipboard edit-text 12 "更新后的文本"
+ltk-clipboard list 'alpha\s+\d+' --regex
+ltk-clipboard private-mode
+ltk-clipboard private-mode --off
+ltk-clipboard import /path/to/backup.json
+ltk-clipboard cleanup
+ltk-clipboard shortcuts
 ltk-clipboard export /path/to/backup.json
 ltk-clipboard revoke-app com.example.App
+ltk-clipboard panel
+ltk-clipboard panel --toggle
+ltk-clipboard panel --previous
+ltk-clipboard panel --next
+ltk-clipboard panel --private-mode
 ```

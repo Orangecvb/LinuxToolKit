@@ -71,8 +71,16 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     let sock = rt.join("daemon.sock");
     let worker = sibling_bin("ltk-worker");
     let search_cli = sibling_bin("ltk-search");
-    assert!(worker.exists(), "expected sibling ltk-worker at {}", worker.display());
-    assert!(search_cli.exists(), "expected sibling ltk-search at {}", search_cli.display());
+    assert!(
+        worker.exists(),
+        "expected sibling ltk-worker at {}",
+        worker.display()
+    );
+    assert!(
+        search_cli.exists(),
+        "expected sibling ltk-search at {}",
+        search_cli.display()
+    );
 
     let child = std::process::Command::new(daemon_bin())
         .args([
@@ -91,7 +99,10 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
         Err(_) => return,
     };
 
-    assert!(wait_for_socket(&sock).await, "daemon socket did not become ready");
+    assert!(
+        wait_for_socket(&sock).await,
+        "daemon socket did not become ready"
+    );
 
     // 1. Second daemon instance rejected by single-instance lock.
     let dup = std::process::Command::new(daemon_bin())
@@ -99,7 +110,10 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    assert!(dup.is_ok_and(|s| !s.success()), "second instance should be rejected");
+    assert!(
+        dup.is_ok_and(|s| !s.success()),
+        "second instance should be rejected"
+    );
 
     // 2. Concurrent Ping requests succeed.
     let mut handles = Vec::new();
@@ -128,7 +142,10 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
         };
         assert!(write_frame(&mut raw, 99, &bad).await.is_ok());
         let reply: ltk_ipc::Result<ResponseEnvelope> = read_frame(&mut raw, PROTOCOL_VERSION).await;
-        assert!(reply.is_err(), "daemon must close/reject mismatched protocol frame");
+        assert!(
+            reply.is_err(),
+            "daemon must close/reject mismatched protocol frame"
+        );
     }
 
     // 4. Slow client sends partial header and stalls past IPC_READ_TIMEOUT (5s) -> server closes it.
@@ -236,10 +253,9 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
         ])
         .output();
     assert!(
-        conflict
-            .as_ref()
-            .is_ok_and(|o| !o.status.success()
-                && String::from_utf8_lossy(&o.stderr).contains("lock")),
+        conflict.as_ref().is_ok_and(
+            |o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("lock")
+        ),
         "standalone writer must fail with lock conflict while daemon owns index: {conflict:?}"
     );
 
@@ -259,16 +275,18 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
                 "content",
             ])
             .output();
-        if out
-            .as_ref()
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("live_shared.md"))
-        {
+        if out.as_ref().is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("live_shared.md")
+        }) {
             cli_seen = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(cli_seen, "CLI via --daemon-socket must observe live daemon full-text index updates");
+    assert!(
+        cli_seen,
+        "CLI via --daemon-socket must observe live daemon full-text index updates"
+    );
 
     // Verify MCP stdio via --daemon-socket observes the exact same live index!
     let mut mcp = match std::process::Command::new(&search_cli)
@@ -307,7 +325,11 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     // 8. Start real `clipboard.manager` module, verify health, IPC record/list via `ltk-clipboard`,
     //    and verify multi-process writer lock conflict against standalone `ltk-clipboard`.
     let clip_cli = sibling_bin("ltk-clipboard");
-    assert!(clip_cli.exists(), "expected sibling ltk-clipboard at {}", clip_cli.display());
+    assert!(
+        clip_cli.exists(),
+        "expected sibling ltk-clipboard at {}",
+        clip_cli.display()
+    );
     assert!(matches!(
         send_request(
             &sock,
@@ -347,7 +369,8 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     assert!(
         clip_rec
             .as_ref()
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("\"recorded\"")),
+            .is_ok_and(|o| o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("\"recorded\"")),
         "clipboard record-text via daemon IPC failed: {clip_rec:?}"
     );
     let clip_list = std::process::Command::new(&clip_cli)
@@ -394,6 +417,31 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
             ..
         })
     ));
+    let stopped_health = send_request(&sock, Command::GetClipboardHealth, 3_000).await;
+    assert!(
+        matches!(
+            stopped_health,
+            Ok(ResponseEnvelope {
+                response: Response::Error { ref code, .. },
+                ..
+            }) if code == "clipboard_health_unavailable"
+        ),
+        "stopped clipboard module must report unavailable: {stopped_health:?}"
+    );
+    let clip_standalone_after_stop = std::process::Command::new(&clip_cli)
+        .args([
+            "--standalone",
+            "--state-dir",
+            clip_state_dir.to_str().unwrap_or_default(),
+            "health",
+        ])
+        .output();
+    assert!(
+        clip_standalone_after_stop
+            .as_ref()
+            .is_ok_and(|o| o.status.success()),
+        "clipboard writer lock must be released after module stop: {clip_standalone_after_stop:?}"
+    );
 
     // 9. On-demand worker spawn & stop.
     assert!(matches!(
@@ -449,7 +497,10 @@ async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
         })
     ));
     let status = guard.0.wait();
-    assert!(status.is_ok_and(|s| s.success()), "daemon did not exit cleanly");
+    assert!(
+        status.is_ok_and(|s| s.success()),
+        "daemon did not exit cleanly"
+    );
     assert!(!sock.exists(), "socket should be removed on clean shutdown");
 
     let _ = std::fs::remove_dir_all(&rt);

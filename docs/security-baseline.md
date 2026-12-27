@@ -11,7 +11,7 @@
 | 敏感目录/密码管理器泄露 | 默认配置排除 `~/.ssh`、`~/.gnupg`、`~/.password-store`、`~/.local/share/keyrings`、`~/.config/Bitwarden`、`~/.config/KeePassXC` 及密码管理器应用 |
 | 单模块崩溃或挂死拖垮主进程 | 模块生命周期超时隔离、`failed` 状态隔离、工作进程独立进程隔离与熔断限流 |
 | 未授权网络发送与提权 | `allow_network = false` 默认关闭，默认不运行高权限常驻服务，不静默修改宿主系统 |
-| 内存安全漏洞 | Workspace 全局强制 `#![forbid(unsafe_code)]` |
+| 内存安全漏洞 | 原生核心 crate 强制 `forbid(unsafe_code)`；Slint 生成绑定隔离在 `ltk-preview-ui` / `ltk-clipboard-ui` 并使用 `deny(unsafe_code)` |
 
 ## 权限清单
 

@@ -36,7 +36,10 @@ const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
-#[command(name = "ltk-daemon", about = "LinuxToolKit core daemon and control CLI")]
+#[command(
+    name = "ltk-daemon",
+    about = "LinuxToolKit core daemon and control CLI"
+)]
 struct Cli {
     /// Override runtime directory (useful for isolated tests).
     #[arg(long, global = true)]
@@ -286,7 +289,7 @@ impl Module for ClipboardModule {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let svc = ClipboardService::open(&state_dir, policy).map_err(|e| {
+            let svc = ClipboardService::open(&state_dir, policy.clone()).map_err(|e| {
                 ltk_core::CoreError::ModuleFailure {
                     id: "clipboard.manager".to_string(),
                     action: "start".to_string(),
@@ -295,6 +298,31 @@ impl Module for ClipboardModule {
             })?;
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(svc);
+            }
+            if policy.cleanup_interval_secs > 0 {
+                let cleanup_slot = Arc::clone(&self.service);
+                let mut cancel_wait = cancel.clone();
+                let interval = std::time::Duration::from_secs(policy.cleanup_interval_secs.max(1));
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = cancel_wait.cancelled() => break,
+                            _ = ticker.tick() => {
+                                let slot = Arc::clone(&cleanup_slot);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(guard) = slot.lock() {
+                                        if let Some(service) = guard.as_ref() {
+                                            let _ = service.handle_request(ltk_clipboard::ClipboardRpcRequest::Cleanup);
+                                        }
+                                    }
+                                }).await;
+                            }
+                        }
+                    }
+                });
             }
             Ok(())
         })
@@ -328,12 +356,14 @@ impl Module for ClipboardModule {
                         .map(|e| format!(" error={e}"))
                         .unwrap_or_default();
                     let msg = format!(
-                        "backend={} active={} recycle={} snippets={} paused={} enc={} lock={}{}{}",
+                        "backend={} active={} recycle={} snippets={} paused={} private={} foreground_apps={} enc={} lock={}{}{}",
                         h.backend,
                         h.active_items,
                         h.recycle_items,
                         h.snippet_count,
                         h.paused,
+                        h.private_mode,
+                        h.foreground_app_detection,
                         h.encrypted_at_rest,
                         h.writer_lock_held,
                         warn_part,
@@ -367,10 +397,7 @@ struct DaemonState {
 
 fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     if let Some(ref rt) = cli.runtime_dir {
-        let cfg = cli
-            .config
-            .clone()
-            .unwrap_or_else(|| rt.join("config.toml"));
+        let cfg = cli.config.clone().unwrap_or_else(|| rt.join("config.toml"));
         let sock = rt.join("daemon.sock");
         let lock = rt.join("daemon.lock");
         let state_dir = rt.join("state");
@@ -437,7 +464,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             )
             .await
         }
-        CliCommand::Ping => print_response(send_request(&socket_path, IpcCommand::Ping, 3_000).await),
+        CliCommand::Ping => {
+            print_response(send_request(&socket_path, IpcCommand::Ping, 3_000).await)
+        }
         CliCommand::Status => {
             print_response(send_request(&socket_path, IpcCommand::GetStatus, 3_000).await)
         }
@@ -671,14 +700,12 @@ async fn handle_client(
     mut stream: UnixStream,
     state: Arc<Mutex<DaemonState>>,
 ) -> ltk_ipc::Result<()> {
-    let req: RequestEnvelope = tokio::time::timeout(
-        IPC_READ_TIMEOUT,
-        read_frame(&mut stream, PROTOCOL_VERSION),
-    )
-    .await
-    .map_err(|_| ltk_ipc::IpcError::Timeout {
-        timeout_ms: IPC_READ_TIMEOUT.as_millis() as u64,
-    })??;
+    let req: RequestEnvelope =
+        tokio::time::timeout(IPC_READ_TIMEOUT, read_frame(&mut stream, PROTOCOL_VERSION))
+            .await
+            .map_err(|_| ltk_ipc::IpcError::Timeout {
+                timeout_ms: IPC_READ_TIMEOUT.as_millis() as u64,
+            })??;
 
     let response = if req.protocol_version != PROTOCOL_VERSION {
         Response::Error {
@@ -697,11 +724,14 @@ async fn handle_client(
         protocol_version: PROTOCOL_VERSION,
         response,
     };
-    tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame(&mut stream, PROTOCOL_VERSION, &env))
-        .await
-        .map_err(|_| ltk_ipc::IpcError::Timeout {
-            timeout_ms: IPC_WRITE_TIMEOUT.as_millis() as u64,
-        })??;
+    tokio::time::timeout(
+        IPC_WRITE_TIMEOUT,
+        write_frame(&mut stream, PROTOCOL_VERSION, &env),
+    )
+    .await
+    .map_err(|_| ltk_ipc::IpcError::Timeout {
+        timeout_ms: IPC_WRITE_TIMEOUT.as_millis() as u64,
+    })??;
     Ok(())
 }
 
@@ -896,9 +926,17 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
             .await
             .unwrap_or_else(|e| Err(format!("clipboard worker task failed: {e}")));
             match res {
-                Ok(reply) => Response::ClipboardData {
-                    json: serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string()),
-                },
+                Ok(reply) => {
+                    let json = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string());
+                    if json.len() > ltk_ipc::MAX_FRAME_BYTES / 2 {
+                        Response::Error {
+                            code: "clipboard_frame_too_large".to_string(),
+                            message: "clipboard response exceeds IPC frame limit; use --standalone or CLI export".to_string(),
+                        }
+                    } else {
+                        Response::ClipboardData { json }
+                    }
+                }
                 Err(message) => Response::Error {
                     code: "clipboard_unavailable".to_string(),
                     message,
