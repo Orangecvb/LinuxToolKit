@@ -48,6 +48,23 @@ target/debug/ltk-image edit selection.png -o annotated.png \
 
 输入支持 PNG 和 JPEG，每份最多 32 MiB，单边不超过 32768 像素，总像素不超过 33554432，拼接结果也受尺寸限制。导出重新编码为不含图层和源元数据的 RGB PNG，透明像素合成到白底。输出目录须已存在，文件私有且拒绝覆盖。仅在编辑完成后发布目标文件。
 
+## 录屏与导出
+
+`recording` 需要启用 Cargo 的同名特性。Ubuntu 24.04 构建使用 `libgstreamer1.0-dev` 和 `pkg-config`。运行需要 XDG ScreenCast Portal、PipeWire 和 GStreamer 的 `gstreamer1.0-pipewire`、`gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good`。MP4、GIF 和 WebP 导出使用系统 FFmpeg。
+
+```bash
+cargo build --locked -p ltk-image --features recording
+target/debug/ltk-image recording probe
+target/debug/ltk-image recording record --source screen --seconds 10 -o screen.mp4
+target/debug/ltk-image recording record --source window --region 0,0,640,360 -o crop.mkv
+target/debug/ltk-image recording record --source window --audio -o window.mkv
+target/debug/ltk-image recording export crop.mkv -o crop.webp
+```
+
+每次录制从系统对话框选择一块屏幕或一个窗口。区域使用选中源的像素坐标，从左上角起算，裁剪在编码写盘前完成。窗口画布的尺寸和留白由合成器决定。像素尺寸超出支持范围、区域越界或协商分辨率在录制中改变时，录制会停止。光标默认隐藏，使用 `--cursor` 可加入画面。音频默认关闭，`--audio` 使用默认音频输入，`--audio=源名称` 可指定输入或回放监听源，可用 `pactl list short sources` 查询。GIF 和 WebP 只导出画面。
+
+按 Ctrl+C 正常结束并保存。保存路径须位于已存在的目录，输出权限为 `0600`，已有路径会被拒绝。如果磁盘可用空间低于 256 MiB，录制或导出会停止。录制或导出失败时，已写入的录制数据保留在目标目录下私有的 `.ltk-recording-*/recording.mkv`。进程被强制终止时，可在同一位置查找原始录制，进程退出后用 `recording export` 尝试恢复到新文件。恢复范围取决于中断前已写入的帧。
+
 ## 预览
 
 `preview` 支持图片和不超过 1 MiB 的 UTF-8 文本（TXT、Markdown、CSV、JSON、TOML、LOG）。文档按纯文本展示，不执行脚本或加载外部资源。加减按钮调整显示比例，点击百分比复位。按下“置顶菜单”可请求桌面显示窗口菜单，GNOME 默认也可用 Alt+空格。选择“总在最前”切换置顶，是否提供该选项由合成器决定。

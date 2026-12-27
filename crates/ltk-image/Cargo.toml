@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 desktop-gui = ["dep:slint", "dep:ltk-preview-ui", "dep:i-slint-backend-winit"]
+recording = ["dep:gstreamer"]
 
 [dependencies]
 i-slint-backend-winit = { version = "=1.19.1", default-features = false, optional = true }
@@ -27,6 +28,7 @@ url = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ab_glyph = "0.2"
 tempfile = "3"
+gstreamer = { version = "0.23.7", optional = true }
 
 [lints]
 workspace = true

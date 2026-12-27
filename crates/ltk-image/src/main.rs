@@ -4,6 +4,8 @@ mod edit;
 mod ocr;
 mod portal;
 mod raster;
+#[cfg(feature = "recording")]
+mod recording;
 mod translate;
 #[cfg(feature = "desktop-gui")]
 mod view;
@@ -27,6 +29,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Capture or export a local desktop recording.
+    #[cfg(feature = "recording")]
+    #[command(subcommand)]
+    Recording(recording::Command),
     /// Check the desktop portal without requesting an image.
     Probe,
     /// Recognize a local image or regular table offline using Tesseract 5.
@@ -115,6 +121,8 @@ fn main() -> Result<()> {
     );
     let choose = matches!(command, Command::ChooseDesktop { .. });
     let (mut img, options) = match command {
+        #[cfg(feature = "recording")]
+        Command::Recording(command) => return recording::run(command),
         Command::Ocr(options) => return ocr::run(options),
         Command::Translate(options) => return translate::run(*options),
         #[cfg(feature = "desktop-gui")]
