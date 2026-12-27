@@ -6,6 +6,7 @@
 //! generic MTA v1/v2 peers.
 
 pub mod ble;
+pub mod ble_adv;
 pub mod error;
 pub mod history;
 pub mod network;
@@ -17,6 +18,10 @@ pub mod transfer;
 pub mod vendor;
 
 pub use ble::{scan_mta_peers, DiscoveredPeer};
+pub use ble_adv::{
+    decode_sd_ffff_name, encode_sd_01ff, encode_sd_ffff, start_mta_advertiser, AdvertiserHandle,
+    IncomingP2pHandshake, UUID_MTA_SD_01FF, UUID_MTA_SD_FFFF,
+};
 pub use error::{NearbyError, Result};
 pub use history::{HistoryEntry, HistoryStore};
 pub use network::{
@@ -26,7 +31,7 @@ pub use network::{
 pub use probe::{probe_hardware, BluetoothProbe, NearbyHardwareProbe, WifiProbe};
 pub use protocol::{
     ControlMessage, FileDescriptor, MachineAction, SessionMachine, SessionState, TransferDirection,
-    MAX_CONTROL_FRAME_BYTES, MAX_FILES_PER_REQUEST,
+    WireFrame, MAX_CONTROL_FRAME_BYTES, MAX_FILES_PER_REQUEST,
 };
 pub use security::{
     authorize_session_start, can_cache_as_trusted, evaluate_peer_identity, is_valid_sha256_hex,

@@ -264,7 +264,9 @@ pub fn receive_stream_atomic<R: Read, F: FnMut(TransferProgress)>(
 
     drop(tmp_file);
     if let Err(err) = stream_res {
-        let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = fs::remove_file(&tmp_path) {
+            tracing::warn!(error = %err, "failed to remove temporary hardlink staging file");
+        }
         return Err(err);
     }
 
@@ -272,7 +274,9 @@ pub fn receive_stream_atomic<R: Read, F: FnMut(TransferProgress)>(
     let mut checksum_verified = false;
     if let Some(expected) = expected_sha256 {
         if !expected.eq_ignore_ascii_case(&actual_sha) {
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(err) = fs::remove_file(&tmp_path) {
+                tracing::warn!(error = %err, "failed to remove temporary hardlink staging file");
+            }
             return Err(NearbyError::Security(
                 "SHA-256 checksum mismatch on received file".into(),
             ));
@@ -285,11 +289,15 @@ pub fn receive_stream_atomic<R: Read, F: FnMut(TransferProgress)>(
     let (final_name, final_path) = match publish_no_overwrite(&tmp_path, dest_dir, &safe_name) {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(err) = fs::remove_file(&tmp_path) {
+                tracing::warn!(error = %err, "failed to remove temporary hardlink staging file");
+            }
             return Err(err);
         }
     };
-    let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = fs::remove_file(&tmp_path) {
+        tracing::warn!(error = %err, "failed to remove temporary hardlink staging file");
+    }
 
     if let Ok(dir) = File::open(dest_dir) {
         let _ = dir.sync_all();

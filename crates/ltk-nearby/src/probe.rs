@@ -282,11 +282,16 @@ pub fn probe_hardware() -> NearbyHardwareProbe {
 }
 
 fn cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let out = Command::new(program)
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let slice = &out.stdout[..out.stdout.len().min(256 * 1024)];
+    let s = String::from_utf8_lossy(slice).trim().to_string();
     if s.is_empty() {
         None
     } else {

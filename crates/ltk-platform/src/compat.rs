@@ -72,10 +72,13 @@ pub struct CompatibilityReport {
     pub matrix: Vec<CompatibilityEntry>,
 }
 
-/// Reads the `version` field from a GNOME extension `metadata.json` file if readable.
+/// Reads the `version` field from a GNOME extension `metadata.json` file if readable (bounded 64 KiB).
 pub fn read_extension_version(dir: &Path) -> Option<String> {
+    use std::io::Read;
     let meta_path = dir.join("metadata.json");
-    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let file = std::fs::File::open(meta_path).ok()?;
+    let mut raw = String::new();
+    file.take(64 * 1024).read_to_string(&mut raw).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if let Some(v) = value.get("version").and_then(serde_json::Value::as_i64) {
         return Some(v.to_string());

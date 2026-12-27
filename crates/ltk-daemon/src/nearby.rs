@@ -19,6 +19,15 @@ pub(crate) enum Command {
     Probe,
     /// Lists all supported MTA vendor ecosystems (vivo, OPPO, OnePlus, realme, Xiaomi, Honor, etc.).
     Vendors,
+    /// Advertises this host via BLE + GATT (`0x3331`/`0x9955`) so vivo/OPPO/Xiaomi phones see it.
+    Advertise {
+        /// Broadcast display name (defaults to config `nearby.device_name`, e.g. `LinuxToolKit`).
+        #[arg(long)]
+        name: Option<String>,
+        /// How long to remain discoverable in seconds (5..=600).
+        #[arg(long, default_value_t = 60)]
+        duration_secs: u64,
+    },
     /// Scans nearby BLE devices for multi-vendor MTA v1/v2 advertisements (redacted IDs).
     Scan {
         /// Discovery duration in seconds (1..=30).
@@ -86,6 +95,7 @@ impl NetworkRollbackExecutor for NmRollbackExec {
             )));
         }
         let output = SysCommand::new("nmcli")
+            .env("LC_ALL", "C")
             .args(["connection", "delete", "uuid", uuid])
             .output()
             .map_err(|e| ltk_nearby::NearbyError::Network(e.to_string()))?;
@@ -160,6 +170,50 @@ pub(crate) async fn dispatch(
                 serde_json::to_string_pretty(&service.vendor_profiles())
                     .map_err(|e| e.to_string())?
             );
+            Ok(())
+        }
+        Command::Advertise {
+            name,
+            duration_secs,
+        } => {
+            let secs = duration_secs.clamp(5, 600);
+            let display_name = name.unwrap_or_else(|| cfg.nearby.device_name.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (mut handle, sender_id) =
+                ltk_nearby::start_mta_advertiser(&display_name, secs as u16, tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "advertising": true,
+                    "display_name": display_name,
+                    "sender_id": format!("{:02x}{:02x}", sender_id[0], sender_id[1]),
+                    "duration_secs": secs,
+                    "service_uuid": ltk_nearby::UUID_MTA_V1_ADV,
+                    "gatt_service": ltk_nearby::UUID_MTA_V1_GATT_SERVICE,
+                })
+            );
+            let deadline = tokio::time::sleep(Duration::from_secs(secs));
+            tokio::pin!(deadline);
+            tokio::select! {
+                _ = &mut deadline => {}
+                _ = tokio::signal::ctrl_c() => {}
+                Some(hs) = rx.recv() => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "incoming_p2p_handshake",
+                            "sender_id": hs.id,
+                            "port": hs.port,
+                            "has_key": hs.key.is_some(),
+                            "note": "credentials redacted & zeroized; WSS/TLS transfer awaits audited TLS crates"
+                        })
+                    );
+                }
+            }
+            handle.stop().await;
+            println!("{}", serde_json::json!({"advertising": false}));
             Ok(())
         }
         Command::Scan {

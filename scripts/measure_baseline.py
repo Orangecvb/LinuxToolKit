@@ -13,9 +13,9 @@ import time
 from pathlib import Path
 
 GIB = 1024 ** 3
-BUDGET_TARGET_GIB = 5.0
-BUDGET_WARN_GIB = 8.0
-BUDGET_STOP_GIB = 10.0
+BUDGET_TARGET_GIB = 10.0
+BUDGET_WARN_GIB = 15.0
+BUDGET_STOP_GIB = 20.0
 
 
 def dir_size_bytes(path: Path) -> int:

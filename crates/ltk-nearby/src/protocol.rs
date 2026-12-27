@@ -490,6 +490,79 @@ impl SessionMachine {
     }
 }
 
+/// Wire-level MTA WebSocket text frame (`<type>:<id>:<name>[?<json>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireFrame {
+    /// Frame category (e.g. `action`, `request`, `response`).
+    pub kind: String,
+    /// Numeric frame correlation ID.
+    pub id: u32,
+    /// Action/message name (e.g. `status`, `versionNegotiation`, `sendRequest`).
+    pub name: String,
+    /// Optional JSON object payload.
+    pub payload: Option<serde_json::Value>,
+}
+
+impl WireFrame {
+    /// Encodes this frame into MTA text format with size guarding.
+    pub fn encode_text(&self) -> Result<String> {
+        let mut out = format!("{}:{}:{}", self.kind, self.id, self.name);
+        if let Some(ref payload) = self.payload {
+            let json = serde_json::to_string(payload)
+                .map_err(|err| NearbyError::Protocol(format!("wire JSON encode failed: {err}")))?;
+            out.push('?');
+            out.push_str(&json);
+        }
+        if out.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(NearbyError::Protocol(
+                "encoded wire frame exceeds maximum allowed size".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Parses an untrusted MTA text frame with strict length and token validation.
+    pub fn decode_text(text: &str) -> Result<Self> {
+        if text.is_empty() || text.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(NearbyError::Protocol(
+                "wire frame length out of bounds".into(),
+            ));
+        }
+        let (header, json_part) = match text.split_once('?') {
+            Some((h, j)) => (h, Some(j)),
+            None => (text, None),
+        };
+        let mut parts = header.splitn(3, ':');
+        let kind = parts
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .ok_or_else(|| NearbyError::Protocol("invalid wire frame kind".into()))?;
+        let id_str = parts
+            .next()
+            .ok_or_else(|| NearbyError::Protocol("missing wire frame id".into()))?;
+        let id = id_str
+            .parse::<u32>()
+            .map_err(|_| NearbyError::Protocol("invalid wire frame numeric id".into()))?;
+        let name = parts
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .ok_or_else(|| NearbyError::Protocol("invalid wire frame name".into()))?;
+        let payload = match json_part {
+            Some(j) if !j.is_empty() => Some(
+                serde_json::from_str::<serde_json::Value>(j)
+                    .map_err(|err| NearbyError::Protocol(format!("malformed wire JSON: {err}")))?,
+            ),
+            _ => None,
+        };
+        Ok(Self {
+            kind: kind.to_string(),
+            id,
+            name: name.to_string(),
+            payload,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +711,16 @@ mod tests {
                 total_bytes: 1000,
             })?;
         }
+
+        let wf = WireFrame {
+            kind: "action".into(),
+            id: 42,
+            name: "status".into(),
+            payload: Some(serde_json::json!({"taskId": "t4", "type": 1})),
+        };
+        let encoded = wf.encode_text()?;
+        assert_eq!(WireFrame::decode_text(&encoded)?, wf);
+        assert!(WireFrame::decode_text("bad-frame").is_err());
         Ok(())
     }
 }

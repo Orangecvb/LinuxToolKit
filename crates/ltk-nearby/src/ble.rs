@@ -3,6 +3,7 @@
 //! Uses `zbus` on the system bus without enabling BlueZ experimental features or restarting
 //! `bluetoothd`. Deduplicates peers by redacted session hash so raw MAC addresses are never leaked.
 
+use crate::ble_adv::{decode_sd_ffff_name, UUID_MTA_SD_FFFF};
 use crate::error::{NearbyError, Result};
 use crate::security::redact_mac;
 use crate::vendor::{classify_mta_uuid, infer_vendor, MtaVendor, MtaVersion};
@@ -29,6 +30,37 @@ pub struct DiscoveredPeer {
     /// RSSI in dBm if reported by BlueZ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rssi: Option<i16>,
+}
+
+struct DiscoveryGuard {
+    proxy: Option<zbus::Proxy<'static>>,
+}
+
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        if let Some(proxy) = self.proxy.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        DBUS_TIMEOUT,
+                        proxy.call::<_, _, ()>("StopDiscovery", &()),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+fn looks_like_mac_alias(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() != 17 {
+        return false;
+    }
+    trimmed.bytes().enumerate().all(|(i, b)| match i % 3 {
+        2 => matches!(b, b':' | b'-'),
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 /// Scans cached/active BlueZ `org.bluez.Device1` objects for multi-vendor MTA advertisements.
@@ -74,8 +106,8 @@ pub async fn scan_mta_peers(
         })
         .ok_or_else(|| NearbyError::Unavailable("no BlueZ Adapter1 found".into()))?;
 
-    let mut started_discovery = false;
-    let adapter_proxy = if active_discovery {
+    let mut guard = DiscoveryGuard { proxy: None };
+    if active_discovery {
         let proxy = tokio::time::timeout(
             DBUS_TIMEOUT,
             zbus::Proxy::new(&connection, "org.bluez", adapter_path, "org.bluez.Adapter1"),
@@ -87,21 +119,15 @@ pub async fn scan_mta_peers(
             .await
             .is_ok_and(|r| r.is_ok())
         {
-            started_discovery = true;
+            guard.proxy = Some(proxy);
             tokio::time::sleep(bounded).await;
         }
-        Some(proxy)
-    } else {
-        None
-    };
+    }
 
     let managed_res = tokio::time::timeout(DBUS_TIMEOUT, obj_mgr.get_managed_objects()).await;
-    if started_discovery {
-        if let Some(proxy) = adapter_proxy {
-            let _ =
-                tokio::time::timeout(DBUS_TIMEOUT, proxy.call::<_, _, ()>("StopDiscovery", &()))
-                    .await;
-        }
+    if let Some(proxy) = guard.proxy.take() {
+        let _ =
+            tokio::time::timeout(DBUS_TIMEOUT, proxy.call::<_, _, ()>("StopDiscovery", &())).await;
     }
     let managed = managed_res
         .map_err(|_| NearbyError::Timeout("BlueZ enumeration timed out".into()))?
@@ -142,6 +168,7 @@ pub async fn scan_mta_peers(
             }
         }
 
+        let mut sd_name: Option<String> = None;
         if let Some(sd_val) = dev.get("ServiceData") {
             if let Ok(dict) = sd_val.downcast_ref::<zbus::zvariant::Dict<'_, '_>>() {
                 for entry in dict.iter() {
@@ -149,7 +176,19 @@ pub async fn scan_mta_peers(
                         if let Some(ver) = classify_mta_uuid(&k) {
                             versions.insert(ver);
                             if !matched_uuids.contains(&k) {
-                                matched_uuids.push(k);
+                                matched_uuids.push(k.clone());
+                            }
+                        }
+                        if k.eq_ignore_ascii_case(UUID_MTA_SD_FFFF) {
+                            if let Ok(bytes) = entry.1.downcast_ref::<zbus::zvariant::Array<'_>>() {
+                                let raw: Vec<u8> = bytes
+                                    .iter()
+                                    .take(64)
+                                    .filter_map(|v| v.downcast_ref::<u8>().ok())
+                                    .collect();
+                                if let Some(decoded) = decode_sd_ffff_name(&raw) {
+                                    sd_name = Some(decoded);
+                                }
                             }
                         }
                     }
@@ -161,13 +200,19 @@ pub async fn scan_mta_peers(
             continue;
         }
 
-        let vendor = infer_vendor(Some(&name), None);
+        let raw_name = sd_name.unwrap_or(name);
+        let effective_name = if looks_like_mac_alias(&raw_name) {
+            "MTA Peer (name hidden)".to_string()
+        } else {
+            raw_name
+        };
+        let vendor = infer_vendor(Some(&effective_name), None);
         if !enabled_vendors.contains(&vendor) {
             continue;
         }
 
         let peer_id = redact_mac(&address);
-        let safe_name = name
+        let safe_name = effective_name
             .chars()
             .filter(|c| !c.is_control())
             .take(64)

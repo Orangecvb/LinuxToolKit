@@ -34,7 +34,9 @@
 | `crates/ltk-nearby` | 跨品牌 MTA（vivo/OPPO/OnePlus/realme/Xiaomi/Honor 等）协议核心、能力探测、事务性网络回滚与有界流式传输 |
 | `crates/ltk-worker` | 隔离按需工作进程 |
 | `crates/ltk-daemon` | 守护进程与 CLI 控制入口 |
-| `scripts/measure_baseline.py` | 构建空间监测、RSS/PSS/CPU 采样与基准数据集生成脚本 |
+| `scripts/measure_baseline.py` | 构建空间监测（对齐 C001 10/15/20 GiB）、RSS/PSS/CPU 采样与基准数据集生成脚本 |
+| `scripts/audit_sbom.py` | 生成 CycloneDX 1.5 JSON SBOM、GPL-3.0-only 兼容性与 MSRV 核验 |
+| `scripts/build_deb.sh` | 构建原生 Debian（`.deb`）发布包并生成 SHA-256 校验（不静默启用桌面扩展） |
 
 ## 常用命令
 
