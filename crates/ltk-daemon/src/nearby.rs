@@ -1,15 +1,34 @@
 //! Multi-vendor MTA nearby sharing CLI control plane (`ltk-daemon nearby ...`).
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use ltk_core::{AppPaths, ConfigStore};
 use ltk_nearby::{
-    enabled_vendor_set, scan_mta_peers, JournalStore, NearbyService, NetworkBaseline,
+    enabled_vendor_set, scan_mta_peers, AdvMode, JournalStore, NearbyService, NetworkBaseline,
     NetworkRollbackExecutor, OwnedResource,
 };
 use std::path::PathBuf;
 use std::process::Command as SysCommand;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliAdvMode {
+    Auto,
+    Extended,
+    Legacy,
+    GattOnly,
+}
+
+impl From<CliAdvMode> for AdvMode {
+    fn from(v: CliAdvMode) -> Self {
+        match v {
+            CliAdvMode::Auto => Self::Auto,
+            CliAdvMode::Extended => Self::Extended,
+            CliAdvMode::Legacy => Self::Legacy,
+            CliAdvMode::GattOnly => Self::GattOnly,
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -27,6 +46,10 @@ pub(crate) enum Command {
         /// How long to remain discoverable in seconds (5..=600).
         #[arg(long, default_value_t = 60)]
         duration_secs: u64,
+        /// Advertising mode (`gatt-only` prints exact legacy `ADV_IND`+`SCAN_RSP` `btmgmt` command
+        /// for BlueZ 5.72; `auto` prefers single-PDU BLE 5 extended, which OriginOS 7 may drop).
+        #[arg(long, value_enum, default_value_t = CliAdvMode::Auto)]
+        mode: CliAdvMode,
     },
     /// Scans nearby BLE devices for multi-vendor MTA v1/v2 advertisements (redacted IDs).
     Scan {
@@ -175,25 +198,46 @@ pub(crate) async fn dispatch(
         Command::Advertise {
             name,
             duration_secs,
+            mode,
         } => {
             let secs = duration_secs.clamp(5, 600);
             let display_name = name.unwrap_or_else(|| cfg.nearby.device_name.clone());
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-            let (mut handle, sender_id) =
-                ltk_nearby::start_mta_advertiser(&display_name, secs as u16, tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "advertising": true,
-                    "display_name": display_name,
-                    "sender_id": format!("{:02x}{:02x}", sender_id[0], sender_id[1]),
-                    "duration_secs": secs,
-                    "service_uuid": ltk_nearby::UUID_MTA_V1_ADV,
-                    "gatt_service": ltk_nearby::UUID_MTA_V1_GATT_SERVICE,
-                })
-            );
+            let (mut handle, sender_id) = ltk_nearby::start_mta_advertiser_with_mode(
+                &display_name,
+                secs as u16,
+                mode.into(),
+                tx,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut info = serde_json::json!({
+                "advertising": handle.active_mode() != "gatt_only",
+                "gatt_server": true,
+                "adapter_path": handle.adapter_path(),
+                "display_name": display_name,
+                "adv_mode": handle.active_mode(),
+                "name_frame_active": handle.name_frame_active(),
+                "sender_id": format!("{:02x}{:02x}", sender_id[0], sender_id[1]),
+                "duration_secs": secs,
+                "service_uuid": ltk_nearby::UUID_MTA_V1_ADV,
+                "gatt_service": ltk_nearby::UUID_MTA_V1_GATT_SERVICE,
+            });
+            if handle.active_mode() == "gatt_only" {
+                let legacy_adv_hex =
+                    ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_adv_data(sender_id));
+                let legacy_scan_rsp_hex = ltk_nearby::encode_hex(
+                    &ltk_nearby::encode_legacy_scan_rsp(sender_id, &display_name),
+                );
+                let idx = handle.adapter_index().unwrap_or(0);
+                info["legacy_adv_hex"] = serde_json::Value::String(legacy_adv_hex.clone());
+                info["legacy_scan_rsp_hex"] =
+                    serde_json::Value::String(legacy_scan_rsp_hex.clone());
+                info["btmgmt_cmd"] = serde_json::Value::String(format!(
+                    "sudo btmgmt --index {idx} add-adv -c -d {legacy_adv_hex} -s {legacy_scan_rsp_hex} -D {secs} 1"
+                ));
+            }
+            println!("{info}");
             let deadline = tokio::time::sleep(Duration::from_secs(secs));
             tokio::pin!(deadline);
             tokio::select! {

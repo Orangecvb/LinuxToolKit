@@ -19,8 +19,9 @@ pub mod vendor;
 
 pub use ble::{scan_mta_peers, DiscoveredPeer};
 pub use ble_adv::{
-    decode_sd_ffff_name, encode_sd_01ff, encode_sd_ffff, start_mta_advertiser, AdvertiserHandle,
-    IncomingP2pHandshake, UUID_MTA_SD_01FF, UUID_MTA_SD_FFFF,
+    decode_sd_ffff_name, encode_hex, encode_legacy_adv_data, encode_legacy_scan_rsp,
+    encode_sd_01ff, encode_sd_ffff, start_mta_advertiser, start_mta_advertiser_with_mode, AdvMode,
+    AdvertiserHandle, IncomingP2pHandshake, UUID_MTA_SD_01FF, UUID_MTA_SD_FFFF,
 };
 pub use error::{NearbyError, Result};
 pub use history::{HistoryEntry, HistoryStore};

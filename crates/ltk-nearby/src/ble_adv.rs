@@ -29,7 +29,7 @@ pub const UUID_MTA_SD_01FF: &str = "000001ff-0000-1000-8000-00805f9b34fb";
 pub const UUID_MTA_SD_FFFF: &str = "0000ffff-0000-1000-8000-00805f9b34fb";
 
 const ADV_PATH: &str = "/org/linuxtoolkit/nearby/adv0";
-const ADV_NAME_PATH: &str = "/org/linuxtoolkit/nearby/adv1";
+const ADV_EXT_PATH: &str = "/org/linuxtoolkit/nearby/adv_ext";
 const GATT_APP_PATH: &str = "/org/linuxtoolkit/nearby/gatt";
 const GATT_SVC_PATH: &str = "/org/linuxtoolkit/nearby/gatt/service0";
 const GATT_CHAR_STATUS_PATH: &str = "/org/linuxtoolkit/nearby/gatt/service0/char_status";
@@ -140,15 +140,87 @@ pub fn decode_sd_ffff_name(data: &[u8]) -> Option<String> {
     }
 }
 
-/// BlueZ `org.bluez.LEAdvertisement1` object exported while discoverable.
+/// Exact 16-byte little-endian wire encoding of `00003331-0000-1000-8000-008123456789`.
+const MTA_V1_ADV_UUID_LE: [u8; 16] = [
+    0x89, 0x67, 0x45, 0x23, 0x81, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x31, 0x33, 0x00, 0x00,
+];
+
+/// Encodes the exact 31-byte legacy `ADV_IND` payload (`Flags` + `0x3331` + `0x01ff`).
+///
+/// Verified against live vivo X100s / OriginOS 7 discovery via Linux kernel MGMT (`btmgmt add-adv`).
+pub fn encode_legacy_adv_data(sender_id: [u8; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(31);
+    out.extend_from_slice(&[0x02, 0x01, 0x06]);
+    out.extend_from_slice(&[0x11, 0x07]);
+    out.extend_from_slice(&MTA_V1_ADV_UUID_LE);
+    let sd = encode_sd_01ff(sender_id);
+    out.extend_from_slice(&[0x09, 0x16, 0xff, 0x01]);
+    out.extend_from_slice(&sd);
+    out
+}
+
+/// Encodes the exact 31-byte legacy `SCAN_RSP` payload carrying the 27-byte `0xffff` UTF-8 name frame.
+///
+/// BlueZ `5.72-0ubuntu5.8` `LEAdvertisement1` lacks a `ScanResponse` property; this payload is used
+/// when broadcasting via a sanctioned kernel MGMT helper or newer BlueZ stack.
+pub fn encode_legacy_scan_rsp(sender_id: [u8; 2], device_name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(31);
+    let sd = encode_sd_ffff(sender_id, device_name);
+    out.extend_from_slice(&[0x1e, 0x16, 0xff, 0xff]);
+    out.extend_from_slice(&sd);
+    out
+}
+
+/// Lowercase hexadecimal formatter for diagnostic MGMT payload output.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Advertising transport mode for BLE discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdvMode {
+    /// Prefer single-PDU BLE 5 extended advertising (`0x3331` + `0x01ff` + `0xffff`) when supported;
+    /// fall back to legacy 31-byte `0x3331` + `0x01ff` if the adapter rejects extended advertising.
+    #[default]
+    Auto,
+    /// Require single-PDU BLE 5 extended advertising (`SecondaryChannel = "1M"`).
+    Extended,
+    /// Force legacy 31-byte advertising (`0x3331` + `0x01ff`; omits `0xffff` because BlueZ 5.72
+    /// exposes no `ScanResponse` property and `3 + 4 + 27 = 34 > 31` bytes in legacy mode).
+    Legacy,
+    /// Register only the `0x9955` GATT server (for pairing with an external legacy `ADV_IND` +
+    /// `SCAN_RSP` broadcaster such as `btmgmt add-adv` on BlueZ 5.72).
+    GattOnly,
+}
+
+impl AdvMode {
+    /// Stable lowercase identifier for CLI/JSON status reporting.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Extended => "extended",
+            Self::Legacy => "legacy",
+            Self::GattOnly => "gatt_only",
+        }
+    }
+}
+
+/// BlueZ `org.bluez.LEAdvertisement1` legacy object exported while discoverable.
 ///
 /// Legacy BLE `adv_data` is strictly capped at 31 bytes (3-byte flags + 28 bytes payload):
 /// - `ServiceUUIDs`: `00003331-0000-1000-8000-008123456789` (18 bytes)
 /// - `ServiceData[0x01ff]`: 6-byte sender ID frame (10 bytes total on air)
 ///   Total = 3 + 18 + 10 = 31 bytes exact.
 ///
-/// A companion `MtaNameAdvertisement` carries the 27-byte `0xffff` UTF-8 device name frame
-/// (4 + 27 = 31 bytes exact) when BlueZ supports multiple instances.
+/// Because BlueZ 5.72 `LEAdvertisement1` lacks a `ScanResponse` property, the 27-byte `0xffff`
+/// name frame cannot fit into legacy `adv_data` (3 + 4 + 27 = 34 bytes > 31 bytes) and is sent
+/// in a single combined PDU via [`MtaExtendedAdvertisement`] whenever `SecondaryChannel` is supported.
 struct MtaAdvertisement {
     service_uuids: Vec<String>,
     sd_01ff: Vec<u8>,
@@ -157,12 +229,12 @@ struct MtaAdvertisement {
 
 #[zbus::interface(name = "org.bluez.LEAdvertisement1")]
 impl MtaAdvertisement {
-    #[zbus(property)]
+    #[zbus(property, name = "Type")]
     fn r#type(&self) -> &str {
         "peripheral"
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "ServiceUUIDs")]
     fn service_uuids(&self) -> Vec<String> {
         self.service_uuids.clone()
     }
@@ -191,21 +263,34 @@ impl MtaAdvertisement {
     }
 }
 
-struct MtaNameAdvertisement {
+/// BlueZ BLE 5 extended `org.bluez.LEAdvertisement1` carrying `0x3331`, `0x01ff`, and `0xffff`
+/// inside a single advertisement PDU on the selected `SecondaryChannel` (`"1M"` preferred).
+struct MtaExtendedAdvertisement {
+    service_uuids: Vec<String>,
+    sd_01ff: Vec<u8>,
     sd_ffff: Vec<u8>,
+    secondary_channel: String,
     duration_secs: u16,
 }
 
 #[zbus::interface(name = "org.bluez.LEAdvertisement1")]
-impl MtaNameAdvertisement {
-    #[zbus(property)]
+impl MtaExtendedAdvertisement {
+    #[zbus(property, name = "Type")]
     fn r#type(&self) -> &str {
         "peripheral"
+    }
+
+    #[zbus(property, name = "ServiceUUIDs")]
+    fn service_uuids(&self) -> Vec<String> {
+        self.service_uuids.clone()
     }
 
     #[zbus(property)]
     fn service_data(&self) -> HashMap<String, OwnedValue> {
         let mut map = HashMap::new();
+        if let Ok(v) = Value::from(self.sd_01ff.clone()).try_to_owned() {
+            map.insert(UUID_MTA_SD_01FF.to_string(), v);
+        }
         if let Ok(v) = Value::from(self.sd_ffff.clone()).try_to_owned() {
             map.insert(UUID_MTA_SD_FFFF.to_string(), v);
         }
@@ -217,13 +302,18 @@ impl MtaNameAdvertisement {
         true
     }
 
+    #[zbus(property, name = "SecondaryChannel")]
+    fn secondary_channel(&self) -> &str {
+        &self.secondary_channel
+    }
+
     #[zbus(property)]
     fn duration(&self) -> u16 {
         self.duration_secs
     }
 
     fn release(&self) {
-        tracing::info!("BlueZ released MTA name BLE advertisement");
+        tracing::info!("BlueZ released extended MTA BLE advertisement");
     }
 }
 
@@ -406,13 +496,45 @@ pub struct AdvertiserHandle {
     adapter_path: String,
     gatt_registered: bool,
     adv_registered: bool,
-    adv_name_registered: bool,
+    adv_extended: bool,
+    objects_exported: bool,
+    active_mode: String,
+    name_frame_active: bool,
 }
 
 impl AdvertiserHandle {
-    /// Unregisters BLE advertisement and GATT application from BlueZ.
+    /// Active advertisement mode description (e.g. `"extended_1m"`, `"extended_2m"`, `"legacy_no_name"`, or `"gatt_only"`).
+    pub fn active_mode(&self) -> &str {
+        &self.active_mode
+    }
+
+    /// Whether the 27-byte `0xffff` UTF-8 device name frame is currently being broadcast.
+    pub fn name_frame_active(&self) -> bool {
+        self.name_frame_active
+    }
+
+    /// Active BlueZ adapter path (e.g. `"/org/bluez/hci0"`).
+    pub fn adapter_path(&self) -> &str {
+        &self.adapter_path
+    }
+
+    /// Numeric HCI adapter index parsed from [`Self::adapter_path`] (e.g. `0` for `hci0`).
+    pub fn adapter_index(&self) -> Option<u32> {
+        self.adapter_path
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_prefix("hci"))
+            .and_then(|n| n.parse::<u32>().ok())
+    }
+
+    /// Unregisters BLE advertisement and GATT application from BlueZ and removes exported D-Bus objects.
     pub async fn stop(&mut self) {
-        if self.adv_registered || self.adv_name_registered {
+        let adv_path = if self.adv_extended {
+            ADV_EXT_PATH
+        } else {
+            ADV_PATH
+        };
+        if self.adv_registered {
             if let Ok(Ok(adv_mgr)) = tokio::time::timeout(
                 DBUS_TIMEOUT,
                 zbus::Proxy::new(
@@ -424,27 +546,15 @@ impl AdvertiserHandle {
             )
             .await
             {
-                if self.adv_name_registered {
-                    if let Ok(path) = ObjectPath::try_from(ADV_NAME_PATH) {
-                        let _ = tokio::time::timeout(
-                            DBUS_TIMEOUT,
-                            adv_mgr.call::<_, _, ()>("UnregisterAdvertisement", &(path,)),
-                        )
-                        .await;
-                    }
-                    self.adv_name_registered = false;
-                }
-                if self.adv_registered {
-                    if let Ok(path) = ObjectPath::try_from(ADV_PATH) {
-                        let _ = tokio::time::timeout(
-                            DBUS_TIMEOUT,
-                            adv_mgr.call::<_, _, ()>("UnregisterAdvertisement", &(path,)),
-                        )
-                        .await;
-                    }
-                    self.adv_registered = false;
+                if let Ok(path) = ObjectPath::try_from(adv_path) {
+                    let _ = tokio::time::timeout(
+                        DBUS_TIMEOUT,
+                        adv_mgr.call::<_, _, ()>("UnregisterAdvertisement", &(path,)),
+                    )
+                    .await;
                 }
             }
+            self.adv_registered = false;
         }
         if self.gatt_registered {
             if let Ok(Ok(gatt_mgr)) = tokio::time::timeout(
@@ -468,22 +578,40 @@ impl AdvertiserHandle {
             }
             self.gatt_registered = false;
         }
+        if self.objects_exported {
+            let server = self.connection.object_server();
+            if self.adv_extended {
+                let _ = server
+                    .remove::<MtaExtendedAdvertisement, _>(ADV_EXT_PATH)
+                    .await;
+            } else {
+                let _ = server.remove::<MtaAdvertisement, _>(ADV_PATH).await;
+            }
+            let _ = server.remove::<P2pCharObj, _>(GATT_CHAR_P2P_PATH).await;
+            let _ = server
+                .remove::<StatusCharObj, _>(GATT_CHAR_STATUS_PATH)
+                .await;
+            let _ = server.remove::<GattServiceObj, _>(GATT_SVC_PATH).await;
+            let _ = server.remove::<GattApp, _>(GATT_APP_PATH).await;
+            self.objects_exported = false;
+        }
     }
 }
 
 impl Drop for AdvertiserHandle {
     fn drop(&mut self) {
-        if !self.adv_registered && !self.adv_name_registered && !self.gatt_registered {
+        if !self.adv_registered && !self.gatt_registered && !self.objects_exported {
             return;
         }
         let conn = self.connection.clone();
         let adapter_path = self.adapter_path.clone();
         let adv = self.adv_registered;
-        let adv_name = self.adv_name_registered;
+        let adv_ext = self.adv_extended;
         let gatt = self.gatt_registered;
+        let exported = self.objects_exported;
         self.adv_registered = false;
-        self.adv_name_registered = false;
         self.gatt_registered = false;
+        self.objects_exported = false;
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let mut tmp = AdvertiserHandle {
@@ -491,7 +619,10 @@ impl Drop for AdvertiserHandle {
                     adapter_path,
                     gatt_registered: gatt,
                     adv_registered: adv,
-                    adv_name_registered: adv_name,
+                    adv_extended: adv_ext,
+                    objects_exported: exported,
+                    active_mode: String::new(),
+                    name_frame_active: false,
                 };
                 tmp.stop().await;
             });
@@ -499,11 +630,31 @@ impl Drop for AdvertiserHandle {
     }
 }
 
-/// Starts advertising this Linux host to nearby MTA phones (vivo/OPPO/OnePlus/realme/Xiaomi/Honor)
-/// and registers the primary `0x9955` GATT service with `CHAR_STATUS` and `CHAR_P2P`.
+fn select_secondary_channel(supported: &[String]) -> Option<String> {
+    for preferred in ["1M", "2M"] {
+        if supported.iter().any(|c| c == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    None
+}
+
+/// Starts advertising this Linux host using [`AdvMode::Auto`] (single-PDU BLE 5 extended
+/// advertising when supported, falling back to legacy 31-byte `0x3331` + `0x01ff`).
 pub async fn start_mta_advertiser(
     device_name: &str,
     duration_secs: u16,
+    p2p_tx: mpsc::Sender<IncomingP2pHandshake>,
+) -> Result<(AdvertiserHandle, [u8; 2])> {
+    start_mta_advertiser_with_mode(device_name, duration_secs, AdvMode::Auto, p2p_tx).await
+}
+
+/// Starts advertising this Linux host to nearby MTA phones (vivo/OPPO/OnePlus/realme/Xiaomi/Honor)
+/// with the requested [`AdvMode`] and registers the primary `0x9955` GATT service (`CHAR_STATUS`/`CHAR_P2P`).
+pub async fn start_mta_advertiser_with_mode(
+    device_name: &str,
+    duration_secs: u16,
+    mode: AdvMode,
     p2p_tx: mpsc::Sender<IncomingP2pHandshake>,
 ) -> Result<(AdvertiserHandle, [u8; 2])> {
     let mut sender_id = [0u8; 2];
@@ -551,28 +702,26 @@ pub async fn start_mta_advertiser(
 
     let server = connection.object_server();
     let bounded_duration = duration_secs.clamp(5, 3600);
-    let adv = MtaAdvertisement {
-        service_uuids: vec![UUID_MTA_V1_ADV.to_string()],
-        sd_01ff: encode_sd_01ff(sender_id),
-        duration_secs: bounded_duration,
+    let sd_01ff = encode_sd_01ff(sender_id);
+    let sd_ffff = encode_sd_ffff(sender_id, device_name);
+
+    let mut handle = AdvertiserHandle {
+        connection: connection.clone(),
+        adapter_path: adapter_path.clone(),
+        gatt_registered: false,
+        adv_registered: false,
+        adv_extended: false,
+        objects_exported: false,
+        active_mode: String::new(),
+        name_frame_active: false,
     };
-    let adv_name = MtaNameAdvertisement {
-        sd_ffff: encode_sd_ffff(sender_id, device_name),
-        duration_secs: bounded_duration,
-    };
-    server
-        .at(ADV_PATH, adv)
-        .await
-        .map_err(|e| NearbyError::Unavailable(format!("export LEAdvertisement1 failed: {e}")))?;
-    server
-        .at(ADV_NAME_PATH, adv_name)
-        .await
-        .map_err(|e| NearbyError::Unavailable(format!("export name adv failed: {e}")))?;
+
     server
         .at(GATT_APP_PATH, GattApp)
         .await
         .map_err(|e| NearbyError::Unavailable(format!("export GATT app failed: {e}")))?;
-    server
+    handle.objects_exported = true;
+    if let Err(e) = server
         .at(
             GATT_SVC_PATH,
             GattServiceObj {
@@ -580,8 +729,13 @@ pub async fn start_mta_advertiser(
             },
         )
         .await
-        .map_err(|e| NearbyError::Unavailable(format!("export GATT service failed: {e}")))?;
-    server
+    {
+        handle.stop().await;
+        return Err(NearbyError::Unavailable(format!(
+            "export GATT service failed: {e}"
+        )));
+    }
+    if let Err(e) = server
         .at(
             GATT_CHAR_STATUS_PATH,
             StatusCharObj {
@@ -589,21 +743,23 @@ pub async fn start_mta_advertiser(
             },
         )
         .await
-        .map_err(|e| NearbyError::Unavailable(format!("export CHAR_STATUS failed: {e}")))?;
-    server
+    {
+        handle.stop().await;
+        return Err(NearbyError::Unavailable(format!(
+            "export CHAR_STATUS failed: {e}"
+        )));
+    }
+    if let Err(e) = server
         .at(GATT_CHAR_P2P_PATH, P2pCharObj { tx: p2p_tx })
         .await
-        .map_err(|e| NearbyError::Unavailable(format!("export CHAR_P2P failed: {e}")))?;
+    {
+        handle.stop().await;
+        return Err(NearbyError::Unavailable(format!(
+            "export CHAR_P2P failed: {e}"
+        )));
+    }
 
-    let mut handle = AdvertiserHandle {
-        connection: connection.clone(),
-        adapter_path: adapter_path.clone(),
-        gatt_registered: false,
-        adv_registered: false,
-        adv_name_registered: false,
-    };
-
-    let gatt_mgr = tokio::time::timeout(
+    let gatt_mgr = match tokio::time::timeout(
         DBUS_TIMEOUT,
         zbus::Proxy::new(
             &connection,
@@ -613,20 +769,52 @@ pub async fn start_mta_advertiser(
         ),
     )
     .await
-    .map_err(|_| NearbyError::Timeout("GattManager1 proxy timed out".into()))?
-    .map_err(|e| NearbyError::Unavailable(e.to_string()))?;
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            handle.stop().await;
+            return Err(NearbyError::Unavailable(e.to_string()));
+        }
+        Err(_) => {
+            handle.stop().await;
+            return Err(NearbyError::Timeout("GattManager1 proxy timed out".into()));
+        }
+    };
 
     let empty_opts: HashMap<String, Value<'_>> = HashMap::new();
-    let app_obj_path =
-        ObjectPath::try_from(GATT_APP_PATH).map_err(|e| NearbyError::Unavailable(e.to_string()))?;
-    tokio::time::timeout(
+    let app_obj_path = match ObjectPath::try_from(GATT_APP_PATH) {
+        Ok(p) => p,
+        Err(e) => {
+            handle.stop().await;
+            return Err(NearbyError::Unavailable(e.to_string()));
+        }
+    };
+    match tokio::time::timeout(
         DBUS_TIMEOUT,
         gatt_mgr.call::<_, _, ()>("RegisterApplication", &(app_obj_path, empty_opts)),
     )
     .await
-    .map_err(|_| NearbyError::Timeout("RegisterApplication timed out".into()))?
-    .map_err(|e| NearbyError::Unavailable(format!("RegisterApplication failed: {e}")))?;
-    handle.gatt_registered = true;
+    {
+        Ok(Ok(())) => {
+            handle.gatt_registered = true;
+        }
+        Ok(Err(e)) => {
+            handle.stop().await;
+            return Err(NearbyError::Unavailable(format!(
+                "RegisterApplication failed: {e}"
+            )));
+        }
+        Err(_) => {
+            handle.stop().await;
+            return Err(NearbyError::Timeout("RegisterApplication timed out".into()));
+        }
+    }
+
+    if mode == AdvMode::GattOnly {
+        handle.active_mode = "gatt_only".to_string();
+        handle.name_frame_active = false;
+        return Ok((handle, sender_id));
+    }
 
     let adv_mgr = match tokio::time::timeout(
         DBUS_TIMEOUT,
@@ -652,54 +840,169 @@ pub async fn start_mta_advertiser(
         }
     };
 
-    let adv_obj_path = match ObjectPath::try_from(ADV_PATH) {
-        Ok(p) => p,
-        Err(e) => {
-            handle.stop().await;
-            return Err(NearbyError::Unavailable(e.to_string()));
+    let secondary_channel = if mode == AdvMode::Legacy {
+        None
+    } else {
+        match tokio::time::timeout(
+            DBUS_TIMEOUT,
+            adv_mgr.get_property::<Vec<String>>("SupportedSecondaryChannels"),
+        )
+        .await
+        {
+            Ok(Ok(supported)) => select_secondary_channel(&supported),
+            Ok(Err(e)) if mode == AdvMode::Extended => {
+                handle.stop().await;
+                return Err(NearbyError::Unavailable(format!(
+                    "query SupportedSecondaryChannels failed: {e}"
+                )));
+            }
+            Err(_) if mode == AdvMode::Extended => {
+                handle.stop().await;
+                return Err(NearbyError::Timeout(
+                    "query SupportedSecondaryChannels timed out".into(),
+                ));
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "query SupportedSecondaryChannels failed; falling back to legacy");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "query SupportedSecondaryChannels timed out; falling back to legacy"
+                );
+                None
+            }
         }
     };
-    let empty_adv_opts: HashMap<String, Value<'_>> = HashMap::new();
-    match tokio::time::timeout(
-        DBUS_TIMEOUT,
-        adv_mgr.call::<_, _, ()>("RegisterAdvertisement", &(adv_obj_path, empty_adv_opts)),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            handle.adv_registered = true;
-        }
-        Ok(Err(e)) => {
+
+    let mut try_legacy = mode == AdvMode::Legacy;
+    if mode != AdvMode::Legacy {
+        if let Some(channel) = secondary_channel {
+            let ext_obj_path = match ObjectPath::try_from(ADV_EXT_PATH) {
+                Ok(p) => p,
+                Err(e) => {
+                    handle.stop().await;
+                    return Err(NearbyError::Unavailable(e.to_string()));
+                }
+            };
+            let ext_adv = MtaExtendedAdvertisement {
+                service_uuids: vec![UUID_MTA_V1_ADV.to_string()],
+                sd_01ff: sd_01ff.clone(),
+                sd_ffff,
+                secondary_channel: channel.clone(),
+                duration_secs: bounded_duration,
+            };
+            if let Err(e) = server.at(ADV_EXT_PATH, ext_adv).await {
+                handle.stop().await;
+                return Err(NearbyError::Unavailable(format!(
+                    "export extended LEAdvertisement1 failed: {e}"
+                )));
+            }
+            handle.adv_extended = true;
+            let opts: HashMap<String, Value<'_>> = HashMap::new();
+            match tokio::time::timeout(
+                DBUS_TIMEOUT,
+                adv_mgr.call::<_, _, ()>("RegisterAdvertisement", &(ext_obj_path.clone(), opts)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    handle.adv_registered = true;
+                    handle.active_mode = format!("extended_{}", channel.to_ascii_lowercase());
+                    handle.name_frame_active = true;
+                }
+                Ok(Err(e)) if mode == AdvMode::Auto => {
+                    tracing::warn!(error = %e, "extended BLE advertisement rejected; falling back to legacy 0x3331+0x01ff");
+                    let _ = server
+                        .remove::<MtaExtendedAdvertisement, _>(ADV_EXT_PATH)
+                        .await;
+                    handle.adv_extended = false;
+                    try_legacy = true;
+                }
+                Ok(Err(e)) => {
+                    handle.stop().await;
+                    return Err(NearbyError::Unavailable(format!(
+                        "RegisterAdvertisement (extended) failed: {e}"
+                    )));
+                }
+                Err(_) if mode == AdvMode::Auto => {
+                    tracing::warn!(
+                        "extended BLE advertisement timed out; attempting best-effort cleanup and falling back to legacy"
+                    );
+                    let _ = tokio::time::timeout(
+                        DBUS_TIMEOUT,
+                        adv_mgr.call::<_, _, ()>("UnregisterAdvertisement", &(ext_obj_path,)),
+                    )
+                    .await;
+                    let _ = server
+                        .remove::<MtaExtendedAdvertisement, _>(ADV_EXT_PATH)
+                        .await;
+                    handle.adv_extended = false;
+                    try_legacy = true;
+                }
+                Err(_) => {
+                    handle.stop().await;
+                    return Err(NearbyError::Timeout(
+                        "RegisterAdvertisement (extended) timed out".into(),
+                    ));
+                }
+            }
+        } else if mode == AdvMode::Extended {
             handle.stop().await;
-            return Err(NearbyError::Unavailable(format!(
-                "RegisterAdvertisement failed: {e}"
-            )));
-        }
-        Err(_) => {
-            handle.stop().await;
-            return Err(NearbyError::Timeout(
-                "RegisterAdvertisement timed out".into(),
+            return Err(NearbyError::Unavailable(
+                "adapter does not report 1M/2M SupportedSecondaryChannels".into(),
             ));
+        } else {
+            tracing::warn!(
+                "adapter lacks BLE 5 SecondaryChannel support; falling back to legacy 0x3331+0x01ff"
+            );
+            try_legacy = true;
         }
     }
 
-    // Companion advertisement carrying the 27-byte `0xffff` UTF-8 device name (optional).
-    if let Ok(name_obj_path) = ObjectPath::try_from(ADV_NAME_PATH) {
-        let name_opts: HashMap<String, Value<'_>> = HashMap::new();
+    if try_legacy {
+        let adv_obj_path = match ObjectPath::try_from(ADV_PATH) {
+            Ok(p) => p,
+            Err(e) => {
+                handle.stop().await;
+                return Err(NearbyError::Unavailable(e.to_string()));
+            }
+        };
+        let adv = MtaAdvertisement {
+            service_uuids: vec![UUID_MTA_V1_ADV.to_string()],
+            sd_01ff,
+            duration_secs: bounded_duration,
+        };
+        if let Err(e) = server.at(ADV_PATH, adv).await {
+            handle.stop().await;
+            return Err(NearbyError::Unavailable(format!(
+                "export LEAdvertisement1 failed: {e}"
+            )));
+        }
+        handle.adv_extended = false;
+        let opts: HashMap<String, Value<'_>> = HashMap::new();
         match tokio::time::timeout(
             DBUS_TIMEOUT,
-            adv_mgr.call::<_, _, ()>("RegisterAdvertisement", &(name_obj_path, name_opts)),
+            adv_mgr.call::<_, _, ()>("RegisterAdvertisement", &(adv_obj_path, opts)),
         )
         .await
         {
             Ok(Ok(())) => {
-                handle.adv_name_registered = true;
+                handle.adv_registered = true;
+                handle.active_mode = "legacy_no_name".to_string();
+                handle.name_frame_active = false;
             }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "companion 0xffff name advertisement unavailable; keeping primary 0x3331+0x01ff active");
+                handle.stop().await;
+                return Err(NearbyError::Unavailable(format!(
+                    "RegisterAdvertisement failed: {e}"
+                )));
             }
             Err(_) => {
-                tracing::warn!("companion 0xffff name advertisement timed out");
+                handle.stop().await;
+                return Err(NearbyError::Timeout(
+                    "RegisterAdvertisement timed out".into(),
+                ));
             }
         }
     }
@@ -724,6 +1027,96 @@ mod tests {
         let decoded = decode_sd_ffff_name(&sd_zh);
         assert!(decoded.is_some());
         assert!(decoded.as_deref().is_some_and(|s| s.starts_with("我的")));
+        let adv_bytes = encode_legacy_adv_data([0xab, 0xcd]);
+        assert_eq!(adv_bytes.len(), 31);
+        assert_eq!(
+            encode_hex(&adv_bytes),
+            "0201061107896745238100008000100000313300000916ff01abcd00000000"
+        );
+        let scan_rsp = encode_legacy_scan_rsp([0xab, 0xcd], "LinuxToolKit");
+        assert_eq!(scan_rsp.len(), 31);
+        assert_eq!(
+            encode_hex(&scan_rsp),
+            "1e16ffff0000000000000000abcd4c696e7578546f6f6c4b69740000000001"
+        );
+    }
+
+    #[test]
+    fn selects_preferred_secondary_channel() {
+        assert_eq!(
+            select_secondary_channel(&["Coded".into(), "2M".into(), "1M".into()]).as_deref(),
+            Some("1M")
+        );
+        assert_eq!(
+            select_secondary_channel(&["Coded".into(), "2M".into()]).as_deref(),
+            Some("2M")
+        );
+        assert_eq!(select_secondary_channel(&["Coded".into()]), None);
+        assert_eq!(select_secondary_channel(&[]), None);
+    }
+
+    #[test]
+    fn dbus_advertisement_introspection_matches_bluez_casing() {
+        use zbus::object_server::Interface;
+        let adv = MtaAdvertisement {
+            service_uuids: vec![UUID_MTA_V1_ADV.to_string()],
+            sd_01ff: encode_sd_01ff([0x12, 0x34]),
+            duration_secs: 60,
+        };
+        let mut xml = String::new();
+        adv.introspect_to_writer(&mut xml, 0);
+        for expected in [
+            "name=\"Type\"",
+            "name=\"ServiceUUIDs\"",
+            "name=\"ServiceData\"",
+            "name=\"Discoverable\"",
+            "name=\"Duration\"",
+        ] {
+            assert!(xml.contains(expected), "missing {expected} in:\n{xml}");
+        }
+        assert!(!xml.contains("ServiceUuids"), "wrong casing in:\n{xml}");
+        let sd = adv.service_data();
+        assert_eq!(
+            sd.get(UUID_MTA_SD_01FF)
+                .map(|v| v.value_signature().to_string())
+                .as_deref(),
+            Some("ay")
+        );
+
+        let ext = MtaExtendedAdvertisement {
+            service_uuids: vec![UUID_MTA_V1_ADV.to_string()],
+            sd_01ff: encode_sd_01ff([0x12, 0x34]),
+            sd_ffff: encode_sd_ffff([0x12, 0x34], "LinuxToolKit"),
+            secondary_channel: "1M".to_string(),
+            duration_secs: 60,
+        };
+        let mut ext_xml = String::new();
+        ext.introspect_to_writer(&mut ext_xml, 0);
+        for expected in [
+            "name=\"Type\"",
+            "name=\"ServiceUUIDs\"",
+            "name=\"ServiceData\"",
+            "name=\"Discoverable\"",
+            "name=\"SecondaryChannel\"",
+            "name=\"Duration\"",
+        ] {
+            assert!(
+                ext_xml.contains(expected),
+                "missing {expected} in:\n{ext_xml}"
+            );
+        }
+        assert!(
+            !ext_xml.contains("ServiceUuids"),
+            "wrong casing in:\n{ext_xml}"
+        );
+        let ext_sd = ext.service_data();
+        assert_eq!(
+            ext_sd
+                .get(UUID_MTA_SD_FFFF)
+                .map(|v| v.value_signature().to_string())
+                .as_deref(),
+            Some("ay")
+        );
     }
 
     #[test]
