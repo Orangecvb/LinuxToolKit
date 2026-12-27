@@ -115,7 +115,7 @@ pub(super) async fn run(options: Studio) -> Result<()> {
         output::check_encoder(destination.format, filter.is_some())?;
     }
     if let Some(preview) = &preview {
-        preview_frame(&options.input, options.at, filter, preview).await?;
+        preview_frame(&options.input, options.at, filter, preview, &plan).await?;
         eprintln!("Preview frame saved to {}", preview.path.display());
     }
     if let Some(destination) = &destination {
@@ -473,6 +473,7 @@ async fn preview_frame(
     at: f64,
     filter: Option<&str>,
     destination: &PreviewDestination,
+    plan: &Plan,
 ) -> Result<()> {
     let input = input.canonicalize()?;
     let stage = tempfile::NamedTempFile::new_in(&destination.parent)?;
@@ -518,8 +519,26 @@ async fn preview_frame(
         )
         .into());
     }
-    crate::raster::load(stage.path())?;
+    verify_png(stage.path(), plan.width, plan.height)?;
     destination.publish(stage.path())
+}
+
+fn verify_png(path: &Path, width: u32, height: u32) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)?;
+    if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return Err("FFmpeg did not produce a PNG preview".into());
+    }
+    let actual_width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let actual_height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    if (actual_width, actual_height) != (width, height) {
+        return Err(format!(
+            "preview is {actual_width}x{actual_height}, expected {width}x{height}"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn digest(path: &Path) -> Result<[u8; 32]> {
@@ -649,7 +668,7 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
-    fn waveless_sample(dir: &Path) -> Result<PathBuf> {
+    fn testsrc_sample(dir: &Path) -> Result<PathBuf> {
         let path = dir.join("sample.mkv");
         let status = std::process::Command::new("ffmpeg")
             .args([
@@ -681,7 +700,7 @@ mod tests {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
-        let source = waveless_sample(dir.path())?;
+        let source = testsrc_sample(dir.path())?;
         let before = digest(&source)?;
         let dimensions = probe_video(&source)?;
         assert_eq!(dimensions, (320, 180));
@@ -708,6 +727,7 @@ mod tests {
             0.3,
             filter,
             &PreviewDestination::new(&with_keys_png)?,
+            &plan,
         )
         .await?;
         preview_frame(
@@ -715,19 +735,30 @@ mod tests {
             0.3,
             Some(&plain),
             &PreviewDestination::new(&plain_png)?,
+            &plan,
         )
         .await?;
-        preview_frame(&source, 0.9, filter, &PreviewDestination::new(&late_png)?).await?;
+        preview_frame(
+            &source,
+            0.9,
+            filter,
+            &PreviewDestination::new(&late_png)?,
+            &plan,
+        )
+        .await?;
         preview_frame(
             &source,
             0.9,
             Some(&plain),
             &PreviewDestination::new(&late_plain_png)?,
+            &plan,
         )
         .await?;
         let with_keys = crate::raster::load(&with_keys_png)?;
         let plain_image = crate::raster::load(&plain_png)?;
         assert_eq!((with_keys.width(), with_keys.height()), (100, 50));
+        assert!(verify_png(&with_keys_png, 100, 50).is_ok());
+        assert!(verify_png(&with_keys_png, 640, 360).is_err());
         assert_ne!(with_keys.as_raw(), plain_image.as_raw());
         let late = crate::raster::load(&late_png)?;
         let late_plain = crate::raster::load(&late_plain_png)?;
