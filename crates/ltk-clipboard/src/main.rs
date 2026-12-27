@@ -424,7 +424,7 @@ fn print_shortcuts() -> Result<(), String> {
         "panel_next_command": "ltk-clipboard panel --next",
         "panel_private_command": "ltk-clipboard panel --private-mode",
         "direct_paste": "unavailable_on_gnome_wayland_without_consented_portal; copy_plus_manual_paste_fallback",
-        "note": "配置全局快捷键时可将桌面自定义快捷键绑定到 ltk-clipboard panel --toggle；面板内支持方向键/Enter/Delete 等操作。"
+        "note": "配置全局快捷键时可绑定 ltk-clipboard panel --toggle/--previous/--next/--private-mode；面板内支持方向键/Enter/Delete/F2/P/E/L 等操作。"
     });
     println!(
         "{}",
