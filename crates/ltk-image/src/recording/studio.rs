@@ -180,6 +180,10 @@ impl Plan {
             }
             None => source,
         };
+        if height.is_some_and(|height| height % 2 != 0) || width.is_some_and(|width| width % 2 != 0)
+        {
+            return Err("--height and --width must be even numbers of pixels".into());
+        }
         let (width, height) = match (width, height) {
             (None, None) => natural,
             (Some(width), None) => (width, proportional(natural.1, width, natural.0)),
@@ -399,10 +403,18 @@ impl Recovery {
     }
 
     fn failures(&self) -> u32 {
-        fs::read_to_string(&self.state)
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(0)
+        let mut text = String::new();
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&self.state)
+        else {
+            return 0;
+        };
+        if file.take(16).read_to_string(&mut text).is_err() {
+            return 0;
+        }
+        text.trim().parse().unwrap_or(0)
     }
 
     fn ensure_closed(&self) -> Result<()> {
@@ -433,6 +445,7 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)?;
     file.write_all(contents)
 }
@@ -590,6 +603,8 @@ mod tests {
         );
         assert!(Plan::compute((640, 360), Some("600,0,100,10".parse()?), None, None).is_err());
         assert!(Plan::compute((640, 360), None, Some(1), None).is_err());
+        assert!(Plan::compute((640, 360), None, Some(101), None).is_err());
+        assert!(Plan::compute((640, 360), None, None, Some(321)).is_err());
         assert!(Plan::compute((640, 360), None, Some(4320), Some(7680)).is_err());
         assert!(Plan::compute((640, 360), None, Some(4000), Some(4000)).is_err());
         Ok(())

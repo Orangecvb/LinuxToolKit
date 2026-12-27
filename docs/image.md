@@ -75,10 +75,10 @@ target/debug/ltk-image recording studio window.mkv --width 640 --preview frame.p
 target/debug/ltk-image recording studio window.mkv --keys keys.jsonl --preview frame.png --at 2.0 -o edited.webp
 ```
 
-- `--crop x,y,宽,高` 先裁剪；`--height` 或 `--width` 指定一边后另一边按宽高比自动计算并取偶数，例如 640×360 指定 `--height 100` 得到 150×100。输出每边 2–8192 像素且总像素不超过 16M。
+- `--crop x,y,宽,高` 先裁剪；`--height` 或 `--width` 指定一边（须为偶数）后，另一边按宽高比自动计算并取偶数，例如 640×360 指定 `--height 100` 得到 150×100。输出每边 2–8192 像素且总像素不超过 16M。
 - `--preview` 与 `--at 秒` 用与导出一致的滤镜链渲染单帧 PNG，至少指定 `--output` 或 `--preview` 之一。
 - 按键展示默认关闭，录屏与演播室都不采集键盘。启用时用 `--keys` 提供本地 JSONL 轨道，每行 `{"t":秒,"label":"Ctrl+C","duration":秒,"sensitive":false}`；`duration` 省略为 1 秒（允许 0.05–10），`label` 限 1–24 个 ASCII 字母、数字、空格或 `+ - _ = / .`，`--font` 指向受信任的本地字体。`"sensitive": true` 的事件被跳过且不参与叠加。
-- 导出格式同录制：MP4 与带滤镜的 MKV 将视频重编码为 H.264 并保留音频，无滤镜的 MKV 直接重封装，GIF 和 WebP 只含画面。输出 0600 且拒绝覆盖已有路径。
+- 导出格式同录制：MP4 与带滤镜的 MKV 将视频重编码为 H.264 并保留音频，无滤镜的 MKV 直接重封装，GIF 和 WebP 只含画面。H.264 输出会把奇数边长补齐为偶数；GIF 与 WebP 按 15 fps 导出，编码器可能合并相同的帧，时长不变。输出 0600 且拒绝覆盖已有路径。
 - 导出前后校验源录制的 SHA-256，不一致时失败且不发布。`.ltk-recording-*` 私有暂存目录中的恢复文件受熔断保护：同一文件连续 3 次导出失败后后续尝试直接拒绝；检查后删除该目录中的 `.recovery-state` 可重试，成功导出会清除状态。
 
 ## 预览

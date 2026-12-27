@@ -44,7 +44,7 @@ impl Format {
             ),
             Self::Mkv => {
                 extend(&mut args, &["-map", "0:a:0?"]);
-                if let Some(chain) = chain("") {
+                if let Some(chain) = chain("pad=ceil(iw/2)*2:ceil(ih/2)*2") {
                     extend(&mut args, &["-vf"]);
                     args.push(chain);
                 }
