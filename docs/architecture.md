@@ -114,7 +114,7 @@ Rust CLI 通过会话 D-Bus 查询 `org.gnome.Shell` 的当前拥有者，再向
 
 布局保存到 `$XDG_CONFIG_HOME/linuxtoolkit/desktop.json`。该文件支持图标大小 `icon_size`、左右间距 `spacing`、折叠区列数 `columns` 和逐项 `alias`、主题图标名 `icon`、符号图标颜色 `color`（`#RRGGBB`）。逐项 `actions` 可为 `click`、`double_click`、`long_press`、`middle_click`、`scroll` 配置 `activate`、`secondary_activate`、`menu`、`context_menu` 或 `ignore`。省略 `actions` 时使用原宿主的点击和滚动行为。使用 `ltk-daemon desktop config` 查看当前配置与默认值。在服务停止时编辑配置，重启后应用。
 
-托盘中的 “Nearby sharing” 显示原生互传可用性与可见性，提供设备、确认请求和传输状态入口。未连接互传后端时，相关操作显示为不可用。
+托盘中的 “Nearby sharing” 显示原生互传可用性与可见性，提供设备、确认请求和传输状态入口。未连接互传后端时，相关操作显示为不可用。 已启用通知时，Nautilus 的可选入口为「右键 → 脚本 → Send via LinuxToolKit Nearby」，或者通过 CLI 暂存本地普通文件；随后点通知的「选择设备 / Choose device」打开该托盘设备选择页，再独立确认发送。通知仅引导，不自动打开、扫描或发送。也可手动进入 “Nearby sharing”；旧通知在选择变化、锁屏、扩展停用或传输状态变化时失效。设备仍需用户明确选择并独立确认发送。目录暂不支持。
 
 ## GNOME 手势与输入映射
 

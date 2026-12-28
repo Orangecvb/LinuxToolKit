@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -130,6 +131,7 @@ export class TrayLayer {
         this._connections.push([Main.sessionMode, Main.sessionMode.connect('updated', () => {
             if (!unlocked()) {
                 this._stopNearbyTimer();
+                this._dismissNearbySelectionNotice();
                 this._nearbyDialog?.close();
                 this._finishDrag();
                 for (const record of this._records.values())
@@ -237,9 +239,7 @@ export class TrayLayer {
                 this._requests.delete(oldId);
         }
         const batch = status.batch;
-        if (unlocked && status.notifications && batch && this._nearbyBatch !== batch.id)
-            Main.notify('LinuxToolKit nearby sharing', 'Files selected. Open Nearby sharing to choose a phone.');
-        this._nearbyBatch = batch?.id;
+        this._updateNearbySelectionNotice(status);
         if (unlocked && status.notifications && status.result && !this._nearbyResult)
             Main.notify('LinuxToolKit nearby sharing', status.result.message);
         this._nearbyResult = status.result;
@@ -451,12 +451,73 @@ export class TrayLayer {
         }
     }
 
+    _dismissNearbySelectionNotice() {
+        if (this._nearbySelectionOpen) {
+            GLib.Source.remove(this._nearbySelectionOpen);
+            this._nearbySelectionOpen = 0;
+        }
+        const notification = this._nearbySelectionNotice;
+        this._nearbySelectionNotice = null;
+        notification?.destroy();
+    }
+
+    _updateNearbySelectionNotice(status) {
+        const batch = status.batch;
+        const id = batch?.id;
+        const changed = this._nearbyBatch !== id;
+        const ready = Boolean(id && status.available && !status.phase && status.notifications);
+        this._nearbyBatch = id;
+        this._nearbySelectionReady = ready;
+
+        if (changed || !ready || !unlocked())
+            this._dismissNearbySelectionNotice();
+
+        // StageNearbySend can originate from the file manager, CLI or a replayed
+        // snapshot after reconnect. Never open a menu or scan on receipt alone.
+        if (!changed || !ready || !this._alive || !unlocked())
+            return;
+
+        const source = MessageTray.getSystemSource();
+        const notification = new MessageTray.Notification({
+            source,
+            title: 'LinuxToolKit 互传发送 / Nearby sharing',
+            body: '已暂存文件；选择设备后再确认发送。 / Files selected. Choose a device to review the transfer.',
+            privacyScope: MessageTray.PrivacyScope.USER,
+            // Keep the action in the notification center until the selection
+            // changes or the user dismisses it; the banner need not be visible.
+            isTransient: false,
+        });
+        this._nearbySelectionNotice = notification;
+        notification.connect('destroy', () => {
+            if (this._nearbySelectionNotice === notification)
+                this._nearbySelectionNotice = null;
+        });
+        notification.addAction('选择设备 / Choose device', () => {
+            if (!this._alive || !unlocked() || this._nearbyBatch !== id ||
+                !this._nearbySelectionReady || this._nearbySelectionNotice !== notification)
+                return;
+
+            // Let GNOME dismiss the notification before the menu takes focus.
+            // A stale, replaced or locked selection cannot open it later.
+            if (!this._nearbySelectionOpen) {
+                this._nearbySelectionOpen = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this._nearbySelectionOpen = 0;
+                    if (this._alive && unlocked() && this._nearbyBatch === id &&
+                        this._nearbySelectionReady) {
+                        this._button.menu.open();
+                        this._nearby.menu.open();
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
+        source.addNotification(notification);
+    }
+
     _updateOutbound(status, serialized) {
         const unlocked = !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
         const batch = status.batch;
-        if (unlocked && status.notifications && batch && this._nearbyBatch !== batch.id)
-            Main.notify('LinuxToolKit nearby sharing', 'Files selected. Open Nearby sharing to choose a phone.');
-        this._nearbyBatch = batch?.id;
+        this._updateNearbySelectionNotice(status);
         if (unlocked && status.notifications && status.result && !this._nearbyResult)
             Main.notify('LinuxToolKit nearby sharing', status.result.message);
         this._nearbyResult = status.result;
@@ -1010,6 +1071,7 @@ export class TrayLayer {
 
     destroy() {
         this._alive = false;
+        this._dismissNearbySelectionNotice();
         this._stopNearbyTimer();
         this._nearbyDialog?.close();
         if (this._update)
