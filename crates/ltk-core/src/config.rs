@@ -18,6 +18,12 @@ pub const MAX_NEARBY_DEVICE_NAME_CHARS: usize = 64;
 /// Maximum visibility duration in seconds for nearby discovery (1 hour).
 pub const MAX_VISIBILITY_TIMEOUT_SECS: u64 = 3_600;
 
+/// Maximum number of font families allowed in family-scoped width configuration.
+pub const MAX_WIDTH_FAMILIES: usize = 32;
+
+/// Maximum length (in Unicode characters) of a single font family name in width configuration.
+pub const MAX_WIDTH_FAMILY_CHARS: usize = 128;
+
 /// Root configuration document stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -41,7 +47,7 @@ pub struct AppConfig {
     /// Native cross-vendor MTA nearby sharing settings (C004 `P8-T01-R03`).
     #[serde(default)]
     pub nearby: NearbyConfig,
-    /// System font selection and advanced font settings (C006 `P8-T01-R02`/`P8-T01-R03`).
+    /// System font selection and advanced font settings (C006 `P8-T01-R04`/`P8-T01-R05`).
     #[serde(default)]
     pub fonts: FontsConfig,
     /// Unified global shortcut bindings (`action_id -> accelerator`).
@@ -240,17 +246,59 @@ pub struct NearbyConfig {
     pub desktop_keep_network: bool,
 }
 
-/// System font management settings (C006 `P8-T01-R02`/`P8-T01-R03`).
+/// Scope of the managed Fontconfig horizontal width matrix rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontsWidthScope {
+    /// Apply horizontal matrix scaling globally to all Fontconfig-matched fonts (including monospace).
+    #[default]
+    Global,
+    /// Apply horizontal matrix scaling only to the configured font families.
+    Families,
+}
+
+/// Normalizes and validates a list of font family names for family-scoped width rules.
+pub fn normalize_width_families(families: &[String]) -> Result<Vec<String>> {
+    if families.len() > MAX_WIDTH_FAMILIES {
+        return Err(CoreError::ConfigParse(format!(
+            "fonts.width_families supports at most {MAX_WIDTH_FAMILIES} families"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(families.len());
+    let mut seen = HashSet::new();
+    for raw in families {
+        let name = raw.trim();
+        if name.is_empty()
+            || name.chars().count() > MAX_WIDTH_FAMILY_CHARS
+            || name.chars().any(char::is_control)
+        {
+            return Err(CoreError::ConfigParse(format!(
+                "invalid font family name in fonts.width_families: '{name}'"
+            )));
+        }
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            normalized.push(name.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+/// System font management settings (C006 `P8-T01-R04`/`P8-T01-R05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontsConfig {
     /// Whether user-initiated font writes (GNOME settings/import/advanced config) are enabled.
     #[serde(default)]
     pub enabled: bool,
-    /// Fontconfig global glyph matrix X-scale percentage (`100` = disabled). Applies to all
-    /// Fontconfig-matched fonts (including monospace); the selected system monospace font itself
-    /// is not modified.
+    /// Fontconfig glyph matrix X-scale percentage (`100` = disabled).
     #[serde(default = "default_fonts_width_percent")]
     pub width_percent: u8,
+    /// Scope for horizontal width scaling (`global` for legacy compatibility, `families` recommended).
+    #[serde(default)]
+    pub width_scope: FontsWidthScope,
+    /// Target font family names when `width_scope == FontsWidthScope::Families`.
+    #[serde(default)]
+    pub width_families: Vec<String>,
     /// GTK CSS letter spacing in tenths of a pixel (`0` = disabled, max 40 = 4.0px).
     #[serde(default)]
     pub letter_spacing_tenths_px: u16,
@@ -265,6 +313,8 @@ impl Default for FontsConfig {
         Self {
             enabled: false,
             width_percent: 100,
+            width_scope: FontsWidthScope::Global,
+            width_families: Vec::new(),
             letter_spacing_tenths_px: 0,
         }
     }
@@ -421,6 +471,15 @@ impl AppConfig {
         if !(50..=100).contains(&self.fonts.width_percent) {
             return Err(CoreError::ConfigParse(
                 "fonts.width_percent must be 50..=100".into(),
+            ));
+        }
+        let normalized_families = normalize_width_families(&self.fonts.width_families)?;
+        if self.fonts.width_percent < 100
+            && self.fonts.width_scope == FontsWidthScope::Families
+            && normalized_families.is_empty()
+        {
+            return Err(CoreError::ConfigParse(
+                "fonts.width_families must not be empty when width_scope is 'families' and width_percent < 100".into(),
             ));
         }
         if self.fonts.letter_spacing_tenths_px > 40 {
@@ -1105,5 +1164,54 @@ shortcut_private = "<Super>l"
         let mut cfg = AppConfig::default();
         cfg.clipboard.shortcut_private = String::new();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn fonts_width_scope_backwards_compat_and_validation() {
+        let path = temp_config_path("fonts-width-scope");
+        if let Some(parent) = path.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+        }
+        // Legacy config without width_scope or width_families must deserialize cleanly.
+        let legacy = r#"
+schema_version = 3
+[fonts]
+enabled = true
+width_percent = 90
+letter_spacing_tenths_px = 5
+"#;
+        assert!(std::fs::write(&path, legacy).is_ok());
+        let report = match ConfigStore::new(&path).load() {
+            Ok(r) => r,
+            Err(e) => panic!("load legacy fonts config: {e}"),
+        };
+        assert_eq!(report.config.fonts.width_percent, 90);
+        assert_eq!(report.config.fonts.width_scope, FontsWidthScope::Global);
+        assert!(report.config.fonts.width_families.is_empty());
+
+        // Family-scoped config with width_percent < 100 requires at least one valid family.
+        let mut cfg = AppConfig::default();
+        cfg.fonts.enabled = true;
+        cfg.fonts.width_percent = 90;
+        cfg.fonts.width_scope = FontsWidthScope::Families;
+        assert!(cfg.validate().is_err());
+
+        cfg.fonts.width_families = vec!["Microsoft YaHei".into()];
+        assert!(cfg.validate().is_ok());
+
+        cfg.fonts.width_families = vec!["   ".into()];
+        assert!(cfg.validate().is_err());
+
+        cfg.fonts.width_families = vec!["Bad\nFamily".into()];
+        assert!(cfg.validate().is_err());
+
+        // Disabled (100%) allows empty families even with families scope.
+        cfg.fonts.width_percent = 100;
+        cfg.fonts.width_families = Vec::new();
+        assert!(cfg.validate().is_ok());
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

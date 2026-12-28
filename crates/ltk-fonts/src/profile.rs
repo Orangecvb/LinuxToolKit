@@ -2,11 +2,22 @@
 use crate::import::RemoveResult;
 use crate::{
     combined_status, refresh_fontconfig_cache, xdg_config_home, AdvancedStatus, FontError,
-    FontStore, FontconfigWidthManager, GtkCssManager, GtkCssStatus, ImportResult, ImportedFont,
-    Result, WidthStatus, MAX_LETTER_SPACING_TENTHS, MIN_WIDTH_PERCENT,
+    FontStore, FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus, ImportResult,
+    ImportedFont, Result, WidthStatus, MAX_LETTER_SPACING_TENTHS, MIN_WIDTH_PERCENT,
 };
 use ltk_core::{config::FontsConfig, AppPaths, ConfigStore, SingleInstanceLock};
 use std::path::{Path, PathBuf};
+
+/// Requested Fontconfig horizontal width configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidthRequest {
+    /// Horizontal scale percentage (`50..=100`; `100` removes the managed file).
+    pub percent: u8,
+    /// Scope of the managed rule (`global` or `families`).
+    pub scope: FontsWidthScope,
+    /// Target font family names when `scope == FontsWidthScope::Families`.
+    pub families: Vec<String>,
+}
 
 /// Font operations for a resolved installation or portable profile.
 pub struct FontProfile<'a> {
@@ -100,18 +111,50 @@ impl<'a> FontProfile<'a> {
         width: Option<u8>,
         baseline: Option<&AdvancedStatus>,
     ) -> Result<AdvancedUpdate> {
+        let width_req = width.map(|percent| WidthRequest {
+            percent,
+            scope: FontsWidthScope::Global,
+            families: Vec::new(),
+        });
+        self.apply_advanced_scoped(spacing, width_req.as_ref(), baseline)
+    }
+
+    /// Applies managed letter spacing and/or scoped horizontal width scaling with rollback.
+    pub fn apply_advanced_scoped(
+        &self,
+        spacing: Option<u16>,
+        width: Option<&WidthRequest>,
+        baseline: Option<&AdvancedStatus>,
+    ) -> Result<AdvancedUpdate> {
         if spacing.is_none() && width.is_none() {
             return Err(FontError::Invalid(
                 "no advanced font changes requested".into(),
             ));
         }
         if spacing.is_some_and(|n| n > MAX_LETTER_SPACING_TENTHS)
-            || width.is_some_and(|n| !(MIN_WIDTH_PERCENT..=100).contains(&n))
+            || width.is_some_and(|w| !(MIN_WIDTH_PERCENT..=100).contains(&w.percent))
         {
             return Err(FontError::Invalid(
                 "advanced font values are out of range".into(),
             ));
         }
+        let normalized_families = if let Some(req) = width {
+            if req.percent < 100 && req.scope == FontsWidthScope::Families {
+                let list = ltk_core::config::normalize_width_families(&req.families)
+                    .map_err(|e| FontError::Invalid(e.to_string()))?;
+                if list.is_empty() {
+                    return Err(FontError::Invalid(
+                        "at least one font family is required for family-scoped width scaling"
+                            .into(),
+                    ));
+                }
+                list
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let _lock = SingleInstanceLock::acquire(self.paths.runtime_dir.join("font-advanced.lock"))
             .map_err(io_error)?;
         let mut config = self.config.load().map_err(io_error)?.config;
@@ -127,7 +170,7 @@ impl<'a> FontProfile<'a> {
             None => (None, false),
         };
         let old_width = width.map(|_| fontconfig.status()).transpose()?;
-        let is_reset_gtk = spacing == Some(0) && matches!(width, None | Some(100));
+        let is_reset_gtk = spacing == Some(0) && width.is_none_or(|w| w.percent == 100);
         if gtk_structural_conflict
             || old_gtk.as_ref().is_some_and(|s| {
                 (!is_reset_gtk && s.conflict)
@@ -137,7 +180,11 @@ impl<'a> FontProfile<'a> {
             })
             || old_width.as_ref().is_some_and(|s| {
                 s.conflict
-                    || baseline.is_some_and(|b| b.fontconfig.width_percent != s.width_percent)
+                    || baseline.is_some_and(|b| {
+                        b.fontconfig.width_percent != s.width_percent
+                            || b.fontconfig.scope != s.scope
+                            || b.fontconfig.families != s.families
+                    })
             })
         {
             return Err(FontError::Conflict(
@@ -152,9 +199,20 @@ impl<'a> FontProfile<'a> {
                 gtk_written = Some(gtk.apply_letter_spacing(n)?);
                 config.fonts.letter_spacing_tenths_px = n;
             }
-            if let Some(n) = width {
-                width_written = Some(fontconfig.apply(n)?);
-                config.fonts.width_percent = n;
+            if let Some(req) = width {
+                width_written =
+                    Some(fontconfig.apply_scoped(req.percent, req.scope, &normalized_families)?);
+                config.fonts.width_percent = req.percent;
+                config.fonts.width_scope = if req.percent < 100 {
+                    req.scope
+                } else {
+                    FontsWidthScope::Global
+                };
+                config.fonts.width_families = if req.percent < 100 {
+                    normalized_families.clone()
+                } else {
+                    Vec::new()
+                };
             }
             self.config.save(&config).map_err(io_error)
         })();
@@ -163,7 +221,11 @@ impl<'a> FontProfile<'a> {
             if let (Some(written), Some(original)) = (&width_written, old_width) {
                 match fontconfig.status() {
                     Ok(current) if current == *written => {
-                        if let Err(err) = fontconfig.apply(original.width_percent) {
+                        if let Err(err) = fontconfig.apply_scoped(
+                            original.width_percent,
+                            original.scope,
+                            &original.families,
+                        ) {
                             rollback_errors.push(err.to_string());
                         }
                     }
@@ -265,6 +327,72 @@ mod tests {
             profile.apply_advanced(Some(0), Some(100), None),
             Err(FontError::Conflict(_))
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn family_scoped_width_persists_and_checks_baseline_drift() {
+        let root = std::env::temp_dir().join(format!(
+            "ltk-fonts-scope-{}-{}",
+            std::process::id(),
+            ltk_core::random_hex_id().unwrap_or_else(|_| "0".into())
+        ));
+        let mut paths = AppPaths::from_root(&root);
+        paths.portable = true;
+        let config_path = paths.config_file();
+        let store = ConfigStore::new(&config_path);
+        let mut cfg = ltk_core::AppConfig::default();
+        cfg.fonts.enabled = true;
+        assert!(store.save(&cfg).is_ok());
+
+        let profile = FontProfile::new(&paths, &config_path);
+        let baseline = match profile.advanced_status() {
+            Ok(s) => s,
+            Err(e) => panic!("status: {e}"),
+        };
+        let req = WidthRequest {
+            percent: 90,
+            scope: FontsWidthScope::Families,
+            families: vec!["Microsoft YaHei".into()],
+        };
+        assert!(profile
+            .apply_advanced_scoped(None, Some(&req), Some(&baseline))
+            .is_ok());
+        let saved = match profile.settings() {
+            Ok(s) => s,
+            Err(e) => panic!("settings: {e}"),
+        };
+        assert_eq!(saved.width_percent, 90);
+        assert_eq!(saved.width_scope, FontsWidthScope::Families);
+        assert_eq!(saved.width_families, vec!["Microsoft YaHei".to_string()]);
+
+        // Stale baseline must be rejected.
+        let global_req = WidthRequest {
+            percent: 90,
+            scope: FontsWidthScope::Global,
+            families: Vec::new(),
+        };
+        assert!(matches!(
+            profile.apply_advanced_scoped(None, Some(&global_req), Some(&baseline)),
+            Err(FontError::Conflict(_))
+        ));
+
+        // Resetting clears the file and reverts config scope to default.
+        let reset_req = WidthRequest {
+            percent: 100,
+            scope: FontsWidthScope::Global,
+            families: Vec::new(),
+        };
+        assert!(profile
+            .apply_advanced_scoped(None, Some(&reset_req), None)
+            .is_ok());
+        let after = match profile.settings() {
+            Ok(s) => s,
+            Err(e) => panic!("settings after reset: {e}"),
+        };
+        assert_eq!(after.width_percent, 100);
+        assert!(after.width_families.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

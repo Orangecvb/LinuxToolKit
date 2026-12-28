@@ -530,7 +530,10 @@ pub(crate) async fn send_files_keep_network(
         &session_id,
     )
     .await?;
-    if request.remember_auth && !group.polkit_rule_current {
+    let has_delegated_caller = std::env::var_os("PKEXEC_UID").is_some()
+        || std::env::var_os("SUDO_UID").is_some()
+        || !effective_uid_is_root();
+    if request.remember_auth && !group.polkit_rule_current && has_delegated_caller {
         // The helper ran (after an explicit pkexec prompt) but the per-user rule is missing or
         // stale (e.g. removed by an administrator or an interrupted upgrade). Repair it once so
         // the remembered preference becomes passwordless again.

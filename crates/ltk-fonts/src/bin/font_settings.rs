@@ -9,9 +9,10 @@ use ltk_fonts::{
         GnomeFontSlot, GnomeFontUndo, ANTIALIASING_VALUES, HINTING_VALUES, RGBA_ORDER_VALUES,
     },
     gnome_watch::GnomeFontWatch,
-    profile::FontProfile,
-    read_settings, AdvancedStatus, FontCatalog, FontFace, FontSelection, GnomeFontSettings,
-    GnomeSettingsPatch, ImportedFont, FONTS_MODULE_ID, PREVIEW_TEXT_EN, PREVIEW_TEXT_ZH,
+    profile::{FontProfile, WidthRequest},
+    read_settings, AdvancedStatus, FontCatalog, FontFace, FontSelection, FontsWidthScope,
+    GnomeFontSettings, GnomeSettingsPatch, ImportedFont, FONTS_MODULE_ID, PREVIEW_TEXT_EN,
+    PREVIEW_TEXT_ZH,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -126,7 +127,7 @@ enum Response {
 
 struct AdvancedEdit {
     spacing: Option<u16>,
-    width: Option<u8>,
+    width: Option<WidthRequest>,
     baseline: AdvancedStatus,
 }
 
@@ -285,12 +286,13 @@ fn settings_worker(
                 Response::LocalWrite(result)
             }
             Request::Advanced(edit) => {
+                let has_width = edit.width.is_some();
                 let result = profile
-                    .apply_advanced(edit.spacing, edit.width, Some(&edit.baseline))
+                    .apply_advanced_scoped(edit.spacing, edit.width.as_ref(), Some(&edit.baseline))
                     .map(|updated| {
                         if paths.portable {
                             "已保存到便携目录。".into()
-                        } else if edit.width.is_some() && !updated.cache_refreshed {
+                        } else if has_width && !updated.cache_refreshed {
                             if let Some(err) = &updated.cache_error {
                                 format!(
                                     "已保存高级设置。字体缓存未刷新（{err}），可能需要重启应用。"
@@ -625,23 +627,91 @@ fn attach_editor(ui: &FontSettings, state: &Rc<RefCell<Editor>>, tx: &SyncSender
     });
 }
 
-fn advanced_values(ui: &FontSettings) -> (u16, u8) {
+fn parse_width_families_input(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn scope_to_index(scope: FontsWidthScope) -> i32 {
+    match scope {
+        FontsWidthScope::Families => 0,
+        FontsWidthScope::Global => 1,
+    }
+}
+
+fn index_to_scope(index: i32) -> FontsWidthScope {
+    if index == 1 {
+        FontsWidthScope::Global
+    } else {
+        FontsWidthScope::Families
+    }
+}
+
+fn advanced_values(ui: &FontSettings) -> (u16, u8, FontsWidthScope, Vec<String>) {
+    let scope = index_to_scope(ui.get_width_scope());
+    let families = if scope == FontsWidthScope::Families {
+        parse_width_families_input(ui.get_width_families().as_str())
+    } else {
+        Vec::new()
+    };
     (
         (ui.get_spacing() * 10.).round() as u16,
         ui.get_width_percent().round() as u8,
+        scope,
+        families,
     )
+}
+
+fn width_dirty(ui: &FontSettings, advanced: &AdvancedStatus) -> bool {
+    let (_, width, scope, families) = advanced_values(ui);
+    if width != advanced.fontconfig.width_percent {
+        return true;
+    }
+    if width < 100 {
+        let normalized = ltk_fonts::normalize_width_families(&families).unwrap_or(families);
+        return scope != advanced.fontconfig.scope || normalized != advanced.fontconfig.families;
+    }
+    false
 }
 
 fn save_advanced(ui: &FontSettings, requests: &SyncSender<Request>, editor: &Editor, reset: bool) {
     let Some(baseline) = &editor.advanced else {
         return;
     };
-    let (spacing, width) = if reset { (0, 100) } else { advanced_values(ui) };
+    let (spacing, width, scope, families) = if reset {
+        (0, 100, FontsWidthScope::Global, Vec::new())
+    } else {
+        advanced_values(ui)
+    };
     let spacing = (spacing != baseline.gtk.letter_spacing_tenths_px
         || baseline.gtk.gtk4_legacy_selector)
         .then_some(spacing);
-    let width = (width != baseline.fontconfig.width_percent).then_some(width);
-    if spacing.is_none() && width.is_none() {
+    let width_changed = if reset {
+        baseline.fontconfig.width_percent != 100 || baseline.fontconfig.config_present
+    } else {
+        width != baseline.fontconfig.width_percent
+            || (width < 100
+                && (scope != baseline.fontconfig.scope || families != baseline.fontconfig.families))
+    };
+    if !reset && width_changed && width < 100 && scope == FontsWidthScope::Families {
+        if families.is_empty() {
+            ui.set_status("请至少填写一个字体家族名称，或改用“全局字体”模式。".into());
+            return;
+        }
+        if let Err(err) = ltk_fonts::normalize_width_families(&families) {
+            ui.set_status(err.to_string().into());
+            return;
+        }
+    }
+    let width_req = width_changed.then_some(WidthRequest {
+        percent: width,
+        scope,
+        families,
+    });
+    if spacing.is_none() && width_req.is_none() {
         ui.set_spacing(baseline.gtk.letter_spacing_tenths_px as f32 / 10.);
         ui.set_width_percent(baseline.fontconfig.width_percent as f32);
         return;
@@ -651,7 +721,7 @@ fn save_advanced(ui: &FontSettings, requests: &SyncSender<Request>, editor: &Edi
         requests,
         Request::Advanced(Box::new(AdvancedEdit {
             spacing,
-            width,
+            width: width_req,
             baseline: baseline.clone(),
         })),
     );
@@ -757,6 +827,22 @@ fn update_state(
             });
             ui.set_spacing(status.gtk.letter_spacing_tenths_px as f32 / 10.);
             ui.set_width_percent(status.fontconfig.width_percent as f32);
+            let display_scope = if status.fontconfig.config_present {
+                status.fontconfig.scope
+            } else {
+                FontsWidthScope::Families
+            };
+            ui.set_width_scope(scope_to_index(display_scope));
+            ui.set_width_families(status.fontconfig.families.join(", ").into());
+            ui.set_external_matrix_warning(if status.fontconfig.external_matrix_rules.is_empty() {
+                "".into()
+            } else {
+                format!(
+                    "检测到外部字宽规则（{}）：本工具不会修改或删除这些文件；若文件名排序在 50-linuxtoolkit-width.conf 之后，可能覆盖本工具字宽设置。",
+                    status.fontconfig.external_matrix_rules.join(", ")
+                )
+                .into()
+            });
             editor.advanced = Some(*status);
         }
         Response::Imported(Err(error)) => {
@@ -872,13 +958,11 @@ fn run(portable: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
             }
             ui.set_preview_ratio(ui.get_width_percent() / 100.);
             if let Some(advanced) = &editor.advanced {
+                let (spacing, _, _, _) = advanced_values(&ui);
                 ui.set_advanced_dirty(
                     advanced.gtk.gtk4_legacy_selector
-                        || advanced_values(&ui)
-                            != (
-                                advanced.gtk.letter_spacing_tenths_px,
-                                advanced.fontconfig.width_percent,
-                            ),
+                        || spacing != advanced.gtk.letter_spacing_tenths_px
+                        || width_dirty(&ui, advanced),
                 );
             }
             if let Ok(size) = ui.get_size_text().parse::<f32>() {

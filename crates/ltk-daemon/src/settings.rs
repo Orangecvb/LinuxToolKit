@@ -192,6 +192,12 @@ pub(crate) enum FontsCommand {
         /// Horizontal glyph scale percentage.
         #[arg(long)]
         percent: u8,
+        /// Target scope: `families` (recommended) or `global` (affects monospace).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Font family name to scale (repeatable; implies `--scope families`).
+        #[arg(long)]
+        family: Vec<String>,
     },
     /// Prints managed GTK CSS and Fontconfig width status plus recorded config values.
     AdvancedStatus,
@@ -723,6 +729,7 @@ fn dispatch_fonts(
                 serde_json::to_string_pretty(&serde_json::json!({
                     "removed": result.removed,
                     "cache_refreshed": result.cache_refreshed,
+                    "cache_error": result.cache_error,
                 }))
                 .map_err(|e| e.to_string())?
             );
@@ -753,11 +760,53 @@ fn dispatch_fonts(
             );
             Ok(())
         }
-        FontsCommand::Width { percent } => {
+        FontsCommand::Width {
+            percent,
+            scope,
+            family,
+        } => {
+            let parsed_scope = match scope.as_deref() {
+                None => {
+                    if family.is_empty() {
+                        ltk_fonts::FontsWidthScope::Global
+                    } else {
+                        ltk_fonts::FontsWidthScope::Families
+                    }
+                }
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "global" => {
+                        if !family.is_empty() {
+                            return Err("--family cannot be combined with --scope global".into());
+                        }
+                        ltk_fonts::FontsWidthScope::Global
+                    }
+                    "families" | "family" => ltk_fonts::FontsWidthScope::Families,
+                    "non-monospace" | "non_monospace" => {
+                        return Err("non-monospace width scope is intentionally unsupported because fonts such as Noto Sans Mono omit Fontconfig spacing=100; use --scope families instead".into());
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid width scope '{other}' (expected families|global)"
+                        ));
+                    }
+                },
+            };
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
+            let req = ltk_fonts::WidthRequest {
+                percent,
+                scope: parsed_scope,
+                families: family,
+            };
             let update = FontProfile::new(&paths, &cfg_path)
-                .apply_advanced(None, Some(percent), None)
+                .apply_advanced_scoped(None, Some(&req), None)
                 .map_err(|e| e.to_string())?;
+            let note = if percent == 100 {
+                "Managed Fontconfig horizontal width rule removed (100% default); restart running apps to apply."
+            } else if parsed_scope == ltk_fonts::FontsWidthScope::Families {
+                "Family-scoped Fontconfig matrix X scaling affects only the listed families (monospace fonts stay untouched); restart running apps to apply."
+            } else {
+                "Global Fontconfig matrix X scaling applies to all Fontconfig fonts including monospace; prefer --scope families. Restart running apps to apply."
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -766,7 +815,7 @@ fn dispatch_fonts(
                     "cache_refreshed": update.cache_refreshed,
                     "cache_error": update.cache_error,
                     "restart_required": true,
-                    "note": "Fontconfig matrix X scaling verified on GTK3 and GTK4/Pango; restart running apps to apply. Applies to all Fontconfig fonts including monospace.",
+                    "note": note,
                 }))
                 .map_err(|e| e.to_string())?
             );
@@ -782,6 +831,8 @@ fn dispatch_fonts(
                 serde_json::to_string_pretty(&serde_json::json!({
                     "enabled": cfg.enabled,
                     "config_width_percent": cfg.width_percent,
+                    "config_width_scope": cfg.width_scope,
+                    "config_width_families": cfg.width_families,
                     "config_letter_spacing_tenths_px": cfg.letter_spacing_tenths_px,
                     "managed": status,
                 }))

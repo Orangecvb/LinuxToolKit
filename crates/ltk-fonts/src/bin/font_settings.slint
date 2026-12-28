@@ -29,9 +29,9 @@ export component PreviewSample inherits Window {
 export component FontSettings inherits Window {
     title: "LinuxToolKit · 字体设置";
     preferred-width: 760px;
-    preferred-height: 760px;
+    preferred-height: 820px;
     min-width: 680px;
-    min-height: 730px;
+    min-height: 790px;
     background: Palette.background;
     in-out property <int> slot;
     in-out property <string> query;
@@ -49,6 +49,9 @@ export component FontSettings inherits Window {
     in-out property <int> hinting;
     in-out property <int> rgba-order;
     in-out property <float> width-percent: 100;
+    in-out property <int> width-scope: 0;
+    in-out property <string> width-families;
+    in property <string> external-matrix-warning;
     in-out property <float> spacing;
     in property <bool> advanced-ready;
     in property <bool> advanced-dirty;
@@ -200,11 +203,39 @@ export component FontSettings inherits Window {
             Button { text: "80%"; enabled: !root.busy; clicked => { root.width-percent = 80; } }
             Rectangle { horizontal-stretch: 1; }
         }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "压缩范围"; color: Palette.foreground; vertical-alignment: center; }
+            ComboBox {
+                width: 190px;
+                enabled: !root.busy;
+                model: ["指定字体家族（推荐）", "全局字体（含等宽）"];
+                current-index <=> root.width-scope;
+            }
+            if root.width-scope == 0: LineEdit {
+                enabled: !root.busy;
+                text <=> root.width-families;
+                placeholder-text: "字体家族（逗号分隔，如 Microsoft YaHei）";
+            }
+            if root.width-scope == 0: Button {
+                text: "填入当前";
+                enabled: !root.busy && root.family != "";
+                clicked => { root.width-families = root.family; }
+            }
+        }
         Text {
-            text: "全局字宽同样影响等宽字体（如终端），保存后部分应用需重启。";
+            text: root.width-scope == 0
+                ? "仅对所列字体家族应用横向压缩，不影响终端及代码编辑器等宽字体。因部分等宽字体（如 Noto Sans Mono）缺少 spacing=100 属性，不提供无法可靠识别的“非等宽字体”模式。"
+                : "全局字宽同样影响等宽字体（如终端），建议改用“指定字体家族”模式；保存后部分应用需重启。";
             color: Palette.foreground;
             font-size: 11px;
             opacity: 0.8;
+            wrap: word-wrap;
+        }
+        if root.external-matrix-warning != "": Text {
+            text: root.external-matrix-warning;
+            color: #b45309;
+            font-size: 11px;
             wrap: word-wrap;
         }
         HorizontalLayout {

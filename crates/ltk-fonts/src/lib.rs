@@ -1,4 +1,4 @@
-//! LinuxToolKit system font management (`C006 P8-T01-R02`/`P8-T01-R03`/`P8-T02-R10`).
+//! LinuxToolKit system font management (`C006 P8-T01-R04`/`P8-T01-R05`/`P8-T02-R10`).
 //!
 //! Pure Rust core with read-only probes and explicit user-initiated writes:
 //! - Fontconfig catalog scan including TTC/OTC faces and English/Chinese family search
@@ -21,9 +21,11 @@ pub mod module;
 pub mod profile;
 
 pub use advanced::{
-    combined_status, refresh_fontconfig_cache, reset_advanced, xdg_config_home, AdvancedStatus,
-    FontconfigWidthManager, GtkCssManager, GtkCssStatus, WidthStatus, FONTCONFIG_WIDTH_FILE,
-    GTK_BLOCK_END, GTK_BLOCK_START, MAX_LETTER_SPACING_TENTHS, MIN_WIDTH_PERCENT,
+    combined_status, detect_external_matrix_rules, normalize_width_families,
+    refresh_fontconfig_cache, reset_advanced, xdg_config_home, AdvancedStatus,
+    FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus, WidthStatus,
+    FONTCONFIG_WIDTH_FILE, GTK_BLOCK_END, GTK_BLOCK_START, MAX_LETTER_SPACING_TENTHS,
+    MAX_WIDTH_FAMILIES, MAX_WIDTH_FAMILY_CHARS, MIN_WIDTH_PERCENT,
 };
 pub use capabilities::{
     gsettings_keys_complete, probe_capabilities, BackendSupport, FontCapabilities,
@@ -40,6 +42,7 @@ pub use import::{
     MAX_IMPORTED_FONTS,
 };
 pub use module::{FontsModule, FONTS_MODULE_ID};
+pub use profile::{FontProfile, WidthRequest};
 
 /// Sample text used for Chinese/English preview in the settings UI/CLI.
 pub const PREVIEW_TEXT_EN: &str = "The quick brown fox jumps over 13 lazy dogs.";

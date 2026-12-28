@@ -881,6 +881,7 @@ fn remove_group_interface(ifname: &str, socket: &Path) -> Result<(), String> {
     validate_root_socket(socket)?;
     let pid = std::process::id();
     let ctl_path = Path::new(RUN_DIR).join(format!("sock-{pid}.ctl"));
+    let _guard = SocketFiles(vec![ctl_path.clone()]);
     let control = bind_control_socket(&ctl_path, socket)?;
     let reply = wpa_command(&control, &format!("P2P_GROUP_REMOVE {ifname}"))?;
     if reply != "OK" && interface_exists(ifname) {
@@ -897,7 +898,6 @@ fn remove_group_interface(ifname: &str, socket: &Path) -> Result<(), String> {
             "interface {ifname} is still present after P2P_GROUP_REMOVE"
         ));
     }
-    let _ = fs::remove_file(&ctl_path);
     Ok(())
 }
 
@@ -927,7 +927,17 @@ fn recover_command(require_clean: bool) -> Result<(), String> {
         println!("{}", serde_json::json!({"event": "active_session"}));
         return Ok(());
     };
-    let uid = if require_clean { 0 } else { caller_uid()? };
+    let uid = if require_clean {
+        if std::env::var_os("PKEXEC_UID").is_some() || std::env::var_os("SUDO_UID").is_some() {
+            return Err(
+                "recover --require-clean is restricted to direct root maintenance (e.g. package removal)"
+                    .into(),
+            );
+        }
+        0
+    } else {
+        caller_uid()?
+    };
     let journal = Journal::load()?;
     if let Some(ref j) = journal {
         if j.boot_id == current_boot_id()? && process_alive(j.pid, j.start_time) {
@@ -974,7 +984,57 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
             }
         }
     };
-    let mut go = match GoSession::start(frequency_mhz, &mut journal) {
+    // Register signal streams before any side effects so SIGINT/SIGTERM during startup never
+    // triggers default process termination and leaves D-Bus policy / P2P resources behind.
+    let mut interrupt =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut startup_cancelled = false;
+    let mut go = match tokio::task::spawn_blocking(move || {
+        let mut j = journal;
+        let res = GoSession::start(frequency_mhz, &mut j);
+        (j, res)
+    })
+    .await
+    {
+        Ok((j, go_res)) => {
+            journal = j;
+            go_res
+        }
+        Err(join_err) => {
+            return Err(format!("group startup task failed: {join_err}"));
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = recv_signal(&mut interrupt) => { startup_cancelled = true; }
+        _ = recv_signal(&mut terminate) => { startup_cancelled = true; }
+        () = std::future::ready(()) => {}
+    }
+    let mut go = match if startup_cancelled {
+        let stop_err = go.as_mut().ok().and_then(|g| g.stop(&mut journal).err());
+        let policy_err = policy.remove(&mut journal).err();
+        if stop_err.is_none()
+            && policy_err.is_none()
+            && journal.ifname.is_none()
+            && journal.phase != "group_requested"
+        {
+            let _ = Journal::remove_file();
+        } else {
+            let _ = journal.save();
+        }
+        let mut parts = vec!["keep-network cancelled during startup".to_string()];
+        if let Some(e) = stop_err {
+            parts.push(e);
+        }
+        if let Some(e) = policy_err {
+            parts.push(e);
+        }
+        return Err(parts.join("; "));
+    } else {
+        go
+    } {
         Ok(go) => go,
         Err(start_err) => {
             let policy_err = policy.remove(&mut journal).err();
@@ -991,7 +1051,7 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
     };
     let announced = go.announce(&mut journal);
     let run_result = if announced.is_ok() {
-        wait_for_stop_request(&mut go).await
+        wait_for_stop_request(&mut go, &mut interrupt, &mut terminate).await
     } else {
         Ok(())
     };
@@ -1025,12 +1085,13 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
 
 /// Blocks until the parent closes stdin (daemon finished, crashed, or was killed) or a
 /// termination signal arrives, while monitoring the DHCP server for unexpected exit.
-async fn wait_for_stop_request(go: &mut GoSession) -> Result<(), String> {
+async fn wait_for_stop_request(
+    go: &mut GoSession,
+    interrupt: &mut Option<tokio::signal::unix::Signal>,
+    terminate: &mut Option<tokio::signal::unix::Signal>,
+) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
-    use tokio::signal::unix::{signal, SignalKind};
 
-    let mut interrupt = signal(SignalKind::interrupt()).ok();
-    let mut terminate = signal(SignalKind::terminate()).ok();
     let mut stdin = tokio::io::stdin();
     let mut buf = [0_u8; 256];
     loop {
@@ -1040,8 +1101,8 @@ async fn wait_for_stop_request(go: &mut GoSession) -> Result<(), String> {
                 Ok(0) | Err(_) => return Ok(()),
                 Ok(_) => {}
             },
-            _ = recv_signal(&mut interrupt) => return Ok(()),
-            _ = recv_signal(&mut terminate) => return Ok(()),
+            _ = recv_signal(interrupt) => return Ok(()),
+            _ = recv_signal(terminate) => return Ok(()),
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
     }

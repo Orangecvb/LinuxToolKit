@@ -32,6 +32,8 @@
 | `crates/ltk-ui` | UI 壳抽象与可选 `desktop-gui`（`slint` + `ksni`）桌面后端 |
 | `crates/ltk-automation` | 纯 Rust DAG 工作流引擎、可选 Lua 子集沙箱与时区感知待办系统 |
 | `crates/ltk-nearby` | 跨品牌 MTA（vivo/OPPO/OnePlus/realme/Xiaomi/Honor 等）协议核心、能力探测、事务性网络回滚与有界流式传输 |
+| `crates/ltk-nearby-helper` | 不断网 Wi-Fi Direct 受限 root 助手（`ltk-nearby-helper`）与需管理员认证的授权管理工具（`ltk-nearby-admin`） |
+| `crates/ltk-fonts` | Fontconfig 扫描、GNOME GSettings 读写/订阅、用户字体导入/卸载、GTK CSS 字距与 Fontconfig 横向压缩（含可选 `ltk-font-settings` Slint 设置窗口） |
 | `crates/ltk-worker` | 隔离按需工作进程 |
 | `crates/ltk-daemon` | 守护进程与 CLI 控制入口 |
 | `scripts/measure_baseline.py` | 构建空间监测（对齐 C001 10/15/20 GiB）、RSS/PSS/CPU 采样与基准数据集生成脚本 |

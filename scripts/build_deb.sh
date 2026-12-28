@@ -119,7 +119,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
+Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, wpasupplicant, dbus, polkitd, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
 Recommends: gsettings-desktop-schemas, zenity
 Suggests: tesseract-ocr, tesseract-ocr-chi-sim, tesseract-ocr-eng, ffmpeg, wl-clipboard | xclip | xsel
 Description: Pure-Rust native Linux efficiency toolkit
@@ -137,6 +137,9 @@ if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable --now ltk-nearby-recover.timer >/dev/null 2>&1 || true
   systemctl start --no-block ltk-nearby-recover.service >/dev/null 2>&1 || true
+elif [ "$1" = "abort-remove" ] && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now ltk-nearby-recover.timer >/dev/null 2>&1 || true
 fi
 if [ "$1" = "configure" ] && command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
@@ -163,7 +166,12 @@ if [ "$1" = "remove" ]; then
     systemctl stop ltk-nearby-recover.service >/dev/null 2>&1 || true
   fi
   if [ -x /usr/bin/ltk-nearby-admin ]; then
-    /usr/bin/ltk-nearby-admin remove-polkit-rule --all >/dev/null 2>&1 || true
+    if ! /usr/bin/ltk-nearby-admin remove-polkit-rule --all >/dev/null; then
+      echo "LinuxToolKit: warning: failed to remove one or more managed polkit rules under /etc/polkit-1/rules.d" >&2
+    fi
+  fi
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x ltk-daemon >/dev/null 2>&1; then
+    echo "LinuxToolKit: note: running user ltk-daemon process(es) detected; stop them with 'systemctl --user stop ltk-desktop.service' if no longer needed." >&2
   fi
 fi
 exit 0
@@ -174,15 +182,29 @@ cat > "${STAGE}/DEBIAN/postrm" <<'POSTRM'
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   POLICY="/etc/dbus-1/system.d/zz-ltk-nearby-keepnet.conf"
-  if [ -f "$POLICY" ] && [ ! -L "$POLICY" ] &&
-     grep -q 'send_destination="fi.w1.wpa_supplicant1"' "$POLICY" 2>/dev/null &&
-     grep -q 'send_member="RemoveInterface"' "$POLICY" 2>/dev/null; then
+  LEGACY_POLICY_SHA256="26000a600bc68eed40e51ccf826b3caed16c8ffd5611ab9aa810154b00ad2212"
+  POLICY_OWNED=0
+  if [ -f "$POLICY" ] && [ ! -L "$POLICY" ]; then
+    if grep -q 'Managed by LinuxToolKit ltk-nearby-helper keep-network session' "$POLICY" 2>/dev/null &&
+       grep -q 'send_destination="fi.w1.wpa_supplicant1"' "$POLICY" 2>/dev/null &&
+       grep -q 'send_interface="fi.w1.wpa_supplicant1"' "$POLICY" 2>/dev/null &&
+       grep -q 'send_member="RemoveInterface"' "$POLICY" 2>/dev/null; then
+      POLICY_OWNED=1
+    elif command -v sha256sum >/dev/null 2>&1 &&
+         [ "$(sha256sum "$POLICY" | awk '{print $1}')" = "$LEGACY_POLICY_SHA256" ]; then
+      POLICY_OWNED=1
+    fi
+  fi
+  if [ "$POLICY_OWNED" = "1" ]; then
     rm -- "$POLICY" || true
     if [ -d /run/systemd/system ]; then
       systemctl reload dbus >/dev/null 2>&1 || true
     fi
   fi
   rmdir /run/ltk-nearby-helper 2>/dev/null || true
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
 fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if command -v update-desktop-database >/dev/null 2>&1; then

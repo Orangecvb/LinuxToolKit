@@ -6,6 +6,9 @@
 
 use crate::error::{FontError, Result};
 use crate::import::write_atomic;
+pub use ltk_core::config::{
+    normalize_width_families, FontsWidthScope, MAX_WIDTH_FAMILIES, MAX_WIDTH_FAMILY_CHARS,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -42,15 +45,29 @@ pub struct GtkCssStatus {
     pub conflict: bool,
 }
 
+/// Maximum external Fontconfig files inspected when warning about overlapping `matrix` rules.
+const MAX_EXTERNAL_CONF_FILES: usize = 64;
+/// Maximum bytes read per external Fontconfig file when scanning for `matrix` rules.
+const MAX_EXTERNAL_CONF_BYTES: u64 = 64 * 1024;
+
 /// Status of the managed Fontconfig width configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidthStatus {
     /// Managed horizontal scale percentage (`100` = disabled).
     pub width_percent: u8,
+    /// Scope of the managed Fontconfig matrix rule.
+    #[serde(default)]
+    pub scope: FontsWidthScope,
+    /// Target font families when `scope == FontsWidthScope::Families`.
+    #[serde(default)]
+    pub families: Vec<String>,
     /// Whether the managed Fontconfig file exists.
     pub config_present: bool,
     /// Whether the existing file is foreign/corrupt (not a valid managed config).
     pub conflict: bool,
+    /// Other user Fontconfig files under `conf.d/` that also assign `matrix`.
+    #[serde(default)]
+    pub external_matrix_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,17 +617,39 @@ impl FontconfigWidthManager {
             .join(FONTCONFIG_WIDTH_FILE)
     }
 
-    /// Applies horizontal glyph scaling (`100` removes the managed file).
+    /// Applies global horizontal glyph scaling (`100` removes the managed file).
     ///
-    /// Verified feasible on Ubuntu 24.04 GTK3/Pango: Fontconfig's `matrix` X scale changes
+    /// Verified feasible on Ubuntu 24.04 GTK3/GTK4/Pango: Fontconfig's `matrix` X scale changes
     /// rendered glyph widths without changing font height. Existing applications must be
     /// restarted to pick up the new Fontconfig configuration.
     pub fn apply(&self, percent: u8) -> Result<WidthStatus> {
+        self.apply_scoped(percent, FontsWidthScope::Global, &[])
+    }
+
+    /// Applies scoped horizontal glyph scaling (`global` or explicit `families`; `100` removes).
+    pub fn apply_scoped(
+        &self,
+        percent: u8,
+        scope: FontsWidthScope,
+        families: &[String],
+    ) -> Result<WidthStatus> {
         if !(MIN_WIDTH_PERCENT..=100).contains(&percent) {
             return Err(FontError::Invalid(format!(
                 "width percent {percent} is outside {MIN_WIDTH_PERCENT}..=100"
             )));
         }
+        let normalized_families = if scope == FontsWidthScope::Families && percent < 100 {
+            let list = normalize_width_families(families)
+                .map_err(|e| FontError::Invalid(e.to_string()))?;
+            if list.is_empty() {
+                return Err(FontError::Invalid(
+                    "at least one font family is required for family-scoped width scaling".into(),
+                ));
+            }
+            list
+        } else {
+            Vec::new()
+        };
         let path = self.path();
         ensure_parent_dirs(&path)?;
         let expected = fingerprint(&path)?;
@@ -653,7 +692,7 @@ impl FontconfigWidthManager {
                 write_atomic(&backup, &bytes, 0o600)?;
             }
         }
-        let xml = render_width_config(percent);
+        let xml = render_width_config(percent, scope, &normalized_families);
         write_atomic(&path, xml.as_bytes(), 0o644)?;
         self.status()
     }
@@ -661,7 +700,7 @@ impl FontconfigWidthManager {
     /// Reads the managed width percentage (`100` when no managed file exists).
     pub fn read_width_percent(&self) -> Result<u8> {
         match read_optional_regular(&self.path())? {
-            Some(bytes) => Ok(parse_width_config(&bytes).unwrap_or(100)),
+            Some(bytes) => Ok(parse_width_config(&bytes).map_or(100, |(percent, _, _)| percent)),
             None => Ok(100),
         }
     }
@@ -669,33 +708,96 @@ impl FontconfigWidthManager {
     /// Returns the Fontconfig width portion of the advanced status.
     pub fn status(&self) -> Result<WidthStatus> {
         let mut conflict = false;
+        let mut width_percent = 100;
+        let mut scope = FontsWidthScope::Global;
+        let mut families = Vec::new();
+        let config_present = self.path().exists();
         if let Some(bytes) = read_optional_regular(&self.path())? {
-            if parse_width_config(&bytes).is_none() {
-                conflict = true;
+            match parse_width_config(&bytes) {
+                Some((p, s, f)) => {
+                    width_percent = p;
+                    scope = s;
+                    families = f;
+                }
+                None => conflict = true,
             }
         }
+        let external_matrix_rules = detect_external_matrix_rules(&self.config_home);
         Ok(WidthStatus {
-            width_percent: self.read_width_percent()?,
-            config_present: self.path().exists(),
+            width_percent,
+            scope,
+            families,
+            config_present,
             conflict,
+            external_matrix_rules,
         })
     }
 }
 
-fn render_width_config(percent: u8) -> String {
-    let scale = percent as f64 / 100.0;
-    format!(
-        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<!-- {FONTCONFIG_WIDTH_MARKER} -->\n<fontconfig>\n  <match target=\"font\">\n    <edit name=\"matrix\" mode=\"assign\">\n      <matrix>\n        <double>{scale:.3}</double><double>0</double>\n        <double>0</double><double>1</double>\n      </matrix>\n    </edit>\n  </match>\n</fontconfig>\n"
-    )
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
-fn parse_width_config(content: &[u8]) -> Option<u8> {
-    let text = std::str::from_utf8(content).ok()?;
-    if !text.contains(FONTCONFIG_WIDTH_MARKER) {
-        return None;
+fn xml_unescape(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 1..];
+        let semi = after.find(';')?;
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => return None,
+        }
+        rest = &after[semi + 1..];
     }
-    let idx = text.find("<matrix>")?;
-    let after = &text[idx + "<matrix>".len()..];
+    out.push_str(rest);
+    Some(out)
+}
+
+fn render_width_config(percent: u8, scope: FontsWidthScope, families: &[String]) -> String {
+    let scale = percent as f64 / 100.0;
+    let mut out = format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<!-- {FONTCONFIG_WIDTH_MARKER} -->\n<fontconfig>\n"
+    );
+    match scope {
+        FontsWidthScope::Global => {
+            out.push_str(&format!(
+                "  <match target=\"font\">\n    <edit name=\"matrix\" mode=\"assign\">\n      <matrix>\n        <double>{scale:.3}</double><double>0</double>\n        <double>0</double><double>1</double>\n      </matrix>\n    </edit>\n  </match>\n"
+            ));
+        }
+        FontsWidthScope::Families => {
+            for family in families {
+                let escaped = xml_escape(family);
+                out.push_str(&format!(
+                    "  <match target=\"font\">\n    <test name=\"family\" compare=\"eq\">\n      <string>{escaped}</string>\n    </test>\n    <edit name=\"matrix\" mode=\"assign\">\n      <matrix>\n        <double>{scale:.3}</double><double>0</double>\n        <double>0</double><double>1</double>\n      </matrix>\n    </edit>\n  </match>\n"
+                ));
+            }
+        }
+    }
+    out.push_str("</fontconfig>\n");
+    out
+}
+
+fn parse_matrix_percent(block: &str) -> Option<u8> {
+    let idx = block.find("<matrix>")?;
+    let after = &block[idx + "<matrix>".len()..];
     let end = after.find("</matrix>")?;
     let inner = &after[..end];
     let value_start = inner.find("<double>")? + "<double>".len();
@@ -709,6 +811,148 @@ fn parse_width_config(content: &[u8]) -> Option<u8> {
         return None;
     }
     Some(percent as u8)
+}
+
+fn parse_width_config(content: &[u8]) -> Option<(u8, FontsWidthScope, Vec<String>)> {
+    let text = std::str::from_utf8(content).ok()?;
+    if !text.contains(FONTCONFIG_WIDTH_MARKER) {
+        return None;
+    }
+    let stripped = strip_xml_comments(text);
+    let mut rest = stripped.as_str();
+    let mut percent: Option<u8> = None;
+    let mut families: Vec<String> = Vec::new();
+    let mut match_count = 0usize;
+    let mut has_global = false;
+    while let Some(start) = rest.find("<match") {
+        let after_start = &rest[start..];
+        let end_rel = after_start.find("</match>")?;
+        let block = &after_start[..end_rel + "</match>".len()];
+        if !block.contains("name=\"matrix\"") || !block.contains("mode=\"assign\"") {
+            return None;
+        }
+        let block_percent = parse_matrix_percent(block)?;
+        if let Some(expected) = percent {
+            if expected != block_percent {
+                return None;
+            }
+        } else {
+            percent = Some(block_percent);
+        }
+        let test_count = block.matches("<test").count();
+        if test_count > 1 {
+            return None;
+        }
+        if test_count == 1 {
+            let test_start = block.find("<test")?;
+            let test_end = block[test_start..].find("</test>")? + test_start;
+            let test_block = &block[test_start..test_end];
+            if !test_block.contains("name=\"family\"")
+                || !test_block.contains("compare=\"eq\"")
+                || test_block.matches("<string>").count() != 1
+            {
+                return None;
+            }
+            let s_start = test_block.find("<string>")? + "<string>".len();
+            let s_end = test_block[s_start..].find("</string>")? + s_start;
+            let family = xml_unescape(test_block[s_start..s_end].trim())?;
+            if family.is_empty() || family.chars().count() > MAX_WIDTH_FAMILY_CHARS {
+                return None;
+            }
+            families.push(family);
+        } else {
+            has_global = true;
+        }
+        match_count += 1;
+        rest = &after_start[end_rel + "</match>".len()..];
+    }
+    let percent = percent?;
+    if match_count == 0 {
+        return None;
+    }
+    if has_global && families.is_empty() && match_count == 1 {
+        Some((percent, FontsWidthScope::Global, Vec::new()))
+    } else if !has_global && !families.is_empty() && families.len() == match_count {
+        let normalized = normalize_width_families(&families).ok()?;
+        if normalized.is_empty() {
+            return None;
+        }
+        Some((percent, FontsWidthScope::Families, normalized))
+    } else {
+        None
+    }
+}
+
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Scans `<config_home>/fontconfig/conf.d/*.conf` (read-only, bounded, `O_NOFOLLOW`) for other
+/// user Fontconfig rules that assign a `matrix` transform (such as `99-yahei-width.conf`).
+/// Never modifies or deletes external user files.
+pub fn detect_external_matrix_rules(config_home: &Path) -> Vec<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let conf_dir = config_home.join("fontconfig").join("conf.d");
+    let entries = match fs::read_dir(&conf_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut matches = Vec::new();
+    let mut inspected = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == FONTCONFIG_WIDTH_FILE || !name_str.ends_with(".conf") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > MAX_EXTERNAL_CONF_BYTES
+        {
+            continue;
+        }
+        if inspected >= MAX_EXTERNAL_CONF_FILES {
+            break;
+        }
+        inspected += 1;
+        let mut buf = Vec::new();
+        let read_ok = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .and_then(|f| f.take(MAX_EXTERNAL_CONF_BYTES + 1).read_to_end(&mut buf));
+        if read_ok.is_err() || buf.len() as u64 > MAX_EXTERNAL_CONF_BYTES {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let stripped = strip_xml_comments(text);
+        if stripped.contains("name=\"matrix\"") || stripped.contains("name='matrix'") {
+            matches.push(name_str.to_string());
+        }
+    }
+    matches.sort();
+    matches
 }
 
 /// Resets both managed advanced font mechanisms without touching user content.
@@ -972,6 +1216,68 @@ mod tests {
             assert!(fs::write(width.path(), xml).is_ok());
             assert!(width.status().is_ok_and(|s| s.conflict));
         }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn family_scoped_width_roundtrip_and_xml_escaping() {
+        let home = temp_home("width-family");
+        let manager = FontconfigWidthManager::new(home.clone());
+        let families = vec![
+            "Microsoft YaHei".to_string(),
+            "思源 & 黑体 <测试>".to_string(),
+        ];
+        assert!(manager
+            .apply_scoped(90, FontsWidthScope::Families, &[])
+            .is_err());
+
+        let status = match manager.apply_scoped(88, FontsWidthScope::Families, &families) {
+            Ok(s) => s,
+            Err(e) => panic!("apply scoped width: {e}"),
+        };
+        assert_eq!(status.width_percent, 88);
+        assert_eq!(status.scope, FontsWidthScope::Families);
+        assert_eq!(status.families, families);
+        assert!(!status.conflict);
+        let xml = fs::read_to_string(manager.path()).unwrap_or_default();
+        assert!(xml.contains("<string>Microsoft YaHei</string>"));
+        assert!(xml.contains("<string>思源 &amp; 黑体 &lt;测试&gt;</string>"));
+
+        let read_back = match manager.status() {
+            Ok(s) => s,
+            Err(e) => panic!("status: {e}"),
+        };
+        assert_eq!(read_back.width_percent, 88);
+        assert_eq!(read_back.scope, FontsWidthScope::Families);
+        assert_eq!(read_back.families, families);
+
+        assert!(manager
+            .apply_scoped(100, FontsWidthScope::Families, &[])
+            .is_ok());
+        assert!(!manager.path().exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_external_matrix_rules_without_touching_them() {
+        let home = temp_home("width-external");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+        let yahei = conf_dir.join("99-yahei-width.conf");
+        let yahei_content = "<fontconfig><match><edit name=\"matrix\" mode=\"assign\"><matrix><double>0.9</double></matrix></edit></match></fontconfig>";
+        assert!(fs::write(&yahei, yahei_content).is_ok());
+        // Commented-out matrix rule must not trigger a warning.
+        assert!(fs::write(
+            conf_dir.join("98-commented.conf"),
+            "<fontconfig><!-- name=\"matrix\" --></fontconfig>"
+        )
+        .is_ok());
+        let rules = detect_external_matrix_rules(&home);
+        assert_eq!(rules, vec!["99-yahei-width.conf".to_string()]);
+        assert_eq!(
+            fs::read_to_string(&yahei).unwrap_or_default(),
+            yahei_content
+        );
         let _ = fs::remove_dir_all(&home);
     }
 }

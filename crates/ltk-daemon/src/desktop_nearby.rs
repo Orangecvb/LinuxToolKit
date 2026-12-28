@@ -324,6 +324,7 @@ impl NearbyDesktop {
         let task_progress = progress.clone();
         let controller = self.clone();
         let policy_cancel = cancel.clone();
+        let initial_keep_network = cfg.desktop_keep_network;
         let handle = tokio::spawn(async move {
             let (phase_tx, mut phase_rx) = tokio::sync::watch::channel(1u8);
             let task = async {
@@ -391,7 +392,9 @@ impl NearbyDesktop {
                     }
                     _ = policy_check.tick() => {
                         if !config(&controller.paths.config_file()).is_ok_and(|cfg|
-                            cfg.enabled && desktop_send_allowed(&cfg)
+                            cfg.enabled
+                                && desktop_send_allowed(&cfg)
+                                && cfg.desktop_keep_network == initial_keep_network
                         ) {
                             policy_disabled = true;
                             policy_cancel.cancel();
@@ -500,6 +503,8 @@ fn classify_send_error(
     let lower = err.to_ascii_lowercase();
     if lower.contains("request dismissed")
         || lower.contains("authorization cancelled")
+        || lower.contains("pkexec prompt cancelled")
+        || lower.contains("prompt cancelled")
         || lower.contains("pkexec") && (lower.contains("dismissed") || lower.contains("126"))
         || lower.contains("not authorized")
     {
@@ -627,6 +632,28 @@ pub(crate) async fn queue_nautilus_selection() -> Result<(), String> {
     .map_err(|err| err.to_string());
     if let Err(ref message) = result {
         tracing::warn!("could not stage Nautilus selection: {message}");
+        let summary: String = message
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(180)
+            .collect();
+        if Path::new("/usr/bin/notify-send").is_file() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::process::Command::new("/usr/bin/notify-send")
+                    .args([
+                        "--app-name=LinuxToolKit",
+                        "--icon=dialog-error",
+                        "LinuxToolKit Nearby",
+                        &summary,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
     }
     result
 }
@@ -712,6 +739,14 @@ mod tests {
             classify_send_error("run `ltk-daemon nearby recover`", false, false)
                 .1
                 .contains("recover")
+        );
+        assert_eq!(
+            classify_send_error(
+                "ltk-nearby-helper exited before announcing the Wi-Fi Direct group (was the pkexec prompt cancelled?)",
+                false,
+                false
+            ),
+            ("failed", "Administrator authorization was cancelled.")
         );
     }
 }
