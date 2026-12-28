@@ -219,18 +219,34 @@ export class TrayLayer {
         if (status.phase) {
             const speed = typeof status.speed_bps === 'number' && status.speed_bps > 0
                 ? ` · ${GLib.format_size(status.speed_bps)}/s` : '';
+            const eta = typeof status.eta_secs === 'number' && status.eta_secs > 0
+                ? ` · ETA ${status.eta_secs}s` : '';
+            const radio = status.radio;
+            const bandInfo = radio && radio.frequency_mhz
+                ? ` · ${radio.band ?? (radio.frequency_mhz >= 5000 ? '5 GHz' : '2.4 GHz')} Ch ${radio.channel ?? '?'}${radio.width_mhz ? ` (${radio.width_mhz}MHz)` : ''}`
+                : '';
+            const netKept = radio
+                ? (radio.keep_network ? ' · Wi-Fi kept' : ' · Wi-Fi switched')
+                : '';
             const label = status.phase === 'waiting_for_phone' && status.progress !== null
-                ? `Sending · ${status.progress}%${speed}`
+                ? `Sending · ${status.progress}%${speed}${eta}${bandInfo}${netKept}`
                 : status.phase === 'receiving' && status.progress !== null
-                    ? `Receiving · ${status.progress}%${speed}`
+                    ? `Receiving · ${status.progress}%${speed}${eta}${bandInfo}${netKept}`
                     : status.phase === 'waiting_for_sender'
                         ? 'Waiting for sender phone…'
                         : status.phase === 'awaiting_confirmation'
                             ? 'Confirm incoming transfer…'
                             : status.phase === 'cancelling'
                                 ? 'Cancelling and restoring network…'
-                                : status.phase;
+                                : `${status.phase}${bandInfo}${netKept}`;
             note(label);
+            if (radio && radio.fallback_from_mhz) {
+                note(`Fallback from ${radio.fallback_from_mhz} MHz: ${String(radio.fallback_reason ?? '').slice(0, 80)}`);
+            }
+            if (status.diagnostics) {
+                const d = status.diagnostics;
+                note(`Diag: ${d.role ?? '?'} · STA ${d.sta_frequency_mhz ?? '?'}MHz · P2P ${d.frequency_mhz ?? '?'}MHz · ${d.concurrency_kind ?? '?'} · isolated=${Boolean(d.route_isolated)}`);
+            }
             if (status.phase !== 'cancelling')
                 this._nearby.menu.addAction('Cancel', command('cancel'));
         } else if (status.visible) {
@@ -238,7 +254,7 @@ export class TrayLayer {
         } else if (status.receive_allowed) {
             this._nearby.menu.addAction('Show this device', () => this._confirmNearbyReceiveEnable());
         } else {
-            note('Enable single-NIC Wi-Fi switching in Nearby settings to receive files');
+            note('Enable Nearby sharing in settings to receive files');
         }
         for (const request of requests) {
             const detail = [
@@ -297,7 +313,7 @@ export class TrayLayer {
         dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
             title: 'Make this computer visible?',
             description: 'Wait up to 3 minutes for a nearby phone to send files. ' +
-                'On single-NIC Wi-Fi hardware, receiving will temporarily switch Wi-Fi to the phone’s Wi-Fi Direct group and restore your connection afterwards.',
+                'LinuxToolKit prefers an independent Wi-Fi Direct P2P-client link so your current Wi-Fi stays connected (an administrator prompt may appear if not remembered).',
         }));
         dialog.setButtons([
             {label: 'Cancel', key: Clutter.KEY_Escape, action: () => dialog.close()},

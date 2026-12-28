@@ -21,6 +21,9 @@
 //! Only resources proven to belong to LinuxToolKit (recorded in the journal) are ever removed;
 //! interfaces with unknown ownership are reported as conflicts instead of being deleted by name.
 
+mod client;
+mod nl;
+
 use clap::{Parser, Subcommand};
 use ltk_nearby_helper::{
     polkit_rule_path_for_user, read_bounded, rule_is_current_safe, rule_needs_migration,
@@ -92,12 +95,27 @@ struct Cli {
 enum Commands {
     /// Starts an independent Wi-Fi Direct GO without disturbing the active Wi-Fi connection.
     KeepNetwork {
-        /// Channel frequency in MHz (2.4 GHz channel 6 = 2437 by default).
+        /// Channel frequency in MHz (2.4 GHz ch 1-13 or non-DFS 5 GHz UNII-1/UNII-3).
         #[arg(long, default_value_t = 2437)]
         frequency_mhz: u32,
         /// Optional opaque transfer session id recorded in the transaction journal.
         #[arg(long)]
         session_id: Option<String>,
+        /// Optional wpa_supplicant P2P-device socket filename under /run/wpa_supplicant (multi-NIC).
+        #[arg(long)]
+        p2p_socket: Option<String>,
+        /// Optional channel width hint (`auto`, `20`, `40`, `80`).
+        #[arg(long, default_value = "auto")]
+        channel_width: String,
+    },
+    /// Joins a phone's Wi-Fi Direct GO as an independent P2P-client without disconnecting STA.
+    KeepNetworkClient {
+        /// Optional opaque transfer session id recorded in the transaction journal.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Optional wpa_supplicant P2P-device socket filename under /run/wpa_supplicant (multi-NIC).
+        #[arg(long)]
+        p2p_socket: Option<String>,
     },
     /// Recovers LinuxToolKit-owned stale network resources/criteria left by an interrupted session.
     Recover {
@@ -113,7 +131,13 @@ async fn main() {
         Commands::KeepNetwork {
             frequency_mhz,
             session_id,
-        } => keep_network(frequency_mhz, session_id).await,
+            p2p_socket,
+            channel_width,
+        } => keep_network(frequency_mhz, session_id, p2p_socket, channel_width).await,
+        Commands::KeepNetworkClient {
+            session_id,
+            p2p_socket,
+        } => keep_network_client(session_id, p2p_socket).await,
         Commands::Recover { require_clean } => recover_command(require_clean),
     };
     match outcome {
@@ -137,13 +161,51 @@ fn running_as_root() -> bool {
         .is_some_and(|euid| euid == 0)
 }
 
+const ALLOWED_2G_FREQS_MHZ: &[u32] = &[
+    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+];
+const ALLOWED_5G_NON_DFS_FREQS_MHZ: &[u32] =
+    &[5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825];
+
+pub(crate) fn is_allowed_p2p_freq(frequency_mhz: u32) -> bool {
+    ALLOWED_2G_FREQS_MHZ.contains(&frequency_mhz)
+        || ALLOWED_5G_NON_DFS_FREQS_MHZ.contains(&frequency_mhz)
+}
+
 fn validate_frequency(frequency_mhz: u32) -> Result<(), String> {
-    if matches!(frequency_mhz, 2412..=2472) {
+    if is_allowed_p2p_freq(frequency_mhz) {
         Ok(())
     } else {
         Err(format!(
-            "unsupported keep-network frequency {frequency_mhz} MHz (2.4 GHz channels 1-13 only)"
+            "unsupported keep-network frequency {frequency_mhz} MHz (allowed: 2.4 GHz ch 1-13, or non-DFS 5 GHz ch 36-48 / 149-165)"
         ))
+    }
+}
+
+fn validate_p2p_socket_name(name: &str) -> Result<(), String> {
+    if name.starts_with("p2p-dev-")
+        && name.len() <= 32
+        && !name.contains('/')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(format!("invalid --p2p-socket name: {name:?}"))
+    }
+}
+
+fn validate_channel_width(width: &str) -> Result<&'static str, String> {
+    match width.to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto"),
+        "20" => Ok("20"),
+        "40" => Ok("40"),
+        "80" => Ok("80"),
+        other => Err(format!(
+            "unsupported --channel-width {other:?} (expected auto|20|40|80)"
+        )),
     }
 }
 
@@ -302,6 +364,8 @@ struct Journal {
     dnsmasq_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dnsmasq_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_host_route: Option<String>,
 }
 
 impl Journal {
@@ -331,6 +395,7 @@ impl Journal {
             go_mac: None,
             dnsmasq_pid: None,
             dnsmasq_start_time: None,
+            peer_host_route: None,
         };
         journal.save()?;
         Ok(journal)
@@ -782,18 +847,49 @@ fn recover_stale_resources(requester_uid: u32) -> Result<(), String> {
                             "interface {ifname} exists but its ifindex does not match the recorded LinuxToolKit session; refusing automatic removal"
                         ));
                     }
-                    let socket = journal.p2p_socket.as_deref().ok_or_else(|| {
-                        format!(
-                            "interface {ifname} is recorded without its wpa_supplicant socket; refusing automatic removal"
-                        )
-                    })?;
-                    remove_group_interface(&ifname, Path::new(socket))?;
+                    if let Some(ref peer_cidr) = journal.peer_host_route {
+                        let valid_cidr = peer_cidr
+                            .strip_suffix("/32")
+                            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                            .is_some();
+                        if valid_cidr {
+                            let _ = Command::new(IP_BIN)
+                                .args(["route", "del", peer_cidr, "dev", &ifname])
+                                .env_clear()
+                                .status();
+                        }
+                        journal.peer_host_route = None;
+                        journal.save()?;
+                    }
+                    if ifname.starts_with("ltkp2pc") {
+                        let _ = Command::new("/usr/sbin/dhcpcd")
+                            .args(["-4", "-k", &ifname])
+                            .env_clear()
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        if let Some(idx) = observed {
+                            let _ = nl::delete_iface(idx);
+                        }
+                    } else {
+                        let socket = journal.p2p_socket.as_deref().ok_or_else(|| {
+                            format!(
+                                "interface {ifname} is recorded without its wpa_supplicant socket; refusing automatic removal"
+                            )
+                        })?;
+                        remove_group_interface(&ifname, Path::new(socket))?;
+                    }
                 }
+                journal.peer_host_route = None;
                 journal.ifname = None;
                 journal.ifindex = None;
                 journal.ssid = None;
                 journal.go_mac = None;
                 journal.phase = "group_removed".into();
+                journal.save()?;
+            } else if journal.phase == "client_iface_requested" {
+                journal.phase = "group_aborted".into();
                 journal.save()?;
             } else if journal.phase == "group_requested" {
                 let current = list_p2p_group_ifaces();
@@ -953,8 +1049,17 @@ fn recover_command(require_clean: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<(), String> {
+async fn keep_network(
+    frequency_mhz: u32,
+    session_id: Option<String>,
+    p2p_socket_name: Option<String>,
+    channel_width: String,
+) -> Result<(), String> {
     validate_frequency(frequency_mhz)?;
+    let width_hint = validate_channel_width(&channel_width)?;
+    if let Some(ref name) = p2p_socket_name {
+        validate_p2p_socket_name(name)?;
+    }
     if !running_as_root() {
         return Err("keep-network must run as root (started through pkexec)".into());
     }
@@ -962,6 +1067,7 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
     let _lock = SessionLock::acquire()?;
     let requester_uid = caller_uid()?;
     recover_stale_resources(requester_uid)?;
+    let baseline_default = nl::default_ipv4_route();
     let mut journal = Journal::begin(session_id)?;
 
     let mut policy = match PolicyGuard::install(&mut journal) {
@@ -991,9 +1097,11 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
     let mut terminate =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let mut startup_cancelled = false;
+    let socket_opt = p2p_socket_name.clone();
+    let width_owned = width_hint.to_string();
     let mut go = match tokio::task::spawn_blocking(move || {
         let mut j = journal;
-        let res = GoSession::start(frequency_mhz, &mut j);
+        let res = GoSession::start(frequency_mhz, socket_opt.as_deref(), &width_owned, &mut j);
         (j, res)
     })
     .await
@@ -1049,7 +1157,7 @@ async fn keep_network(frequency_mhz: u32, session_id: Option<String>) -> Result<
             });
         }
     };
-    let announced = go.announce(&mut journal);
+    let announced = go.announce(&mut journal, baseline_default);
     let run_result = if announced.is_ok() {
         wait_for_stop_request(&mut go, &mut interrupt, &mut terminate).await
     } else {
@@ -1185,8 +1293,162 @@ fn valid_mac(mac: &str) -> bool {
             .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Runs `keep-network-client`: joins a phone's Wi-Fi Direct GO as an independent P2P-client.
+async fn keep_network_client(
+    session_id: Option<String>,
+    p2p_socket_name: Option<String>,
+) -> Result<(), String> {
+    if let Some(ref name) = p2p_socket_name {
+        validate_p2p_socket_name(name)?;
+    }
+    if !running_as_root() {
+        return Err("keep-network-client must run as root (started through pkexec)".into());
+    }
+    validate_self_is_trusted_helper()?;
+    let spec = client::ClientJoinSpec::read_from_stdin()?;
+    let _lock = SessionLock::acquire()?;
+    let requester_uid = caller_uid()?;
+    recover_stale_resources(requester_uid)?;
+    let baseline_default = nl::default_ipv4_route();
+    let mut journal = Journal::begin(session_id)?;
+
+    let socket_path = find_wpa_p2p_socket(p2p_socket_name.as_deref())?;
+    let socket_name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("p2p-dev-wlan0");
+    let wiphy = nl::resolve_wiphy_for_p2p_socket(socket_name)?;
+    let ifname = format!("ltkp2pc{}", std::process::id() % 100);
+
+    let mut policy = PolicyGuard::install(&mut journal)?;
+    let mut interrupt =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    journal.p2p_socket = Some(socket_path.to_string_lossy().into_owned());
+    journal.pre_ifaces = list_p2p_group_ifaces();
+    journal.ifname = Some(ifname.clone());
+    journal.phase = "client_iface_requested".into();
+    journal.save()?;
+
+    let journal_cell = std::cell::RefCell::new(&mut journal);
+    let start_fut = client::start_p2p_client(
+        wiphy,
+        &ifname,
+        &spec,
+        |ifindex| {
+            let mut j = journal_cell.borrow_mut();
+            j.ifindex = Some(ifindex);
+            j.phase = "client_iface_created".into();
+            j.save()
+        },
+        |host_cidr| {
+            let mut j = journal_cell.borrow_mut();
+            j.peer_host_route = Some(host_cidr.to_string());
+            j.save()
+        },
+    );
+    let start_res = tokio::select! {
+        biased;
+        _ = recv_signal(&mut interrupt) => Err("keep-network-client cancelled during startup".to_string()),
+        _ = recv_signal(&mut terminate) => Err("keep-network-client cancelled during startup".to_string()),
+        res = start_fut => res,
+    };
+    let mut handle = match start_res {
+        Ok(h) => {
+            journal.phase = "client_connected".into();
+            let _ = journal.save();
+            h
+        }
+        Err(err) => {
+            let _ = policy.remove(&mut journal);
+            if let Some(expected_idx) = journal.ifindex {
+                if interface_exists(&ifname) && read_ifindex(&ifname) == Some(expected_idx) {
+                    let _ = Command::new("/usr/sbin/dhcpcd")
+                        .args(["-4", "-k", &ifname])
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    let _ = nl::delete_iface(expected_idx);
+                }
+            }
+            if !interface_exists(&ifname) {
+                journal.ifname = None;
+                journal.ifindex = None;
+                journal.peer_host_route = None;
+                let _ = Journal::remove_file();
+            } else {
+                let _ = journal.save();
+            }
+            return Err(err);
+        }
+    };
+    drop(spec);
+
+    let after_default = nl::default_ipv4_route();
+    let route_isolated = baseline_default == after_default;
+    let payload = serde_json::json!({
+        "local_ip": handle.local_ip.to_string(),
+        "peer_go_ip": handle.peer_go_ip.to_string(),
+        "group_ifname": handle.ifname,
+        "frequency_mhz": handle.frequency_mhz,
+        "width_mhz": handle.width_mhz,
+        "role": "P2P-client",
+        "subnet_collisions": handle.subnet_collisions,
+        "host_route_added": handle.host_route_added,
+        "route_isolated": route_isolated,
+        "polkit_rule_current": rule_current_for_caller(),
+    });
+    println!("{payload}");
+    let _ = std::io::stdout().flush();
+
+    // Wait for daemon stdin EOF or termination signal.
+    use tokio::io::AsyncReadExt;
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0_u8; 64];
+    loop {
+        tokio::select! {
+            read = stdin.read(&mut buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            },
+            _ = recv_signal(&mut interrupt) => break,
+            _ = recv_signal(&mut terminate) => break,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+
+    // Also include legacy `ltkp2pc*` check in keep_network_client teardown and clean host route.
+    let policy_res = policy.remove(&mut journal);
+    let stop_res = handle.stop().await;
+    if stop_res.is_ok() && policy_res.is_ok() && !interface_exists(&ifname) {
+        journal.peer_host_route = None;
+        let _ = Journal::remove_file();
+        Ok(())
+    } else {
+        let _ = journal.save();
+        let mut errs = Vec::new();
+        if let Err(e) = stop_res {
+            errs.push(e);
+        }
+        if let Err(e) = policy_res {
+            errs.push(e);
+        }
+        Err(errs.join("; "))
+    }
+}
+
 /// Runs wpa_command against a socket after verifying it is a root-owned socket (not a symlink).
-fn find_wpa_p2p_socket() -> Result<PathBuf, String> {
+fn find_wpa_p2p_socket(requested: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(name) = requested {
+        validate_p2p_socket_name(name)?;
+        let candidate = Path::new(WPA_CTRL_DIR).join(name);
+        validate_root_socket(&candidate)?;
+        return Ok(candidate);
+    }
     let entries =
         fs::read_dir(WPA_CTRL_DIR).map_err(|e| format!("cannot list {WPA_CTRL_DIR}: {e}"))?;
     let mut p2p_device: Option<PathBuf> = None;
@@ -1297,9 +1559,14 @@ impl GoSession {
         Ok(())
     }
 
-    fn start(frequency_mhz: u32, journal: &mut Journal) -> Result<Self, String> {
+    fn start(
+        frequency_mhz: u32,
+        p2p_socket_name: Option<&str>,
+        width_hint: &str,
+        journal: &mut Journal,
+    ) -> Result<Self, String> {
         ensure_run_dir()?;
-        let control_socket = find_wpa_p2p_socket()?;
+        let control_socket = find_wpa_p2p_socket(p2p_socket_name)?;
         validate_root_socket(&control_socket)?;
         let pid = std::process::id();
         let ctl_path = Path::new(RUN_DIR).join(format!("sock-{pid}.ctl"));
@@ -1327,7 +1594,12 @@ impl GoSession {
         journal.pre_ifaces = before.clone();
         journal.phase = "group_requested".into();
         journal.save()?;
-        let reply = wpa_command(&control, &format!("P2P_GROUP_ADD freq={frequency_mhz}"))?;
+        let add_cmd = match width_hint {
+            "40" => format!("P2P_GROUP_ADD freq={frequency_mhz} ht40"),
+            "80" => format!("P2P_GROUP_ADD freq={frequency_mhz} vht"),
+            _ => format!("P2P_GROUP_ADD freq={frequency_mhz}"),
+        };
+        let reply = wpa_command(&control, &add_cmd)?;
         if reply != "OK" {
             let conflict = abort_group_request(journal, &before).err();
             return Err(match conflict {
@@ -1397,7 +1669,7 @@ impl GoSession {
             && group.ssid.starts_with("DIRECT-")
             && group.ssid.len() <= 32
             && (8..=63).contains(&group.psk.len())
-            && matches!(group.frequency_mhz, 2412..=2472);
+            && validate_frequency(group.frequency_mhz).is_ok();
         if !credentials_ok && !event_owned {
             let detail = abort_group_request(journal, &before).err();
             return Err(match detail {
@@ -1479,7 +1751,11 @@ impl GoSession {
     }
 
     /// Configures the interface address, starts the DHCP server and prints the JSON handshake line.
-    fn announce(&mut self, journal: &mut Journal) -> Result<(), String> {
+    fn announce(
+        &mut self,
+        journal: &mut Journal,
+        baseline_default: Option<(String, std::net::Ipv4Addr)>,
+    ) -> Result<(), String> {
         run_checked(
             IP_BIN,
             &["addr", "add", GROUP_ADDRESS, "dev", self.ifname.as_str()],
@@ -1525,6 +1801,19 @@ impl GoSession {
             let _ = journal.save();
             return Err(err);
         }
+        let subnet_collisions = nl::detect_subnet_collisions(
+            std::net::Ipv4Addr::new(192, 168, 49, 0),
+            24,
+            Some(&self.ifname),
+        );
+        let radio = nl::query_iface_radio(&self.ifname).ok();
+        let actual_freq = radio
+            .as_ref()
+            .and_then(|r| r.frequency_mhz)
+            .unwrap_or(self.frequency_mhz);
+        let actual_width = radio.as_ref().and_then(|r| r.width_mhz);
+        let after_default = nl::default_ipv4_route();
+        let route_isolated = baseline_default == after_default;
         let payload = serde_json::json!({
             "bind_ip": GROUP_ADDRESS
                 .split('/')
@@ -1533,8 +1822,13 @@ impl GoSession {
             "ssid": self.ssid,
             "psk": self.psk,
             "mac": self.go_mac,
-            "frequency_mhz": self.frequency_mhz,
+            "frequency_mhz": actual_freq,
+            "requested_frequency_mhz": self.frequency_mhz,
+            "width_mhz": actual_width,
+            "role": "P2P-GO",
             "group_ifname": self.ifname,
+            "subnet_collisions": subnet_collisions,
+            "route_isolated": route_isolated,
             "polkit_rule_current": rule_current_for_caller(),
         });
         println!("{payload}");
@@ -1713,11 +2007,21 @@ mod tests {
     }
 
     #[test]
-    fn frequency_validation_is_2g_only() {
+    fn frequency_validation_allows_2g_and_non_dfs_5g_only() {
         assert!(validate_frequency(2437).is_ok());
         assert!(validate_frequency(2412).is_ok());
-        assert!(validate_frequency(5180).is_err());
+        assert!(validate_frequency(5180).is_ok());
+        assert!(validate_frequency(5200).is_ok());
+        assert!(validate_frequency(5745).is_ok());
+        assert!(validate_frequency(5825).is_ok());
+        assert!(validate_frequency(5260).is_err()); // DFS
+        assert!(validate_frequency(5500).is_err()); // DFS
+        assert!(validate_frequency(2484).is_err()); // ch 14
+        assert!(validate_frequency(2413).is_err()); // off-grid
         assert!(validate_frequency(0).is_err());
+        assert!(validate_p2p_socket_name("p2p-dev-wlp0s20").is_ok());
+        assert!(validate_p2p_socket_name("../evil").is_err());
+        assert!(validate_p2p_socket_name("wlp0s20f3").is_err());
     }
 
     #[test]
@@ -1770,7 +2074,8 @@ mod tests {
             "policy_installed": false,
             "ifname": null,
             "ifindex": null,
-            "dnsmasq_pid": null
+            "dnsmasq_pid": null,
+            "peer_host_route": null
         }"#;
         let journal: Journal = match serde_json::from_str(legacy) {
             Ok(journal) => journal,

@@ -5,12 +5,14 @@
 //! Supports vivo/iQOO, OPPO/OnePlus/realme, Xiaomi/Redmi/POCO, Honor, Meizu, Lenovo, and
 //! generic MTA v1/v2 peers.
 
+pub mod band_policy;
 pub mod ble;
 pub mod ble_adv;
 pub mod ble_client;
 pub mod crypto;
 pub mod error;
 pub mod history;
+pub mod net_health;
 pub mod network;
 pub mod probe;
 pub mod protocol;
@@ -19,8 +21,13 @@ pub mod service;
 pub mod transfer;
 pub mod transport;
 pub mod vendor;
+pub mod wifi_caps;
 pub mod wifi_p2p;
 
+pub use band_policy::{
+    plan_band_candidates, BandCandidate, BandPlanRequest, ConcurrencyKind, P2pRole,
+    PeerBandHistory, PeerBandRecord,
+};
 pub use ble::{scan_mta_peers, DiscoveredPeer};
 pub use ble_adv::{
     decode_sd_ffff_name, encode_hex, encode_legacy_adv_data, encode_legacy_adv_payload,
@@ -38,6 +45,11 @@ pub use crypto::{
 };
 pub use error::{NearbyError, Result};
 pub use history::{HistoryEntry, HistoryStore};
+pub use net_health::{
+    capture_route_dns_baseline, check_continuity, compare_baselines, detect_subnet_collisions,
+    parse_proc_net_ipv6_default_ifaces, parse_proc_net_route, read_dns_servers,
+    ContinuityCheckResult, Ipv4RouteEntry, RouteDnsBaseline,
+};
 pub use network::{
     ensure_network_risk_approved, JournalStore, NetworkBaseline, NetworkRollbackExecutor,
     NetworkTransactionJournal, OwnedResource, TxState,
@@ -70,6 +82,12 @@ pub use vendor::{
     parse_mta_6byte_service_uuid, MtaVendor, MtaVersion, ProtocolAdapter, ProtocolFamily,
     ReservedProtocolAdapter, VendorProfile, UUID_MTA_V1_ADV, UUID_MTA_V1_CHAR_P2P,
     UUID_MTA_V1_CHAR_STATUS, UUID_MTA_V1_GATT_SERVICE,
+};
+pub use wifi_caps::{
+    chan_width_to_mhz, freq_to_channel, invalidate_wireless_caps_cache, is_allowed_p2p_go_freq,
+    probe_wireless_caps, probe_wireless_caps_cached, ChannelInfo, IfaceCombination, RegRuleInfo,
+    SystemWirelessCaps, WifiBand, WiphyCapabilities, WirelessIfaceInfo, ALLOWED_2G_FREQS_MHZ,
+    ALLOWED_5G_NON_DFS_FREQS_MHZ,
 };
 pub use wifi_p2p::{
     capture_network_baseline, create_p2p_go_session, create_p2p_go_session_with_band,

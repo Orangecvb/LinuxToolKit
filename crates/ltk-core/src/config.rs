@@ -244,6 +244,24 @@ pub struct NearbyConfig {
     /// privileged helper instead of switching the current Wi-Fi connection (default `false`).
     #[serde(default)]
     pub desktop_keep_network: bool,
+    /// Unified band and network-continuity policy for send and receive (default: `smart`).
+    #[serde(default)]
+    pub transfer_policy: TransferPolicyMode,
+    /// Whether temporary Wi-Fi disconnect may be used after explicit user approval (default `false`).
+    #[serde(default)]
+    pub allow_temp_disconnect: bool,
+    /// Whether automatic fallback from 5 GHz to 2.4 GHz is permitted (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_band_fallback: bool,
+    /// Whether historical peer band success/failure (with TTL expiry) guides selection (default `true`).
+    #[serde(default = "default_true")]
+    pub remember_peer_band: bool,
+    /// Preference for using a secondary independent wireless adapter when present (default `auto`).
+    #[serde(default)]
+    pub prefer_independent_nic: IndependentNicPreference,
+    /// Whether advanced wireless diagnostics are exposed in the desktop UI (default `false`).
+    #[serde(default)]
+    pub show_network_diagnostics: bool,
 }
 
 /// Scope of the managed Fontconfig horizontal width matrix rule.
@@ -331,6 +349,36 @@ pub enum KeepNetworkAuthorization {
     Remember,
 }
 
+/// Unified transfer band / network continuity policy for both sending and receiving (C008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPolicyMode {
+    /// Keep existing network connected, prefer 5 GHz, fall back to 2.4 GHz automatically.
+    #[default]
+    Smart,
+    /// Prioritize network continuity and historically reliable keep-network frequencies; never disconnect.
+    KeepNetworkFirst,
+    /// Prioritize throughput while keeping network connected; may request explicit temp-disconnect approval if authorized.
+    HighSpeedFirst,
+    /// Restrict transfers to 2.4 GHz (compatibility/testing).
+    Band24Only,
+    /// Restrict transfers to 5 GHz; fail with a clear reason rather than falling back silently.
+    Band5Only,
+}
+
+/// Preference for selecting a secondary independent wireless NIC when multiple adapters exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndependentNicPreference {
+    /// Automatically prefer an idle secondary wireless NIC when available.
+    #[default]
+    Auto,
+    /// Strongly prefer an independent wireless NIC and warn if none is idle.
+    Prefer,
+    /// Do not switch away from the primary wireless adapter.
+    Off,
+}
+
 impl Default for NearbyConfig {
     fn default() -> Self {
         Self {
@@ -352,6 +400,12 @@ impl Default for NearbyConfig {
             trusted_devices: Vec::new(),
             keep_network_auth: KeepNetworkAuthorization::Prompt,
             desktop_keep_network: false,
+            transfer_policy: TransferPolicyMode::Smart,
+            allow_temp_disconnect: false,
+            allow_band_fallback: true,
+            remember_peer_band: true,
+            prefer_independent_nic: IndependentNicPreference::Auto,
+            show_network_diagnostics: false,
         }
     }
 }

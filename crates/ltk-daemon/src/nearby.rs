@@ -35,19 +35,70 @@ impl From<CliAdvMode> for AdvMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub(crate) enum CliHotspotBand {
+    Auto,
     #[value(name = "2.4")]
     Ghz2_4,
     #[value(name = "5")]
     Ghz5,
 }
 
+impl CliHotspotBand {
+    fn forced_band(self) -> Option<ltk_nearby::WifiBand> {
+        match self {
+            Self::Auto => None,
+            Self::Ghz2_4 => Some(ltk_nearby::WifiBand::Ghz2_4),
+            Self::Ghz5 => Some(ltk_nearby::WifiBand::Ghz5),
+        }
+    }
+}
+
 impl From<CliHotspotBand> for HotspotBand {
     fn from(band: CliHotspotBand) -> Self {
         match band {
-            CliHotspotBand::Ghz2_4 => Self::Ghz2_4,
+            CliHotspotBand::Auto | CliHotspotBand::Ghz2_4 => Self::Ghz2_4,
             CliHotspotBand::Ghz5 => Self::Ghz5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliTransferPolicy {
+    Smart,
+    KeepNetworkFirst,
+    HighSpeedFirst,
+    #[value(name = "2.4-only")]
+    Band24Only,
+    #[value(name = "5-only")]
+    Band5Only,
+}
+
+impl From<CliTransferPolicy> for ltk_core::TransferPolicyMode {
+    fn from(p: CliTransferPolicy) -> Self {
+        match p {
+            CliTransferPolicy::Smart => Self::Smart,
+            CliTransferPolicy::KeepNetworkFirst => Self::KeepNetworkFirst,
+            CliTransferPolicy::HighSpeedFirst => Self::HighSpeedFirst,
+            CliTransferPolicy::Band24Only => Self::Band24Only,
+            CliTransferPolicy::Band5Only => Self::Band5Only,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliNicPref {
+    Auto,
+    Prefer,
+    Off,
+}
+
+impl From<CliNicPref> for ltk_core::IndependentNicPreference {
+    fn from(p: CliNicPref) -> Self {
+        match p {
+            CliNicPref::Auto => Self::Auto,
+            CliNicPref::Prefer => Self::Prefer,
+            CliNicPref::Off => Self::Off,
         }
     }
 }
@@ -75,6 +126,29 @@ pub(crate) enum Command {
     Status,
     /// Runs a strictly read-only probe of BlueZ, NetworkManager, Wi-Fi P2P, rfkill, and Secret Service.
     Probe,
+    /// Queries pure-Rust nl80211 wireless capabilities, regulatory rules, and band plans.
+    Caps,
+    /// Views or updates the unified transfer band and network-continuity policy.
+    Policy {
+        /// Transfer policy mode (`smart`, `keep-network-first`, `high-speed-first`, `2.4-only`, `5-only`).
+        #[arg(long, value_enum)]
+        mode: Option<CliTransferPolicy>,
+        /// Allow temporary Wi-Fi disconnect fallback when explicitly consented.
+        #[arg(long)]
+        allow_temp_disconnect: Option<bool>,
+        /// Allow automatic fallback from 5 GHz to 2.4 GHz.
+        #[arg(long)]
+        allow_band_fallback: Option<bool>,
+        /// Remember per-peer band success/failure with TTL expiry.
+        #[arg(long)]
+        remember_peer_band: Option<bool>,
+        /// Independent secondary wireless NIC preference.
+        #[arg(long, value_enum)]
+        prefer_independent_nic: Option<CliNicPref>,
+        /// Show advanced wireless diagnostics in the desktop UI.
+        #[arg(long)]
+        diagnostics: Option<bool>,
+    },
     /// Lists all supported MTA vendor ecosystems (vivo, OPPO, OnePlus, realme, Xiaomi, Honor, etc.).
     Vendors,
     /// Advertises this host via BLE + GATT (`0x3331`/`0x9955`) so vivo/OPPO/Xiaomi phones see it.
@@ -121,9 +195,12 @@ pub(crate) enum Command {
         /// Explicitly allow temporarily leaving the current Wi-Fi network (single-NIC hosts).
         #[arg(long)]
         approve_network_disconnect: bool,
-        /// Wi-Fi hotspot band (2.4 GHz remains the compatibility default).
-        #[arg(long, value_enum, default_value = "2.4")]
+        /// Wi-Fi hotspot band (`auto` follows policy: 5 GHz preferred with 2.4 GHz fallback).
+        #[arg(long, value_enum, default_value = "auto")]
         hotspot_band: CliHotspotBand,
+        /// Optional channel width hint for keep-network GO (`auto`, `20`, `40`, `80`).
+        #[arg(long, default_value = "auto")]
+        channel_width: String,
         /// Keep the current Wi-Fi connection: start an independent Wi-Fi Direct GO on the
         /// dedicated P2P device through the privileged helper (`pkexec ltk-nearby-helper`)
         /// instead of switching networks. Mutually exclusive with --approve-network-disconnect.
@@ -369,10 +446,19 @@ pub(crate) struct SendRequest<'a> {
     pub config_allows_disconnect: bool,
     pub session_user_consent: bool,
     pub hotspot_band: HotspotBand,
+    pub forced_band: Option<ltk_nearby::WifiBand>,
+    pub channel_width: &'a str,
+    pub transfer_policy: ltk_core::TransferPolicyMode,
+    pub allow_band_fallback: bool,
+    pub remember_peer_band: bool,
+    pub prefer_independent_nic: ltk_core::IndependentNicPreference,
+    pub peer_supports_5ghz: Option<bool>,
     pub cancel: &'a CancellationToken,
     pub progress: Option<Arc<AtomicU64>>,
     /// Whether the user previously chose "remember" authorisation for the keep-network helper.
     pub remember_auth: bool,
+    /// Optional history store directory (`data_dir`) and entry limit.
+    pub history: Option<(PathBuf, usize)>,
 }
 
 fn remember_rule_marker(state_dir: &std::path::Path) -> PathBuf {
@@ -511,37 +597,155 @@ async fn send_over_link(
 const KEEP_NETWORK_START_TIMEOUT: Duration = Duration::from_secs(180);
 const KEEP_NETWORK_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn is_auth_cancel_or_denied(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("prompt cancelled")
+        || lower.contains("request dismissed")
+        || lower.contains("authorization cancelled")
+        || lower.contains("not authorized")
+        || lower.contains("not installed")
+        || lower.contains("untrusted")
+}
+
+/// Ensures the per-user polkit rule is installed *before* launching `ltk-nearby-helper` when
+/// `remember_auth` is active and the marker file is absent, eliminating the first-time double prompt.
+async fn ensure_remember_rule_before_helper(
+    state_dir: &std::path::Path,
+    remember_auth: bool,
+) -> Result<(), String> {
+    let has_delegated_caller = std::env::var_os("PKEXEC_UID").is_some()
+        || std::env::var_os("SUDO_UID").is_some()
+        || !effective_uid_is_root();
+    if remember_auth && has_delegated_caller && !remember_rule_marker(state_dir).exists() {
+        run_privileged_helper_action("install-polkit-rule").await?;
+        mark_remember_rule_installed(state_dir)?;
+    }
+    Ok(())
+}
+
 /// Sends through an independent Wi-Fi Direct group owner created by the privileged helper
 /// (`ltk-nearby-helper` via `pkexec`), leaving the current Wi-Fi connection untouched.
+///
+/// Follows the unified adaptive band policy: prefers same-channel 5 GHz, then other legal
+/// non-DFS 5 GHz channels, then 2.4 GHz compatibility fallback (unless `5-only` or fallback disabled).
 pub(crate) async fn send_files_keep_network(
     state_dir: &std::path::Path,
     staged: Vec<ltk_nearby::StagedSendFile>,
     request: SendRequest<'_>,
     mut event: impl FnMut(serde_json::Value),
 ) -> Result<(), String> {
-    if request.hotspot_band != HotspotBand::Ghz2_4 {
-        return Err(
-            "--keep-network currently supports 2.4 GHz (channels 1-13) only; retry with --hotspot-band 2.4"
-                .into(),
-        );
-    }
     let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
         .map_err(|error| error.to_string())?;
     recover_pending_network(state_dir)?;
-    let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
-    let (helper, group) = KeepNetHelper::spawn(
-        request.hotspot_band.frequency_mhz(),
-        request.cancel,
-        &session_id,
+
+    let caps = ltk_nearby::probe_wireless_caps();
+    let sta_freq = caps.primary_sta().and_then(|s| s.frequency_mhz);
+    let band_history = ltk_nearby::PeerBandHistory::new(state_dir);
+    let peer_key = request
+        .sender_id
+        .map(str::to_string)
+        .unwrap_or_else(|| ltk_nearby::redact_mac(request.peer));
+    let peer_record = if request.remember_peer_band {
+        band_history.get(&peer_key)
+    } else {
+        None
+    };
+
+    let plan = ltk_nearby::plan_band_candidates(
+        &caps,
+        &ltk_nearby::BandPlanRequest {
+            role: ltk_nearby::P2pRole::P2pGo,
+            policy: request.transfer_policy,
+            allow_band_fallback: request.allow_band_fallback,
+            allow_temp_disconnect: false,
+            prefer_independent_nic: request.prefer_independent_nic,
+            forced_band: request.forced_band,
+            peer_supports_5ghz: request.peer_supports_5ghz,
+            peer_go_freq_mhz: None,
+            peer_history: peer_record,
+        },
     )
-    .await?;
+    .map_err(|e| e.to_string())?;
+
+    let keep_candidates: Vec<_> = plan.into_iter().filter(|c| c.keep_network).collect();
+    if keep_candidates.is_empty() {
+        return Err(
+            "no keep-network Wi-Fi Direct channel is eligible under current policy and regulatory rules"
+                .into(),
+        );
+    }
+    event(serde_json::json!({
+        "event": "band_plan",
+        "role": "P2P-GO",
+        "sta_frequency_mhz": sta_freq,
+        "candidates": keep_candidates.iter().map(|c| serde_json::json!({
+            "frequency_mhz": c.frequency_mhz,
+            "channel": c.channel,
+            "band": c.band.label(),
+            "concurrency_kind": c.concurrency_kind,
+            "conditional_ir_concurrent": c.conditional_ir_concurrent,
+        })).collect::<Vec<_>>(),
+    }));
+
+    let route_baseline = ltk_nearby::capture_route_dns_baseline();
+    // Single-prompt UX fix: install rule once *before* starting helper if marker is missing.
+    ensure_remember_rule_before_helper(state_dir, request.remember_auth).await?;
+
+    let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+    let mut last_err = String::new();
+    let mut active: Option<(KeepNetHelper, PreparedP2pGroup, ltk_nearby::BandCandidate)> = None;
+    let mut fallback_from: Option<u32> = None;
+    let mut fallback_reason: Option<String> = None;
+
+    for (idx, candidate) in keep_candidates.iter().enumerate() {
+        let freq = candidate.frequency_mhz.unwrap_or(2437);
+        event(serde_json::json!({
+            "event": "band_attempt",
+            "attempt": idx + 1,
+            "frequency_mhz": freq,
+            "channel": candidate.channel,
+            "band": candidate.band.label(),
+            "concurrency_kind": candidate.concurrency_kind,
+        }));
+        match KeepNetHelper::spawn(freq, request.channel_width, request.cancel, &session_id).await {
+            Ok((helper, group)) => {
+                active = Some((helper, group, candidate.clone()));
+                break;
+            }
+            Err(err) => {
+                if request.cancel.is_cancelled() || is_auth_cancel_or_denied(&err) {
+                    return Err(err);
+                }
+                if request.remember_peer_band {
+                    band_history.record_failure(&peer_key, freq);
+                }
+                if fallback_from.is_none() {
+                    fallback_from = Some(freq);
+                    fallback_reason = Some(err.clone());
+                }
+                event(serde_json::json!({
+                    "event": "band_fallback",
+                    "failed_frequency_mhz": freq,
+                    "reason": err,
+                }));
+                last_err = err;
+            }
+        }
+    }
+
+    let Some((helper, group, chosen)) = active else {
+        return Err(if last_err.is_empty() {
+            "all eligible keep-network Wi-Fi Direct candidates failed".into()
+        } else {
+            last_err
+        });
+    };
+
     let has_delegated_caller = std::env::var_os("PKEXEC_UID").is_some()
         || std::env::var_os("SUDO_UID").is_some()
         || !effective_uid_is_root();
     if request.remember_auth && !group.polkit_rule_current && has_delegated_caller {
-        // The helper ran (after an explicit pkexec prompt) but the per-user rule is missing or
-        // stale (e.g. removed by an administrator or an interrupted upgrade). Repair it once so
-        // the remembered preference becomes passwordless again.
+        // Fallback repair if an administrator removed the rule externally after marker creation.
         let repair = match run_privileged_helper_action("install-polkit-rule").await {
             Ok(()) => mark_remember_rule_installed(state_dir),
             Err(err) => Err(err),
@@ -554,22 +758,82 @@ pub(crate) async fn send_files_keep_network(
             });
         }
     }
+
+    let actual_freq = group.frequency_mhz;
+    let actual_channel = ltk_nearby::freq_to_channel(actual_freq);
+    let actual_band = ltk_nearby::WifiBand::from_freq_mhz(actual_freq)
+        .map(|b| b.label())
+        .unwrap_or("unknown");
+    let group_ifname = group.group_ifname.clone();
+    let total_bytes: u64 = staged.iter().map(|f| f.size_bytes).sum();
+    let file_names: Vec<String> = staged.iter().map(|f| f.name.clone()).collect();
+    let started_at = std::time::Instant::now();
+
     event(serde_json::json!({
         "event": "p2p_go_ready",
         "interface": group.group_ifname,
         "bind_ip": group.bind_ip.to_string(),
-        "frequency_mhz": group.frequency_mhz,
+        "frequency_mhz": actual_freq,
+        "requested_frequency_mhz": group.requested_frequency_mhz,
+        "channel": actual_channel,
+        "band": actual_band,
+        "width_mhz": group.width_mhz,
+        "role": "P2P-GO",
+        "concurrency_kind": chosen.concurrency_kind,
+        "sta_frequency_mhz": sta_freq,
+        "subnet_collisions": group.subnet_collisions,
+        "route_isolated": group.route_isolated,
         "keep_network": true,
+        "fallback_from_mhz": fallback_from,
+        "fallback_reason": fallback_reason,
     }));
+
     let link = SendLink {
         bind_ip: group.bind_ip,
         ssid: &group.ssid,
         psk: &group.psk,
         mac: &group.mac,
-        frequency_mhz: group.frequency_mhz,
+        frequency_mhz: actual_freq,
     };
     let run = send_over_link(&session_id, staged, &request, link, &mut event).await;
+    let mid_continuity = ltk_nearby::check_continuity(&route_baseline, group_ifname.as_deref());
     let cleanup = helper.shutdown().await;
+    let post_continuity = ltk_nearby::check_continuity(&route_baseline, None);
+
+    event(serde_json::json!({
+        "event": "network_continuity",
+        "mid_transfer": mid_continuity,
+        "post_transfer": post_continuity,
+    }));
+
+    let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
+    let outcome = match (&run, &cleanup) {
+        (Ok(()), Ok(())) => "completed",
+        _ if request.cancel.is_cancelled() => "cancelled",
+        _ => "failed",
+    };
+    if request.remember_peer_band {
+        if run.is_ok() {
+            let bps = (total_bytes > 0).then_some((total_bytes as f64 / elapsed_secs) as u64);
+            band_history.record_success(&peer_key, actual_freq, bps);
+        } else if !request.cancel.is_cancelled() {
+            band_history.record_failure(&peer_key, actual_freq);
+        }
+    }
+    if let Some((ref data_dir, limit)) = request.history {
+        let store = ltk_nearby::HistoryStore::new(data_dir, limit);
+        let _ = store.append(ltk_nearby::HistoryEntry {
+            session_id: session_id.clone(),
+            direction: ltk_nearby::TransferDirection::Send,
+            peer_id: request.peer.to_string(),
+            vendor: ltk_nearby::MtaVendor::GenericMta,
+            file_names,
+            total_bytes,
+            outcome: outcome.to_string(),
+            timestamp: String::new(),
+        });
+    }
+
     match (run, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(err)) => Err(format!("Wi-Fi Direct group teardown error: {err}")),
@@ -580,7 +844,7 @@ pub(crate) async fn send_files_keep_network(
     }
 }
 
-struct KeepNetHelper {
+pub(crate) struct KeepNetHelper {
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     _stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
@@ -591,6 +855,7 @@ impl KeepNetHelper {
     /// Launches the helper (through `pkexec` unless already root) and waits for its JSON handshake.
     async fn spawn(
         frequency_mhz: u32,
+        channel_width: &str,
         cancel: &CancellationToken,
         session_id: &str,
     ) -> Result<(Self, PreparedP2pGroup), String> {
@@ -608,6 +873,8 @@ impl KeepNetHelper {
             .arg("keep-network")
             .arg("--frequency-mhz")
             .arg(frequency_mhz.to_string())
+            .arg("--channel-width")
+            .arg(channel_width)
             .arg("--session-id")
             .arg(session_id)
             .stdin(Stdio::piped())
@@ -666,7 +933,7 @@ impl KeepNetHelper {
     }
 
     /// Closes the helper's stdin (which triggers its teardown) and waits for it to exit.
-    async fn shutdown(mut self) -> Result<(), String> {
+    pub(crate) async fn shutdown(mut self) -> Result<(), String> {
         drop(self.stdin.take());
         match tokio::time::timeout(KEEP_NETWORK_STOP_TIMEOUT, self.child.wait()).await {
             Ok(Ok(status)) if status.success() => Ok(()),
@@ -752,15 +1019,151 @@ async fn run_privileged_helper_action(action: &str) -> Result<(), String> {
 }
 
 #[derive(serde::Deserialize)]
+pub(crate) struct PreparedP2pClient {
+    pub local_ip: Ipv4Addr,
+    pub peer_go_ip: Ipv4Addr,
+    pub group_ifname: String,
+    #[serde(default)]
+    pub frequency_mhz: Option<u32>,
+    #[serde(default)]
+    pub width_mhz: Option<u32>,
+    #[serde(default)]
+    pub subnet_collisions: Vec<String>,
+    #[serde(default)]
+    pub host_route_added: bool,
+    #[serde(default)]
+    pub route_isolated: bool,
+    #[serde(default)]
+    pub polkit_rule_current: bool,
+}
+
+/// Launches `ltk-nearby-helper keep-network-client` to join a phone's GO on an independent
+/// virtual P2P-client interface without disconnecting the primary STA.
+pub(crate) async fn spawn_keep_network_client(
+    state_dir: &std::path::Path,
+    remember_auth: bool,
+    ssid: &str,
+    psk: &str,
+    peer_freq_mhz: Option<u32>,
+    cancel: &CancellationToken,
+    session_id: &str,
+) -> Result<(KeepNetHelper, PreparedP2pClient), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    ensure_remember_rule_before_helper(state_dir, remember_auth).await?;
+    let helper_path = helper_binary_path()?;
+    let mut command = if effective_uid_is_root() {
+        tokio::process::Command::new(&helper_path)
+    } else {
+        let mut command = tokio::process::Command::new("/usr/bin/pkexec");
+        command.arg(&helper_path);
+        command
+    };
+    command
+        .arg("keep-network-client")
+        .arg("--session-id")
+        .arg(session_id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to start ltk-nearby-helper keep-network-client: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ltk-nearby-helper stdin unavailable".to_string())?;
+    #[derive(serde::Serialize)]
+    struct ClientJoinWire<'a> {
+        ssid: &'a str,
+        psk: &'a str,
+        peer_freq_mhz: Option<u32>,
+    }
+    let mut spec_bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(&ClientJoinWire {
+            ssid,
+            psk,
+            peer_freq_mhz,
+        })
+        .map_err(|e| e.to_string())?,
+    );
+    spec_bytes.push(b'\n');
+    stdin
+        .write_all(&spec_bytes)
+        .await
+        .map_err(|e| format!("failed to send client join spec: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush client join spec: {e}"))?;
+    zeroize::Zeroize::zeroize(&mut *spec_bytes);
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ltk-nearby-helper stdout unavailable".to_string())?;
+    let mut stderr = child.stderr.take();
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut line = String::new();
+    let mut cancel_watch = cancel.clone();
+    let read = tokio::select! {
+        read = tokio::time::timeout(Duration::from_secs(45), reader.read_line(&mut line)) => Some(read),
+        _ = cancel_watch.cancelled() => None,
+    };
+    let read = match read {
+        None => {
+            let _ = child.kill().await;
+            return Err("nearby operation cancelled".into());
+        }
+        Some(read) => read,
+    };
+    let announced = matches!(&read, Ok(Ok(len)) if *len > 0);
+    if !announced {
+        let _ = child.kill().await;
+        let mut detail = String::new();
+        if let Some(mut pipe) = stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read_to_string(&mut detail))
+                .await;
+        }
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            "ltk-nearby-helper keep-network-client exited before connecting (was the pkexec prompt cancelled?)".into()
+        } else {
+            format!("ltk-nearby-helper keep-network-client failed: {detail}")
+        });
+    }
+    let client: PreparedP2pClient = serde_json::from_slice(line.trim().as_bytes())
+        .map_err(|_| "invalid keep-network-client handshake JSON".to_string())?;
+    Ok((
+        KeepNetHelper {
+            child,
+            stdin: Some(stdin),
+            _stdout: reader,
+            _stderr: stderr,
+        },
+        client,
+    ))
+}
+
+#[derive(serde::Deserialize)]
 struct PreparedP2pGroup {
     bind_ip: Ipv4Addr,
     ssid: String,
     psk: String,
     mac: String,
     frequency_mhz: u32,
+    #[serde(default)]
+    requested_frequency_mhz: Option<u32>,
+    #[serde(default)]
+    width_mhz: Option<u32>,
     /// Optional kernel interface name of the group owner (reported by `ltk-nearby-helper`).
     #[serde(default)]
     group_ifname: Option<String>,
+    #[serde(default)]
+    subnet_collisions: Vec<String>,
+    #[serde(default)]
+    route_isolated: bool,
     /// Whether the current caller's per-user polkit rule is present and current-safe.
     #[serde(default)]
     polkit_rule_current: bool,
@@ -853,6 +1256,111 @@ pub(crate) async fn dispatch(
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Command::Caps => {
+            let caps = tokio::task::spawn_blocking(ltk_nearby::probe_wireless_caps)
+                .await
+                .map_err(|e| e.to_string())?;
+            let go_plan = ltk_nearby::plan_band_candidates(
+                &caps,
+                &ltk_nearby::BandPlanRequest {
+                    role: ltk_nearby::P2pRole::P2pGo,
+                    policy: cfg.nearby.transfer_policy,
+                    allow_band_fallback: cfg.nearby.allow_band_fallback,
+                    allow_temp_disconnect: cfg.nearby.allow_temp_disconnect,
+                    prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                    forced_band: None,
+                    peer_supports_5ghz: None,
+                    peer_go_freq_mhz: None,
+                    peer_history: None,
+                },
+            )
+            .ok();
+            let client_plan = ltk_nearby::plan_band_candidates(
+                &caps,
+                &ltk_nearby::BandPlanRequest {
+                    role: ltk_nearby::P2pRole::P2pClient,
+                    policy: cfg.nearby.transfer_policy,
+                    allow_band_fallback: cfg.nearby.allow_band_fallback,
+                    allow_temp_disconnect: cfg.nearby.allow_temp_disconnect,
+                    prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                    forced_band: None,
+                    peer_supports_5ghz: None,
+                    peer_go_freq_mhz: None,
+                    peer_history: None,
+                },
+            )
+            .ok();
+            let baseline = ltk_nearby::capture_route_dns_baseline();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "wireless_caps": caps,
+                    "route_dns_baseline": baseline,
+                    "policy": {
+                        "transfer_policy": cfg.nearby.transfer_policy,
+                        "allow_temp_disconnect": cfg.nearby.allow_temp_disconnect,
+                        "allow_band_fallback": cfg.nearby.allow_band_fallback,
+                        "remember_peer_band": cfg.nearby.remember_peer_band,
+                        "prefer_independent_nic": cfg.nearby.prefer_independent_nic,
+                        "show_network_diagnostics": cfg.nearby.show_network_diagnostics,
+                    },
+                    "planned_go_candidates": go_plan,
+                    "planned_client_candidates": client_plan,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Command::Policy {
+            mode,
+            allow_temp_disconnect,
+            allow_band_fallback,
+            remember_peer_band,
+            prefer_independent_nic,
+            diagnostics,
+        } => {
+            let mut changed = false;
+            if let Some(m) = mode {
+                cfg.nearby.transfer_policy = m.into();
+                changed = true;
+            }
+            if let Some(v) = allow_temp_disconnect {
+                cfg.nearby.allow_temp_disconnect = v;
+                changed = true;
+            }
+            if let Some(v) = allow_band_fallback {
+                cfg.nearby.allow_band_fallback = v;
+                changed = true;
+            }
+            if let Some(v) = remember_peer_band {
+                cfg.nearby.remember_peer_band = v;
+                changed = true;
+            }
+            if let Some(p) = prefer_independent_nic {
+                cfg.nearby.prefer_independent_nic = p.into();
+                changed = true;
+            }
+            if let Some(v) = diagnostics {
+                cfg.nearby.show_network_diagnostics = v;
+                changed = true;
+            }
+            if changed {
+                store.save(&cfg).map_err(|e| e.to_string())?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "transfer_policy": cfg.nearby.transfer_policy,
+                    "allow_temp_disconnect": cfg.nearby.allow_temp_disconnect,
+                    "allow_band_fallback": cfg.nearby.allow_band_fallback,
+                    "remember_peer_band": cfg.nearby.remember_peer_band,
+                    "prefer_independent_nic": cfg.nearby.prefer_independent_nic,
+                    "show_network_diagnostics": cfg.nearby.show_network_diagnostics,
+                }))
+                .map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -1004,12 +1512,14 @@ pub(crate) async fn dispatch(
                 let mut psk = hs.psk.clone();
                 let port = hs.port;
                 let encrypted = hs.encrypted;
+                let peer_freq_mhz = hs.freq;
+                let sender_name = hs.name.clone().unwrap_or_else(|| "Nearby phone".into());
                 println!(
                     "{}",
                     serde_json::json!({
                         "event": "incoming_p2p_handshake",
-                        "sender_name": hs.name,
-                        "freq": hs.freq,
+                        "sender_name": sender_name,
+                        "freq": peer_freq_mhz,
                         "count": hs.count,
                         "port": port,
                         "encrypted": encrypted,
@@ -1018,52 +1528,184 @@ pub(crate) async fn dispatch(
                 drop(hs);
 
                 let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
-                let journal = JournalStore::new(&paths.state_dir);
-                let joined = ltk_nearby::join_p2p_go_session(
-                    NetworkSessionOptions {
-                        journal_store: journal,
-                        session_id: &session_id,
-                        config_allows_disconnect: approve_network_disconnect,
-                        session_user_consent: approve_network_disconnect,
-                        activation_timeout: Duration::from_secs(25),
-                        cancel: &cancel,
+                let route_baseline = ltk_nearby::capture_route_dns_baseline();
+                let remember_auth =
+                    cfg.nearby.keep_network_auth == KeepNetworkAuthorization::Remember;
+
+                // Enforce unified transfer policy on receive path as well.
+                let caps = ltk_nearby::probe_wireless_caps();
+                let _rx_plan = ltk_nearby::plan_band_candidates(
+                    &caps,
+                    &ltk_nearby::BandPlanRequest {
+                        role: ltk_nearby::P2pRole::P2pClient,
+                        policy: cfg.nearby.transfer_policy,
+                        allow_band_fallback: cfg.nearby.allow_band_fallback,
+                        allow_temp_disconnect: approve_network_disconnect,
+                        prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                        forced_band: None,
+                        peer_supports_5ghz: None,
+                        peer_go_freq_mhz: peer_freq_mhz,
+                        peer_history: None,
                     },
+                )
+                .map_err(|e| {
+                    zeroize::Zeroize::zeroize(&mut ssid);
+                    zeroize::Zeroize::zeroize(&mut psk);
+                    e.to_string()
+                })?;
+
+                // Prefer bidirectional keep-network P2P-client on an independent virtual interface.
+                // Only fall back to temporary STA disconnect when explicitly authorized.
+                let keep_attempt = spawn_keep_network_client(
+                    &paths.state_dir,
+                    remember_auth,
                     &ssid,
                     &psk,
+                    peer_freq_mhz,
+                    &cancel,
+                    &session_id,
                 )
                 .await;
-                zeroize::Zeroize::zeroize(&mut ssid);
-                zeroize::Zeroize::zeroize(&mut psk);
-                let mut session = joined.map_err(|e| e.to_string())?;
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "p2p_network_joined",
-                        "elapsed_ms": handshake_at.elapsed().as_millis() as u64,
-                        "peer_go_ip": session.peer_go_ip.to_string(),
-                    })
-                );
 
-                let opts = ltk_nearby::ReceiveOptions {
-                    peer_ip: session.peer_go_ip,
+                let opts_for = |peer_ip: Ipv4Addr| ltk_nearby::ReceiveOptions {
+                    peer_ip,
                     port,
-                    dest_dir: dest,
+                    dest_dir: dest.clone(),
                     max_total_bytes: cfg.nearby.max_total_bytes,
                     tls_policy: ltk_nearby::TlsPeerPolicy::SessionIsolatedSelfSigned {
                         approved_for_session: true,
                     },
                 };
-                let result = ltk_nearby::receive_from_p2p_sender_with_confirmation(
-                    &opts,
-                    &cancel,
-                    |offer| {
-                        eprintln!("{}", serde_json::json!({"offer": offer}));
-                        confirm_offer(yes)
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string());
-                let outcome = transfer_result(result, session.teardown().await)?;
+
+                let rx_outcome = match keep_attempt {
+                    Ok((helper, client)) => {
+                        let has_delegated_caller = std::env::var_os("PKEXEC_UID").is_some()
+                            || std::env::var_os("SUDO_UID").is_some()
+                            || !effective_uid_is_root();
+                        if remember_auth && !client.polkit_rule_current && has_delegated_caller {
+                            if let Ok(()) = run_privileged_helper_action("install-polkit-rule").await {
+                                let _ = mark_remember_rule_installed(&paths.state_dir);
+                            }
+                        }
+                        let actual_freq = client.frequency_mhz.or(peer_freq_mhz);
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "p2p_network_joined",
+                                "keep_network": true,
+                                "role": "P2P-client",
+                                "interface": client.group_ifname,
+                                "local_ip": client.local_ip.to_string(),
+                                "frequency_mhz": actual_freq,
+                                "channel": actual_freq.and_then(ltk_nearby::freq_to_channel),
+                                "width_mhz": client.width_mhz,
+                                "subnet_collisions": client.subnet_collisions,
+                                "host_route_added": client.host_route_added,
+                                "route_isolated": client.route_isolated,
+                                "elapsed_ms": handshake_at.elapsed().as_millis() as u64,
+                                "peer_go_ip": client.peer_go_ip.to_string(),
+                            })
+                        );
+                        zeroize::Zeroize::zeroize(&mut ssid);
+                        zeroize::Zeroize::zeroize(&mut psk);
+                        let opts = opts_for(client.peer_go_ip);
+                        let res = ltk_nearby::receive_from_p2p_sender_with_confirmation(
+                            &opts,
+                            &cancel,
+                            |offer| {
+                                eprintln!("{}", serde_json::json!({"offer": offer}));
+                                confirm_offer(yes)
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let cleanup = helper.shutdown().await;
+                        let post = ltk_nearby::check_continuity(&route_baseline, None);
+                        println!("{}", serde_json::json!({"event": "network_continuity", "post_transfer": post}));
+                        match (res, cleanup) {
+                            (Ok(done), Ok(())) => Ok(done),
+                            (Ok(_), Err(te)) => Err(format!("P2P-client teardown error: {te}")),
+                            (Err(err), Ok(())) => Err(err),
+                            (Err(err), Err(te)) => Err(format!("{err}; P2P-client teardown error: {te}")),
+                        }
+                    }
+                    Err(keep_err) => {
+                        if !approve_network_disconnect || cancel.is_cancelled() {
+                            zeroize::Zeroize::zeroize(&mut ssid);
+                            zeroize::Zeroize::zeroize(&mut psk);
+                            return Err(format!(
+                                "keep-network P2P-client receive failed ({keep_err}); temporary Wi-Fi disconnect is not authorized (pass --approve-network-disconnect to allow fallback)"
+                            ));
+                        }
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "receive_fallback_to_disconnect",
+                                "reason": keep_err,
+                            })
+                        );
+                        let journal = JournalStore::new(&paths.state_dir);
+                        let joined = ltk_nearby::join_p2p_go_session(
+                            NetworkSessionOptions {
+                                journal_store: journal,
+                                session_id: &session_id,
+                                config_allows_disconnect: true,
+                                session_user_consent: true,
+                                activation_timeout: Duration::from_secs(25),
+                                cancel: &cancel,
+                            },
+                            &ssid,
+                            &psk,
+                        )
+                        .await;
+                        zeroize::Zeroize::zeroize(&mut ssid);
+                        zeroize::Zeroize::zeroize(&mut psk);
+                        let mut session = joined.map_err(|e| e.to_string())?;
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "p2p_network_joined",
+                                "keep_network": false,
+                                "role": "STA-switch",
+                                "frequency_mhz": peer_freq_mhz,
+                                "elapsed_ms": handshake_at.elapsed().as_millis() as u64,
+                                "peer_go_ip": session.peer_go_ip.to_string(),
+                            })
+                        );
+                        let opts = opts_for(session.peer_go_ip);
+                        let result = ltk_nearby::receive_from_p2p_sender_with_confirmation(
+                            &opts,
+                            &cancel,
+                            |offer| {
+                                eprintln!("{}", serde_json::json!({"offer": offer}));
+                                confirm_offer(yes)
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        transfer_result(result, session.teardown().await)
+                    }
+                };
+                let outcome = rx_outcome?;
+                let _ = service.history().append(ltk_nearby::HistoryEntry {
+                    session_id,
+                    direction: ltk_nearby::TransferDirection::Receive,
+                    peer_id: sender_name,
+                    vendor: ltk_nearby::infer_vendor(None, None),
+                    file_names: outcome
+                        .files
+                        .iter()
+                        .filter_map(|f| {
+                            f.final_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                        })
+                        .collect(),
+                    total_bytes: outcome.files.iter().map(|f| f.size_bytes).sum(),
+                    outcome: "completed".into(),
+                    timestamp: String::new(),
+                });
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?
@@ -1080,6 +1722,7 @@ pub(crate) async fn dispatch(
             sender_id,
             approve_network_disconnect,
             hotspot_band,
+            channel_width,
             keep_network,
             files,
         } => {
@@ -1088,10 +1731,8 @@ pub(crate) async fn dispatch(
                     "--keep-network and --approve-network-disconnect are mutually exclusive".into(),
                 );
             }
-            if keep_network && matches!(hotspot_band, CliHotspotBand::Ghz5) {
-                return Err(
-                    "--keep-network currently supports 2.4 GHz (channels 1-13) only; retry with --hotspot-band 2.4".into(),
-                );
+            if !matches!(channel_width.as_str(), "auto" | "20" | "40" | "80") {
+                return Err("--channel-width must be one of: auto, 20, 40, 80".into());
             }
             if let Some(ref sid) = sender_id {
                 if sid.len() != 4 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1102,7 +1743,7 @@ pub(crate) async fn dispatch(
             let cancel = interrupt.cancel.clone();
             let staged = ltk_nearby::stage_files_for_send(&files, cfg.nearby.max_total_bytes)
                 .map_err(|e| e.to_string())?;
-            if keep_network {
+            if keep_network || !approve_network_disconnect {
                 send_files_keep_network(
                     &paths.state_dir,
                     staged,
@@ -1113,10 +1754,18 @@ pub(crate) async fn dispatch(
                         config_allows_disconnect: false,
                         session_user_consent: false,
                         hotspot_band: hotspot_band.into(),
+                        forced_band: hotspot_band.forced_band(),
+                        channel_width: &channel_width,
+                        transfer_policy: cfg.nearby.transfer_policy,
+                        allow_band_fallback: cfg.nearby.allow_band_fallback,
+                        remember_peer_band: cfg.nearby.remember_peer_band,
+                        prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                        peer_supports_5ghz: None,
                         cancel: &cancel,
                         progress: None,
                         remember_auth: cfg.nearby.keep_network_auth
                             == KeepNetworkAuthorization::Remember,
+                        history: Some((paths.data_dir.clone(), cfg.nearby.history_max_entries)),
                     },
                     |event| println!("{event}"),
                 )
@@ -1132,9 +1781,17 @@ pub(crate) async fn dispatch(
                         config_allows_disconnect: approve_network_disconnect,
                         session_user_consent: approve_network_disconnect,
                         hotspot_band: hotspot_band.into(),
+                        forced_band: hotspot_band.forced_band(),
+                        channel_width: &channel_width,
+                        transfer_policy: cfg.nearby.transfer_policy,
+                        allow_band_fallback: cfg.nearby.allow_band_fallback,
+                        remember_peer_band: cfg.nearby.remember_peer_band,
+                        prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                        peer_supports_5ghz: None,
                         cancel: &cancel,
                         progress: None,
                         remember_auth: false,
+                        history: Some((paths.data_dir.clone(), cfg.nearby.history_max_entries)),
                     },
                     |event| println!("{event}"),
                 )
@@ -1162,9 +1819,17 @@ pub(crate) async fn dispatch(
                 config_allows_disconnect: false,
                 session_user_consent: false,
                 hotspot_band: HotspotBand::default(),
+                forced_band: None,
+                channel_width: "auto",
+                transfer_policy: cfg.nearby.transfer_policy,
+                allow_band_fallback: cfg.nearby.allow_band_fallback,
+                remember_peer_band: cfg.nearby.remember_peer_band,
+                prefer_independent_nic: cfg.nearby.prefer_independent_nic,
+                peer_supports_5ghz: None,
                 cancel: &interrupt.cancel,
                 progress: None,
                 remember_auth: false,
+                history: None,
             };
             send_over_link(
                 &session,

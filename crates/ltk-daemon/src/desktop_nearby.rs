@@ -1,15 +1,14 @@
 //! File selection and send jobs for the existing GNOME desktop service.
 
-use crate::nearby::{send_files, send_files_keep_network, SendRequest};
+use crate::nearby::{send_files, send_files_keep_network, spawn_keep_network_client, SendRequest};
 use ltk_core::{
     read_file_bounded_nofollow, AppConfig, AppPaths, CancellationSource, KeepNetworkAuthorization,
     NearbyConfig,
 };
 use ltk_nearby::{
-    enabled_vendor_set, join_p2p_go_session, receive_from_p2p_sender_with_confirmation,
-    scan_mta_peers, stage_files_for_send, start_mta_advertiser_with_mode, AdvMode, DiscoveredPeer,
-    HotspotBand, JournalStore, NetworkSessionOptions, ReceiveOptions, StagedSendFile,
-    TlsPeerPolicy,
+    enabled_vendor_set, receive_from_p2p_sender_with_confirmation, scan_mta_peers,
+    stage_files_for_send, start_mta_advertiser_with_mode, AdvMode, DiscoveredPeer, HotspotBand,
+    ReceiveOptions, StagedSendFile, TlsPeerPolicy,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -92,6 +91,7 @@ struct Job {
     device: String,
     phase: Arc<AtomicU8>,
     progress: Option<(Arc<AtomicU64>, u64)>,
+    radio_info: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     started_at: Instant,
     handle: JoinHandle<()>,
 }
@@ -203,6 +203,20 @@ impl NearbyDesktop {
             .and_then(|(bytes, secs)| {
                 (bytes > 0 && secs >= 0.25).then_some((bytes as f64 / secs) as u64)
             });
+        let eta_secs = state.job.as_ref().and_then(|job| {
+            let (w, total) = job.progress.as_ref()?;
+            let done = w.load(Ordering::Relaxed);
+            let bps = speed_bps?;
+            (bps > 0 && *total > done).then_some((*total - done) / bps)
+        });
+        let radio = state
+            .job
+            .as_ref()
+            .and_then(|job| job.radio_info.lock().ok().and_then(|g| g.clone()));
+        let diagnostics = cfg
+            .show_network_diagnostics
+            .then(|| radio.clone())
+            .flatten();
         let requests = state
             .incoming
             .as_ref()
@@ -251,9 +265,14 @@ impl NearbyDesktop {
             "notifications": cfg.notifications_enabled,
             "progress": progress,
             "speed_bps": speed_bps,
+            "eta_secs": eta_secs,
+            "radio": radio,
+            "diagnostics": diagnostics,
+            "transfer_policy": cfg.transfer_policy,
             "send_allowed": desktop_send_allowed(&cfg),
             "keep_network": cfg.desktop_keep_network,
-            "receive_allowed": cfg.allow_single_nic_disconnect,
+            "receive_allowed": true,
+            "temp_disconnect_allowed": cfg.allow_single_nic_disconnect || cfg.allow_temp_disconnect,
             "save_dir": cfg.download_dir,
             "visible": cfg.enabled && visible,
             "devices": if cfg.enabled { devices } else { Vec::new() },
@@ -362,6 +381,7 @@ impl NearbyDesktop {
             device: String::new(),
             phase: Arc::new(AtomicU8::new(0)),
             progress: None,
+            radio_info: Arc::new(std::sync::Mutex::new(None)),
             started_at: Instant::now(),
             handle,
         });
@@ -411,6 +431,8 @@ impl NearbyDesktop {
         let progress = Arc::new(AtomicU64::new(0));
         let total = files.iter().map(|file| file.size_bytes).sum();
         let task_progress = progress.clone();
+        let radio_info = Arc::new(std::sync::Mutex::new(None));
+        let task_radio = radio_info.clone();
         let controller = self.clone();
         let policy_cancel = cancel.clone();
         let initial_keep_network = cfg.desktop_keep_network;
@@ -431,11 +453,21 @@ impl NearbyDesktop {
                 }
                 let keep_network = cfg.desktop_keep_network;
                 let mut on_event = |event: serde_json::Value| {
+                    if matches!(
+                        event["event"].as_str(),
+                        Some("p2p_go_ready" | "p2p_ap_ready" | "band_fallback")
+                    ) {
+                        if let Ok(mut guard) = task_radio.lock() {
+                            *guard = Some(event.clone());
+                        }
+                    }
                     let next =
                         if event["event"] == "p2p_ap_ready" || event["event"] == "p2p_go_ready" {
                             2
-                        } else {
+                        } else if event["event"] == "gatt_handshake_sent" {
                             3
+                        } else {
+                            task_phase.load(Ordering::Relaxed)
                         };
                     let prev = task_phase.swap(next, Ordering::Relaxed);
                     if prev != next {
@@ -449,9 +481,17 @@ impl NearbyDesktop {
                     config_allows_disconnect: !keep_network && cfg.allow_single_nic_disconnect,
                     session_user_consent: true,
                     hotspot_band: HotspotBand::default(),
+                    forced_band: None,
+                    channel_width: "auto",
+                    transfer_policy: cfg.transfer_policy,
+                    allow_band_fallback: cfg.allow_band_fallback,
+                    remember_peer_band: cfg.remember_peer_band,
+                    prefer_independent_nic: cfg.prefer_independent_nic,
+                    peer_supports_5ghz: Some(peer.supports_5ghz),
                     cancel: &token,
                     progress: Some(task_progress),
                     remember_auth: cfg.keep_network_auth == KeepNetworkAuthorization::Remember,
+                    history: Some((controller.paths.data_dir.clone(), cfg.history_max_entries)),
                 };
                 if keep_network {
                     send_files_keep_network(
@@ -525,6 +565,7 @@ impl NearbyDesktop {
             device: peer_name,
             phase,
             progress: Some((progress, total)),
+            radio_info,
             started_at: Instant::now(),
             handle,
         });
@@ -534,17 +575,13 @@ impl NearbyDesktop {
     pub(crate) async fn show(self: &Arc<Self>, signal: SignalEmitter<'static>) -> fdo::Result<()> {
         let cfg = config(&self.paths.config_file())?;
         require_enabled(&cfg)?;
-        if !cfg.allow_single_nic_disconnect {
-            return Err(fdo::Error::AccessDenied(
-                "enable single-NIC Wi-Fi switching in Nearby settings before receiving files"
-                    .into(),
-            ));
-        }
         let mut state = self.state.lock().await;
         state.ready()?;
         let (cancel, mut token) = CancellationSource::new();
         let phase = Arc::new(AtomicU8::new(0));
         let task_phase = phase.clone();
+        let radio_info = Arc::new(std::sync::Mutex::new(None));
+        let task_radio = radio_info.clone();
         let controller = self.clone();
         let dest = expand_home_path(&cfg.download_dir);
         let handle = tokio::spawn(async move {
@@ -582,6 +619,7 @@ impl NearbyDesktop {
                 let mut ssid = zeroize::Zeroizing::new(hs.ssid.clone());
                 let mut psk = zeroize::Zeroizing::new(hs.psk.clone());
                 let port = hs.port;
+                let peer_freq_mhz = hs.freq;
                 let sender_label: String = hs
                     .name
                     .as_deref()
@@ -598,113 +636,161 @@ impl NearbyDesktop {
                     task_phase.store(1, Ordering::Relaxed);
                     controller.publish(&signal).await;
                     let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
-                    let journal = JournalStore::new(&controller.paths.state_dir);
-                    let joined = join_p2p_go_session(
-                        NetworkSessionOptions {
-                            journal_store: journal,
-                            session_id: &session_id,
-                            config_allows_disconnect: cfg.allow_single_nic_disconnect,
-                            session_user_consent: cfg.allow_single_nic_disconnect,
-                            activation_timeout: Duration::from_secs(25),
-                            cancel: &token,
+                    let remember_auth =
+                        cfg.keep_network_auth == KeepNetworkAuthorization::Remember;
+
+                    // Enforce unified transfer policy on desktop receive path.
+                    let caps = ltk_nearby::probe_wireless_caps();
+                    if let Err(err) = ltk_nearby::plan_band_candidates(
+                        &caps,
+                        &ltk_nearby::BandPlanRequest {
+                            role: ltk_nearby::P2pRole::P2pClient,
+                            policy: cfg.transfer_policy,
+                            allow_band_fallback: cfg.allow_band_fallback,
+                            allow_temp_disconnect: false,
+                            prefer_independent_nic: cfg.prefer_independent_nic,
+                            forced_band: None,
+                            peer_supports_5ghz: None,
+                            peer_go_freq_mhz: peer_freq_mhz,
+                            peer_history: None,
                         },
+                    ) {
+                        ssid.zeroize();
+                        psk.zeroize();
+                        return Err(err.to_string());
+                    }
+
+                    let keep_attempt = spawn_keep_network_client(
+                        &controller.paths.state_dir,
+                        remember_auth,
                         &ssid,
                         &psk,
+                        peer_freq_mhz,
+                        &token,
+                        &session_id,
                     )
                     .await;
-                    ssid.zeroize();
-                    psk.zeroize();
-                    let mut session = joined.map_err(|e| e.to_string())?;
-                    let opts = ReceiveOptions {
-                        peer_ip: session.peer_go_ip,
-                        port,
-                        dest_dir: dest.clone(),
-                        max_total_bytes: cfg.max_total_bytes,
-                        tls_policy: TlsPeerPolicy::SessionIsolatedSelfSigned {
-                            approved_for_session: true,
-                        },
-                    };
-                    let offer_controller = controller.clone();
-                    let offer_signal = signal.clone();
-                    let offer_phase = task_phase.clone();
-                    let sender_fallback = sender_label.clone();
-                    let outcome = receive_from_p2p_sender_with_confirmation(
-                        &opts,
-                        &token,
-                        |offer| {
-                            let offer_sender = offer.sender_name.clone();
-                            let offer_name = offer.file_name.clone();
-                            let offer_count = offer.file_count;
-                            let offer_bytes = offer.total_bytes;
-                            let offer_controller = offer_controller.clone();
-                            let offer_signal = offer_signal.clone();
-                            let offer_phase = offer_phase.clone();
-                            let sender_fallback = sender_fallback.clone();
-                            async move {
-                                let (decision_tx, decision_rx) = oneshot::channel();
-                                let req_id = ltk_core::random_hex_id()
-                                    .unwrap_or_else(|_| "offer".to_string());
-                                let device_name: String = if offer_sender.trim().is_empty() {
-                                    sender_fallback
-                                } else {
-                                    offer_sender
-                                        .chars()
-                                        .filter(|c| !c.is_control())
-                                        .take(64)
-                                        .collect()
-                                };
-                                let primary_file: String = offer_name
+
+                    let confirm_fn = |offer: &ltk_nearby::IncomingTransferOffer| {
+                        let offer_sender = offer.sender_name.clone();
+                        let offer_name = offer.file_name.clone();
+                        let offer_count = offer.file_count;
+                        let offer_bytes = offer.total_bytes;
+                        let offer_controller = controller.clone();
+                        let offer_signal = signal.clone();
+                        let offer_phase = task_phase.clone();
+                        let sender_fallback = sender_label.clone();
+                        async move {
+                            let (decision_tx, decision_rx) = oneshot::channel();
+                            let req_id =
+                                ltk_core::random_hex_id().unwrap_or_else(|_| "offer".to_string());
+                            let device_name: String = if offer_sender.trim().is_empty() {
+                                sender_fallback
+                            } else {
+                                offer_sender
                                     .chars()
                                     .filter(|c| !c.is_control())
-                                    .take(120)
-                                    .collect();
-                                {
-                                    let mut state = offer_controller.state.lock().await;
-                                    if state.closed {
-                                        return false;
-                                    }
-                                    state.incoming = Some(IncomingOfferState {
-                                        id: req_id,
-                                        device: device_name,
-                                        file_count: offer_count,
-                                        total_bytes: offer_bytes,
-                                        primary_file,
-                                        decision_tx: Some(decision_tx),
-                                    });
+                                    .take(64)
+                                    .collect()
+                            };
+                            let primary_file: String = offer_name
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(120)
+                                .collect();
+                            {
+                                let mut state = offer_controller.state.lock().await;
+                                if state.closed {
+                                    return false;
                                 }
-                                offer_phase.store(2, Ordering::Relaxed);
-                                offer_controller.publish(&offer_signal).await;
-                                let accepted = matches!(
-                                    tokio::time::timeout(OFFER_DECISION_TIMEOUT, decision_rx).await,
-                                    Ok(Ok(true))
-                                );
-                                {
-                                    let mut state = offer_controller.state.lock().await;
-                                    state.incoming = None;
-                                }
-                                if accepted {
-                                    offer_phase.store(3, Ordering::Relaxed);
-                                }
-                                offer_controller.publish(&offer_signal).await;
-                                accepted
+                                state.incoming = Some(IncomingOfferState {
+                                    id: req_id,
+                                    device: device_name,
+                                    file_count: offer_count,
+                                    total_bytes: offer_bytes,
+                                    primary_file,
+                                    decision_tx: Some(decision_tx),
+                                });
                             }
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string());
-                    let teardown = session.teardown().await.map_err(|e| e.to_string());
-                    match (outcome, teardown) {
-                        (Ok(done), Ok(())) => {
-                            let first = done
-                                .files
-                                .first()
-                                .map(|f| f.final_path.clone())
-                                .unwrap_or_else(|| dest.clone());
-                            Ok((first, dest, done.files.len()))
+                            offer_phase.store(2, Ordering::Relaxed);
+                            offer_controller.publish(&offer_signal).await;
+                            let accepted = matches!(
+                                tokio::time::timeout(OFFER_DECISION_TIMEOUT, decision_rx).await,
+                                Ok(Ok(true))
+                            );
+                            {
+                                let mut state = offer_controller.state.lock().await;
+                                state.incoming = None;
+                            }
+                            if accepted {
+                                offer_phase.store(3, Ordering::Relaxed);
+                            }
+                            offer_controller.publish(&offer_signal).await;
+                            accepted
                         }
-                        (Err(err), Ok(())) => Err(err),
-                        (Ok(_), Err(te)) => Err(format!("Received files, but network restore failed: {te}")),
-                        (Err(err), Err(te)) => Err(format!("{err}; network restore failed: {te}")),
+                    };
+
+                    match keep_attempt {
+                        Ok((helper, client)) => {
+                            let actual_freq = client.frequency_mhz.or(peer_freq_mhz);
+                            if let Ok(mut guard) = task_radio.lock() {
+                                *guard = Some(json!({
+                                    "event": "p2p_network_joined",
+                                    "keep_network": true,
+                                    "role": "P2P-client",
+                                    "interface": client.group_ifname,
+                                    "frequency_mhz": actual_freq,
+                                    "channel": actual_freq.and_then(ltk_nearby::freq_to_channel),
+                                    "band": actual_freq.and_then(ltk_nearby::WifiBand::from_freq_mhz).map(|b| b.label()),
+                                    "width_mhz": client.width_mhz,
+                                    "route_isolated": client.route_isolated,
+                                    "subnet_collisions": client.subnet_collisions,
+                                }));
+                            }
+                            ssid.zeroize();
+                            psk.zeroize();
+                            let opts = ReceiveOptions {
+                                peer_ip: client.peer_go_ip,
+                                port,
+                                dest_dir: dest.clone(),
+                                max_total_bytes: cfg.max_total_bytes,
+                                tls_policy: TlsPeerPolicy::SessionIsolatedSelfSigned {
+                                    approved_for_session: true,
+                                },
+                            };
+                            let outcome = receive_from_p2p_sender_with_confirmation(
+                                &opts, &token, confirm_fn,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let teardown = helper.shutdown().await;
+                            match (outcome, teardown) {
+                                (Ok(done), Ok(())) => {
+                                    let first = done
+                                        .files
+                                        .first()
+                                        .map(|f| f.final_path.clone())
+                                        .unwrap_or_else(|| dest.clone());
+                                    Ok((first, dest, done.files.len()))
+                                }
+                                (Err(err), Ok(())) => Err(err),
+                                (Ok(_), Err(te)) => Err(format!(
+                                    "Received files, but P2P-client teardown failed: {te}"
+                                )),
+                                (Err(err), Err(te)) => {
+                                    Err(format!("{err}; P2P-client teardown failed: {te}"))
+                                }
+                            }
+                        }
+                        Err(keep_err) => {
+                            // Never silently fall back to disconnecting Wi-Fi without explicit
+                            // per-session consent from the user.
+                            ssid.zeroize();
+                            psk.zeroize();
+                            Err(format!(
+                                "Keep-network P2P-client receive failed ({keep_err}). Wi-Fi was kept connected; temporary disconnect requires explicit per-session consent."
+                            ))
+                        }
                     }
                 }
                 .await;
@@ -741,6 +827,7 @@ impl NearbyDesktop {
             device: "Waiting for sender".into(),
             phase,
             progress: None,
+            radio_info,
             started_at: Instant::now(),
             handle,
         });

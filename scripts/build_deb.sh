@@ -119,7 +119,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, wpasupplicant, dbus, polkitd, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
+Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, wpasupplicant, dbus, polkitd, pkexec, dnsmasq-base, dhcpcd-base, iproute2, systemd, fontconfig, libglib2.0-bin
 Recommends: gsettings-desktop-schemas, zenity
 Suggests: tesseract-ocr, tesseract-ocr-chi-sim, tesseract-ocr-eng, ffmpeg, wl-clipboard | xclip | xsel
 Description: Pure-Rust native Linux efficiency toolkit
