@@ -21,12 +21,15 @@ fi
 PKG_NAME="linuxtoolkit"
 DEB_NAME="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin target/release/ltk-font-settings; do
+for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin target/release/ltk-font-settings target/release/ltk-search target/release/ltk-clipboard target/release/ltk-image; do
   if [ ! -f "$bin" ] || [ ! -x "$bin" ] || [ -L "$bin" ]; then
     echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline --features ltk-fonts/desktop-gui first)" >&2
     exit 1
   fi
 done
+if command -v desktop-file-validate >/dev/null 2>&1; then
+  desktop-file-validate desktop/org.linuxtoolkit.FontSettings.desktop
+fi
 for required in LICENSE README.md docs/architecture.md \
   desktop/org.linuxtoolkit.FontSettings.desktop \
   desktop/polkit/50-linuxtoolkit-nearby-helper.rules \
@@ -89,6 +92,9 @@ mkdir -p \
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
 install -m 0755 target/release/ltk-font-settings "${STAGE}/usr/bin/ltk-font-settings"
+install -m 0755 target/release/ltk-search "${STAGE}/usr/bin/ltk-search"
+install -m 0755 target/release/ltk-clipboard "${STAGE}/usr/bin/ltk-clipboard"
+install -m 0755 target/release/ltk-image "${STAGE}/usr/bin/ltk-image"
 install -m 0644 desktop/org.linuxtoolkit.FontSettings.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.FontSettings.desktop"
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
 install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
@@ -113,8 +119,9 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
+Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
 Recommends: gsettings-desktop-schemas, zenity
+Suggests: tesseract-ocr, tesseract-ocr-chi-sim, tesseract-ocr-eng, ffmpeg, wl-clipboard | xclip | xsel
 Description: Pure-Rust native Linux efficiency toolkit
  Modular Linux-native productivity suite featuring file search, clipboard
  history, screenshot/OCR/translation, media recording, optional GNOME Shell 46
@@ -130,6 +137,9 @@ if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable --now ltk-nearby-recover.timer >/dev/null 2>&1 || true
   systemctl start --no-block ltk-nearby-recover.service >/dev/null 2>&1 || true
+fi
+if [ "$1" = "configure" ] && command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
 fi
 exit 0
 POSTINST
@@ -173,6 +183,11 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
   fi
   rmdir /run/ltk-nearby-helper 2>/dev/null || true
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+  fi
 fi
 exit 0
 POSTRM

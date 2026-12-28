@@ -23,8 +23,8 @@
 
 use clap::{Parser, Subcommand};
 use ltk_nearby_helper::{
-    polkit_rule_path_for_user, rule_is_current_safe, rule_needs_migration, username_for_uid,
-    validate_self_is_trusted_helper, LEGACY_POLKIT_RULE_PATH,
+    polkit_rule_path_for_user, read_bounded, rule_is_current_safe, rule_needs_migration,
+    username_for_uid, validate_self_is_trusted_helper, LEGACY_POLKIT_RULE_PATH, MAX_RULE_BYTES,
 };
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,7 @@ const GROUP_START_TIMEOUT: Duration = Duration::from_secs(15);
 const GROUP_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+const MAX_POLICY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -573,13 +574,9 @@ fn remove_own_policy_file() -> Result<bool, String> {
                     "{POLICY_PATH} is not a regular file; refusing removal"
                 ));
             }
-            let mut existing = String::new();
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(path)
-                .and_then(|mut f| f.read_to_string(&mut existing))
+            let existing = read_bounded(path, MAX_POLICY_BYTES)
                 .map_err(|e| format!("cannot read {POLICY_PATH}: {e}"))?;
+            let existing = String::from_utf8_lossy(&existing);
             if !policy_is_ours(&existing) {
                 return Err(format!(
                     "{POLICY_PATH} was not created by LinuxToolKit; refusing removal"
@@ -711,8 +708,9 @@ fn migrate_legacy_polkit_rule() -> Result<bool, String> {
             "{LEGACY_POLKIT_RULE_PATH} is not a regular file; refusing migration"
         ));
     }
-    let content = fs::read_to_string(path)
+    let content = read_bounded(path, MAX_RULE_BYTES)
         .map_err(|e| format!("cannot read {LEGACY_POLKIT_RULE_PATH}: {e}"))?;
+    let content = String::from_utf8_lossy(&content);
     if !rule_needs_migration(&content) {
         return Ok(false);
     }
@@ -821,9 +819,9 @@ fn recover_stale_resources(requester_uid: u32) -> Result<(), String> {
             // even if the file was already removed (the in-memory policy may still be active).
             match fs::symlink_metadata(POLICY_PATH) {
                 Ok(_) => {
-                    let content = fs::read_to_string(POLICY_PATH)
+                    let content = read_bounded(Path::new(POLICY_PATH), MAX_POLICY_BYTES)
                         .map_err(|e| format!("cannot inspect {POLICY_PATH}: {e}"))?;
-                    if !policy_is_ours(&content) {
+                    if !policy_is_ours(&String::from_utf8_lossy(&content)) {
                         return Err(format!(
                             "{POLICY_PATH} was replaced by a foreign file; refusing recovery"
                         ));
@@ -836,20 +834,20 @@ fn recover_stale_resources(requester_uid: u32) -> Result<(), String> {
             reload_dbus()?;
             journal.policy_installed = false;
             journal.save()?;
-        } else if Path::new(POLICY_PATH).exists() {
-            let content = fs::read_to_string(POLICY_PATH)
+        } else if fs::symlink_metadata(POLICY_PATH).is_ok() {
+            let content = read_bounded(Path::new(POLICY_PATH), MAX_POLICY_BYTES)
                 .map_err(|e| format!("cannot inspect {POLICY_PATH}: {e}"))?;
-            if policy_is_ours(&content) {
+            if policy_is_ours(&String::from_utf8_lossy(&content)) {
                 remove_own_policy_file()?;
                 reload_dbus()?;
             }
         }
         Journal::remove_file()?;
-    } else if Path::new(POLICY_PATH).exists() {
+    } else if fs::symlink_metadata(POLICY_PATH).is_ok() {
         // No journal (e.g. after reboot): only remove a policy file that exactly matches ours.
-        let content = fs::read_to_string(POLICY_PATH)
+        let content = read_bounded(Path::new(POLICY_PATH), MAX_POLICY_BYTES)
             .map_err(|e| format!("cannot inspect {POLICY_PATH}: {e}"))?;
-        if policy_is_ours(&content) {
+        if policy_is_ours(&String::from_utf8_lossy(&content)) {
             remove_own_policy_file()?;
             reload_dbus()?;
         }
@@ -1202,9 +1200,10 @@ fn rule_current_for_caller() -> bool {
     let Ok(path) = polkit_rule_path_for_user(&username) else {
         return false;
     };
-    let Ok(content) = fs::read_to_string(&path) else {
+    let Ok(content) = read_bounded(&path, MAX_RULE_BYTES) else {
         return false;
     };
+    let content = String::from_utf8_lossy(&content);
     rule_is_current_safe(&content) && content.contains(&format!("subject.user == \"{username}\""))
 }
 
@@ -1219,6 +1218,7 @@ struct GoSession {
     frequency_mhz: u32,
     dnsmasq: Option<Child>,
     stopped: bool,
+    ownership_conflict: bool,
 }
 
 impl GoSession {
@@ -1413,6 +1413,7 @@ impl GoSession {
             frequency_mhz: group.frequency_mhz,
             dnsmasq: None,
             stopped: false,
+            ownership_conflict: false,
         })
     }
 
@@ -1513,6 +1514,7 @@ impl GoSession {
             None
         };
         if interface_exists(&self.ifname) && observed != self.ifindex {
+            self.ownership_conflict = true;
             failure.get_or_insert(format!(
                 "interface {} ifindex changed since creation; refusing to remove it",
                 self.ifname
@@ -1560,6 +1562,20 @@ impl GoSession {
     }
 }
 
+fn should_remove_group_on_drop(
+    stopped: bool,
+    ownership_conflict: bool,
+    exists: bool,
+    expected_ifindex: Option<u32>,
+    observed_ifindex: Option<u32>,
+) -> bool {
+    !stopped
+        && !ownership_conflict
+        && exists
+        && expected_ifindex.is_some()
+        && observed_ifindex == expected_ifindex
+}
+
 impl Drop for GoSession {
     fn drop(&mut self) {
         if self.stopped {
@@ -1569,7 +1585,24 @@ impl Drop for GoSession {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = wpa_command(&self.control, &format!("P2P_GROUP_REMOVE {}", self.ifname));
+        if self.ownership_conflict {
+            return;
+        }
+        let exists = interface_exists(&self.ifname);
+        let observed = if exists {
+            read_ifindex(&self.ifname)
+        } else {
+            None
+        };
+        if should_remove_group_on_drop(
+            self.stopped,
+            self.ownership_conflict,
+            exists,
+            self.ifindex,
+            observed,
+        ) {
+            let _ = wpa_command(&self.control, &format!("P2P_GROUP_REMOVE {}", self.ifname));
+        }
     }
 }
 
@@ -1697,5 +1730,45 @@ mod tests {
             vec!["p2p-wlp0s20-7".to_string()]
         );
         assert!(new_p2p_ifaces(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn drop_refuses_group_removal_on_ownership_or_ifindex_mismatch() {
+        assert!(should_remove_group_on_drop(
+            false,
+            false,
+            true,
+            Some(7),
+            Some(7)
+        ));
+        assert!(!should_remove_group_on_drop(
+            true,
+            false,
+            true,
+            Some(7),
+            Some(7)
+        ));
+        assert!(!should_remove_group_on_drop(
+            false,
+            true,
+            true,
+            Some(7),
+            Some(7)
+        ));
+        assert!(!should_remove_group_on_drop(
+            false,
+            false,
+            false,
+            Some(7),
+            None
+        ));
+        assert!(!should_remove_group_on_drop(
+            false,
+            false,
+            true,
+            Some(7),
+            Some(8)
+        ));
+        assert!(!should_remove_group_on_drop(false, false, true, None, None));
     }
 }

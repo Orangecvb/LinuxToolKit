@@ -15,10 +15,11 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// Returns whether `path` exists as a regular file.
+/// Returns whether `path` exists as an executable regular file (following symlinks).
 pub fn executable_exists(path: &str) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_file())
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
 }
 

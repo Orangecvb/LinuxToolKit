@@ -71,6 +71,9 @@ pub struct ImportResult {
     pub font: ImportedFont,
     /// Whether `fc-cache -f <store>` succeeded after the change.
     pub cache_refreshed: bool,
+    /// Error message when `fc-cache` failed (absent on success or when not run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_error: Option<String>,
 }
 
 /// Outcome of removing one imported font.
@@ -80,6 +83,9 @@ pub struct RemoveResult {
     pub removed: ImportedFont,
     /// Whether `fc-cache -f <store>` succeeded after removal.
     pub cache_refreshed: bool,
+    /// Error message when `fc-cache` failed (absent on success or when not run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_error: Option<String>,
 }
 
 /// Dedicated user font store under `$XDG_DATA_HOME/fonts/linuxtoolkit`.
@@ -184,6 +190,47 @@ impl FontStore {
                         manifest.schema_version
                     )));
                 }
+                if manifest.fonts.len() > MAX_IMPORTED_FONTS {
+                    return Err(FontError::Conflict(format!(
+                        "font manifest exceeds maximum entry count {MAX_IMPORTED_FONTS}"
+                    )));
+                }
+                let mut seen_files = HashSet::with_capacity(manifest.fonts.len());
+                let mut seen_hashes = HashSet::with_capacity(manifest.fonts.len());
+                for font in &manifest.fonts {
+                    if !is_safe_single_name(&font.file)
+                        || sanitize_font_name(&font.file).is_err()
+                        || font.file != font.file.trim()
+                    {
+                        return Err(FontError::Conflict(format!(
+                            "font manifest contains unsafe file name {:?}",
+                            font.file
+                        )));
+                    }
+                    if !seen_files.insert(font.file.as_str()) {
+                        return Err(FontError::Conflict(format!(
+                            "font manifest contains duplicate file entry {:?}",
+                            font.file
+                        )));
+                    }
+                    if font.sha256.len() != 64
+                        || !font
+                            .sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(FontError::Conflict(format!(
+                            "font manifest contains invalid SHA-256 entry {}",
+                            font.sha256
+                        )));
+                    }
+                    if !seen_hashes.insert(font.sha256.to_ascii_lowercase()) {
+                        return Err(FontError::Conflict(format!(
+                            "font manifest contains duplicate SHA-256 entry {}",
+                            font.sha256
+                        )));
+                    }
+                }
                 Ok(manifest)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ImportManifest::default()),
@@ -285,6 +332,12 @@ impl FontStore {
         // Duplicate content already recorded in the manifest (only if the recorded file still
         // exists with identical content; a missing/replaced file is re-imported below).
         if let Some(existing) = manifest.fonts.iter().find(|font| font.sha256 == sha256) {
+            if !is_safe_single_name(&existing.file) || sanitize_font_name(&existing.file).is_err() {
+                return Err(FontError::Conflict(format!(
+                    "manifest contains unsafe file name {:?}",
+                    existing.file
+                )));
+            }
             let existing_path = self.root.join(&existing.file);
             let still_matches = fs::symlink_metadata(&existing_path)
                 .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
@@ -298,6 +351,7 @@ impl FontStore {
                     duplicate_of: Some(existing.file.clone()),
                     font: existing.clone(),
                     cache_refreshed: false,
+                    cache_error: None,
                 });
             }
         }
@@ -325,6 +379,7 @@ impl FontStore {
                         duplicate_of: Some(font.file.clone()),
                         font,
                         cache_refreshed: false,
+                        cache_error: None,
                     });
                 }
                 let mut candidate = self.root.join(unique_name(&file_name, &sha256));
@@ -373,7 +428,10 @@ impl FontStore {
             let _ = fs::remove_file(&destination);
             return Err(err);
         }
-        let cache_refreshed = self.refresh_cache().is_ok();
+        let (cache_refreshed, cache_error) = match self.refresh_cache() {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
         Ok(ImportResult {
             imported: true,
             duplicate_of: None,
@@ -383,6 +441,7 @@ impl FontStore {
                 .cloned()
                 .ok_or_else(|| FontError::Io("manifest update lost record".into()))?,
             cache_refreshed,
+            cache_error,
         })
     }
 
@@ -398,20 +457,38 @@ impl FontStore {
         }
         let _lock = self.lock_store()?;
         let mut manifest = self.load_manifest()?;
-        let index = manifest
-            .fonts
-            .iter()
-            .position(|font| {
-                font.file == selector
-                    || (selector.len() >= 8
-                        && selector.len() <= 64
-                        && font.sha256.starts_with(&selector.to_ascii_lowercase()))
-            })
-            .ok_or_else(|| {
-                FontError::Conflict(format!(
-                    "no LinuxToolKit-imported font matches {selector:?}"
-                ))
-            })?;
+        let index = if let Some(exact) =
+            manifest.fonts.iter().position(|font| font.file == selector)
+        {
+            exact
+        } else if selector.len() >= 8 && selector.len() <= 64 {
+            let prefix = selector.to_ascii_lowercase();
+            let matches: Vec<usize> = manifest
+                .fonts
+                .iter()
+                .enumerate()
+                .filter(|(_, font)| font.sha256.starts_with(&prefix))
+                .map(|(idx, _)| idx)
+                .collect();
+            match matches.as_slice() {
+                [] => {
+                    return Err(FontError::Conflict(format!(
+                        "no LinuxToolKit-imported font matches {selector:?}"
+                    )))
+                }
+                [only] => *only,
+                _ => {
+                    return Err(FontError::Conflict(format!(
+                        "selector {selector:?} matches {} imported fonts; provide a longer SHA-256 prefix or exact file name",
+                        matches.len()
+                    )))
+                }
+            }
+        } else {
+            return Err(FontError::Conflict(format!(
+                "no LinuxToolKit-imported font matches {selector:?}"
+            )));
+        };
         let record = manifest.fonts[index].clone();
         if !is_safe_single_name(&record.file) || sanitize_font_name(&record.file).is_err() {
             return Err(FontError::Conflict(format!(
@@ -455,10 +532,14 @@ impl FontStore {
         }
         manifest.fonts.remove(index);
         self.save_manifest(&manifest)?;
-        let cache_refreshed = self.refresh_cache().is_ok();
+        let (cache_refreshed, cache_error) = match self.refresh_cache() {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
         Ok(RemoveResult {
             removed: record,
             cache_refreshed,
+            cache_error,
         })
     }
 
@@ -573,24 +654,26 @@ fn validate_font_container(path: &Path, ext: &str, file_len: u64) -> Result<()> 
         // Offset entries follow the 12-byte prefix. TTC v2's DSIG fields come after them.
         file.read_exact(&mut raw)
             .map_err(|_| FontError::Invalid("cannot read TTC face offsets".into()))?;
-        for chunk in raw.chunks_exact(4) {
-            let offset = u64::from(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let mut budget: u64 = 16 * 1024 * 1024;
+        for chunk in raw.as_chunks::<4>().0 {
+            let offset = u64::from(u32::from_be_bytes(*chunk));
             if offset < header_len {
                 return Err(FontError::Invalid(
                     "TTC face offset points inside the collection header".into(),
                 ));
             }
-            validate_sfnt_at(&mut file, offset, file_len)?;
+            validate_sfnt_at(&mut file, offset, file_len, &mut budget)?;
         }
         Ok(())
     } else {
-        validate_sfnt_header(&header, file_len)?;
+        let mut budget: u64 = 16 * 1024 * 1024;
+        validate_sfnt_tables(&mut file, 0, &header, file_len, &mut budget)?;
         Ok(())
     }
 }
 
-fn validate_sfnt_at(file: &mut File, offset: u64, file_len: u64) -> Result<()> {
-    if offset.saturating_add(12) > file_len {
+fn validate_sfnt_at(file: &mut File, offset: u64, file_len: u64, budget: &mut u64) -> Result<()> {
+    if offset.checked_add(12).is_none_or(|end| end > file_len) {
         return Err(FontError::Invalid(
             "TTC face offset points beyond file size".into(),
         ));
@@ -599,10 +682,48 @@ fn validate_sfnt_at(file: &mut File, offset: u64, file_len: u64) -> Result<()> {
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.read_exact(&mut header))
         .map_err(|_| FontError::Invalid("cannot read TTC face header".into()))?;
-    validate_sfnt_header(&header, file_len.saturating_sub(offset))
+    validate_sfnt_tables(file, offset, &header, file_len, budget)
 }
 
-fn validate_sfnt_header(header: &[u8; 12], remaining_len: u64) -> Result<()> {
+fn validate_sfnt_tables(
+    file: &mut File,
+    offset: u64,
+    header: &[u8; 12],
+    file_len: u64,
+    budget: &mut u64,
+) -> Result<()> {
+    let num_tables = validate_sfnt_header(header, file_len.saturating_sub(offset))?;
+    let dir_len = usize::from(num_tables) * 16;
+    if (dir_len as u64) > *budget {
+        return Err(FontError::Invalid(
+            "font collection table directories exceed validation budget".into(),
+        ));
+    }
+    *budget -= dir_len as u64;
+    let mut directory = vec![0u8; dir_len];
+    file.read_exact(&mut directory)
+        .map_err(|_| FontError::Invalid("cannot read font table directory".into()))?;
+    for record in directory.as_chunks::<16>().0 {
+        // Per OpenType/TTC specification, table offsets are relative to file start.
+        let table_offset = u64::from(u32::from_be_bytes([
+            record[8], record[9], record[10], record[11],
+        ]));
+        let table_len = u64::from(u32::from_be_bytes([
+            record[12], record[13], record[14], record[15],
+        ]));
+        let end = table_offset
+            .checked_add(table_len)
+            .ok_or_else(|| FontError::Invalid("font table entry overflows file bounds".into()))?;
+        if end > file_len {
+            return Err(FontError::Invalid(
+                "font table entry exceeds file size".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sfnt_header(header: &[u8; 12], remaining_len: u64) -> Result<u16> {
     let version = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     const TRUETYPE: u32 = 0x0001_0000;
     const OTTO: u32 = u32::from_be_bytes(*b"OTTO");
@@ -625,7 +746,7 @@ fn validate_sfnt_header(header: &[u8; 12], remaining_len: u64) -> Result<()> {
             "font table directory exceeds file size".into(),
         ));
     }
-    Ok(())
+    Ok(num_tables)
 }
 
 fn sanitize_font_name(raw: &str) -> Result<String> {
@@ -1053,6 +1174,113 @@ mod tests {
             panic!("write fake: {e}");
         }
         assert!(store.import(&fake).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_manifest_path_traversal() {
+        let dir = temp_dir("manifest-traversal");
+        let store_dir = dir.join("store");
+        assert!(fs::create_dir_all(&store_dir).is_ok());
+        let manifest = ImportManifest {
+            schema_version: 1,
+            fonts: vec![ImportedFont {
+                file: "../../etc/passwd".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 12,
+                imported_at: "2026-12-28T00:00:00Z".into(),
+            }],
+        };
+        assert!(fs::write(
+            store_dir.join(".linuxtoolkit-fonts.json"),
+            serde_json::to_vec(&manifest).unwrap_or_default(),
+        )
+        .is_ok());
+        let store = FontStore::new(store_dir);
+        assert!(matches!(store.list(), Err(FontError::Conflict(_))));
+        let source = dir.join("good.ttf");
+        assert!(fs::write(&source, minimal_ttf()).is_ok());
+        assert!(matches!(store.import(&source), Err(FontError::Conflict(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_ambiguous_sha256_prefix_on_remove() {
+        let dir = temp_dir("ambiguous-prefix");
+        let store_dir = dir.join("store");
+        assert!(fs::create_dir_all(&store_dir).is_ok());
+        let shared = "deadbeef0000";
+        let manifest = ImportManifest {
+            schema_version: 1,
+            fonts: vec![
+                ImportedFont {
+                    file: "A.ttf".into(),
+                    sha256: format!("{shared}{}", "1".repeat(64 - shared.len())),
+                    size_bytes: 44,
+                    imported_at: "2026-12-28T00:00:00Z".into(),
+                },
+                ImportedFont {
+                    file: "B.ttf".into(),
+                    sha256: format!("{shared}{}", "2".repeat(64 - shared.len())),
+                    size_bytes: 44,
+                    imported_at: "2026-12-28T00:00:00Z".into(),
+                },
+            ],
+        };
+        assert!(fs::write(
+            store_dir.join(".linuxtoolkit-fonts.json"),
+            serde_json::to_vec(&manifest).unwrap_or_default(),
+        )
+        .is_ok());
+        let store = FontStore::new(store_dir);
+        assert!(matches!(
+            store.remove(shared),
+            Err(FontError::Conflict(msg)) if msg.contains("matches 2")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_sfnt_table_offsets_for_ttf_and_ttc() {
+        let dir = temp_dir("table-bounds");
+        // Single-face TTF with truncated table record.
+        let mut bad_ttf = minimal_ttf();
+        bad_ttf[20..24].copy_from_slice(&32u32.to_be_bytes());
+        bad_ttf[24..28].copy_from_slice(&64u32.to_be_bytes());
+        let bad_ttf_path = dir.join("bad.ttf");
+        assert!(fs::write(&bad_ttf_path, &bad_ttf).is_ok());
+        assert!(validate_font_container(&bad_ttf_path, "ttf", bad_ttf.len() as u64).is_err());
+
+        // Valid TTC where face 2 shares a table located before face 2 (offsets from file start).
+        let first_offset: u32 = 20;
+        let second_offset: u32 = first_offset + 28;
+        let shared_table_offset: u32 = second_offset + 28;
+        let shared_table_len: u32 = 16;
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&2u32.to_be_bytes());
+        ttc.extend_from_slice(&first_offset.to_be_bytes());
+        ttc.extend_from_slice(&second_offset.to_be_bytes());
+        for _ in 0..2 {
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&1u16.to_be_bytes());
+            ttc.extend_from_slice(&[0u8; 6]);
+            ttc.extend_from_slice(b"cmap");
+            ttc.extend_from_slice(&0u32.to_be_bytes());
+            ttc.extend_from_slice(&shared_table_offset.to_be_bytes());
+            ttc.extend_from_slice(&shared_table_len.to_be_bytes());
+        }
+        ttc.resize(ttc.len() + shared_table_len as usize, 0);
+        let ttc_path = dir.join("shared.ttc");
+        assert!(fs::write(&ttc_path, &ttc).is_ok());
+        assert!(validate_font_container(&ttc_path, "ttc", ttc.len() as u64).is_ok());
+
+        // Truncated table entry inside TTC face must fail.
+        let bad_len = shared_table_len + 1;
+        let face2_len_pos = second_offset as usize + 24;
+        ttc[face2_len_pos..face2_len_pos + 4].copy_from_slice(&bad_len.to_be_bytes());
+        assert!(fs::write(&ttc_path, &ttc).is_ok());
+        assert!(validate_font_container(&ttc_path, "ttc", ttc.len() as u64).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

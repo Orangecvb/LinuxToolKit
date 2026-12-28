@@ -170,12 +170,24 @@ pub async fn scan_mta_peers(
         .await
         .map_err(|_| NearbyError::Timeout("BlueZ adapter proxy timed out".into()))?
         .map_err(|err| NearbyError::Unavailable(format!("BlueZ adapter unavailable: {err}")))?;
-        if tokio::time::timeout(DBUS_TIMEOUT, proxy.call::<_, _, ()>("StartDiscovery", &()))
+        match tokio::time::timeout(DBUS_TIMEOUT, proxy.call::<_, _, ()>("StartDiscovery", &()))
             .await
-            .is_ok_and(|r| r.is_ok())
         {
-            guard.proxy = Some(proxy);
-            tokio::time::sleep(bounded).await;
+            Ok(Ok(())) => {
+                guard.proxy = Some(proxy);
+                tokio::time::sleep(bounded).await;
+            }
+            Ok(Err(e)) if e.to_string().contains("InProgress") => {
+                tokio::time::sleep(bounded).await;
+            }
+            Ok(Err(e)) => {
+                return Err(NearbyError::Unavailable(format!(
+                    "BLE StartDiscovery failed: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(NearbyError::Timeout("BLE StartDiscovery timed out".into()));
+            }
         }
     }
 

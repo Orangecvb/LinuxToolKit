@@ -29,13 +29,14 @@ export component PreviewSample inherits Window {
 export component FontSettings inherits Window {
     title: "LinuxToolKit · 字体设置";
     preferred-width: 760px;
-    preferred-height: 720px;
-    min-width: 620px;
-    min-height: 690px;
+    preferred-height: 760px;
+    min-width: 680px;
+    min-height: 730px;
     background: Palette.background;
     in-out property <int> slot;
     in-out property <string> query;
     in property <[string]> faces;
+    in property <bool> faces-truncated;
     in-out property <int> face-index: -1;
     in-out property <string> family;
     in-out property <string> size-text: "12";
@@ -46,6 +47,7 @@ export component FontSettings inherits Window {
     in-out property <int> text-scale: 100;
     in-out property <int> antialias;
     in-out property <int> hinting;
+    in-out property <int> rgba-order;
     in-out property <float> width-percent: 100;
     in-out property <float> spacing;
     in property <bool> advanced-ready;
@@ -80,8 +82,8 @@ export component FontSettings inherits Window {
     callback reset-advanced();
 
     VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
+        padding: 20px;
+        spacing: 10px;
         HorizontalLayout {
             spacing: 12px;
             Text { text: "字体设置"; color: Palette.foreground; font-size: 26px; font-weight: 700; vertical-alignment: center; }
@@ -109,6 +111,12 @@ export component FontSettings inherits Window {
                 selected => { root.choose(self.current-index); }
             }
         }
+        if root.faces-truncated: Text {
+            text: "结果已截断，仅显示前 120 项；请输入更具体的关键词缩小范围。";
+            color: Palette.foreground;
+            font-size: 11px;
+            opacity: 0.75;
+        }
         HorizontalLayout {
             spacing: 12px;
             Text {
@@ -127,7 +135,7 @@ export component FontSettings inherits Window {
             }
         }
         HorizontalLayout {
-            spacing: 10px;
+            spacing: 8px;
             Text { text: "缩放 %"; color: Palette.foreground; vertical-alignment: center; }
             SpinBox {
                 minimum: 50; maximum: 300;
@@ -147,16 +155,25 @@ export component FontSettings inherits Window {
                 enabled: !root.busy;
                 selected => { root.changed(); }
             }
+            ComboBox {
+                model: ["RGB", "BGR", "VRGB", "VBGR", "RGBA"];
+                current-index <=> root.rgba-order;
+                enabled: !root.busy;
+                selected => { root.changed(); }
+            }
         }
         Rectangle {
             height: 164px;
             background: white;
             border-radius: 6px;
             clip: true;
+            property <length> base-width: Math.min(600px, self.width - 16px);
+            property <length> base-height: self.base-width * 144 / 600;
             Image {
-                x: 8px; y: 10px;
-                width: 600px * root.preview-ratio;
-                height: 144px;
+                x: 8px;
+                y: (parent.height - parent.base-height) / 2;
+                width: parent.base-width * root.preview-ratio;
+                height: parent.base-height;
                 image-fit: fill;
                 source: root.preview;
             }
@@ -174,6 +191,23 @@ export component FontSettings inherits Window {
             Slider { enabled: !root.busy; minimum: 0; maximum: 4; step: 0.1; value <=> root.spacing; }
         }
         HorizontalLayout {
+            spacing: 6px;
+            Text { text: "快捷字宽"; color: Palette.foreground; vertical-alignment: center; }
+            Button { text: "100%"; enabled: !root.busy; clicked => { root.width-percent = 100; } }
+            Button { text: "95%"; enabled: !root.busy; clicked => { root.width-percent = 95; } }
+            Button { text: "90%"; enabled: !root.busy; clicked => { root.width-percent = 90; } }
+            Button { text: "85%"; enabled: !root.busy; clicked => { root.width-percent = 85; } }
+            Button { text: "80%"; enabled: !root.busy; clicked => { root.width-percent = 80; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Text {
+            text: "全局字宽同样影响等宽字体（如终端），保存后部分应用需重启。";
+            color: Palette.foreground;
+            font-size: 11px;
+            opacity: 0.8;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
             spacing: 10px;
             Text {
                 text: root.advanced-error != "" ? root.advanced-error :
@@ -184,8 +218,8 @@ export component FontSettings inherits Window {
                 wrap: word-wrap;
             }
             Button {
-                text: "恢复默认";
-                enabled: root.enabled && root.advanced-ready && !root.busy;
+                text: "重置字距与字宽";
+                enabled: root.enabled && !root.busy;
                 clicked => { root.reset-advanced(); }
             }
             Button {

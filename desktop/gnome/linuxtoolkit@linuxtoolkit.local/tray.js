@@ -74,27 +74,27 @@ export class TrayLayer {
         this._manage = new PopupMenu.PopupSubMenuMenuItem('Manage tray icons');
         this._button.menu.addMenuItem(this._manage);
         const fontSettingsId = 'org.linuxtoolkit.FontSettings.desktop';
-        if (Shell.AppSystem.get_default().lookup_app(fontSettingsId)) {
-            this._button.menu.addAction('字体设置…', () => {
-                if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
-                    return;
-                try {
-                    const app = Shell.AppSystem.get_default().lookup_app(fontSettingsId);
-                    if (app)
-                        app.activate();
-                    else
-                        Main.notifyError('LinuxToolKit', '字体设置启动项不可用。');
-                } catch (error) {
-                    Main.notifyError('LinuxToolKit', error.message);
-                }
-            }, 'preferences-desktop-font-symbolic');
-        }
+        this._fontSettingsItem = this._button.menu.addAction('字体设置…', () => {
+            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+                return;
+            try {
+                const app = Shell.AppSystem.get_default().lookup_app(fontSettingsId);
+                if (app)
+                    app.activate();
+                else
+                    Main.notifyError('LinuxToolKit', '字体设置启动项不可用。');
+            } catch (error) {
+                Main.notifyError('LinuxToolKit', error.message);
+            }
+        }, 'preferences-desktop-font-symbolic');
+        this._fontSettingsItem.visible = Boolean(Shell.AppSystem.get_default().lookup_app(fontSettingsId));
         this._nearby = new PopupMenu.PopupSubMenuMenuItem('Nearby sharing');
         this._nearby.menu.addAction('Off · built-in phone sharing unavailable', null, null).setSensitive(false);
         this._button.menu.addMenuItem(this._nearby);
         this._connections.push([this._nearby.menu, this._nearby.menu.connect('open-state-changed',
             (_menu, open) => {
                 if (open) {
+                    this._stopNearbyTimer();
                     this._nearbyRendered = null;
                     this._updateNearby();
                     this._nearbyTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
@@ -106,13 +106,22 @@ export class TrayLayer {
                 }
             })]);
         this._connections.push([Main.sessionMode, Main.sessionMode.connect('updated', () => {
-            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter) {
+                this._stopNearbyTimer();
                 this._nearbyDialog?.close();
+            }
         })]);
         this._connections.push([this._manage.menu, this._manage.menu.connect('open-state-changed',
             (_menu, open) => { if (open) this._buildManagement(); })]);
         this._connections.push([this._button.menu, this._button.menu.connect('open-state-changed',
-            (_menu, open) => { if (!open) this._overflowMenus.activeMenu?.close(); })]);
+            (_menu, open) => {
+                if (open && this._fontSettingsItem) {
+                    this._fontSettingsItem.visible = Boolean(
+                        Shell.AppSystem.get_default().lookup_app(fontSettingsId));
+                } else if (!open) {
+                    this._overflowMenus.activeMenu?.close();
+                }
+            })]);
         Main.panel.addToStatusArea('linuxtoolkit-tray', this._button);
         for (const box of this._panelBoxes) {
             this._connections.push([box, box.connect('child-added', (_box, child) => {
@@ -163,11 +172,11 @@ export class TrayLayer {
             this._updateOutbound(status, serialized);
             return;
         }
-        const requests = status.requests.slice(0, 16);
+        const requests = Array.isArray(status.requests) ? status.requests.slice(0, 16) : [];
         if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter) {
             for (const request of requests) {
                 if (!this._requests.has(request.id))
-                    Main.notify('Nearby sharing', `Incoming request from ${request.device.slice(0, 100)}`);
+                    Main.notify('Nearby sharing', `Incoming request from ${String(request.device ?? '').slice(0, 100)}`);
             }
         }
         this._requests = new Set(requests.map(request => request.id));
@@ -191,16 +200,16 @@ export class TrayLayer {
         };
         this._nearby.menu.addAction(status.visible ? 'Hide this device' : 'Show this device',
             command(status.visible ? 'hide' : 'show'));
-        for (const device of status.devices.slice(0, 16))
-            this._nearby.menu.addAction(device.name, null, null).setSensitive(false);
+        for (const device of (Array.isArray(status.devices) ? status.devices.slice(0, 16) : []))
+            this._nearby.menu.addAction(String(device.name ?? ''), null, null).setSensitive(false);
         for (const request of requests) {
-            const item = new PopupMenu.PopupSubMenuMenuItem(`Incoming request · ${request.device}`);
+            const item = new PopupMenu.PopupSubMenuMenuItem(`Incoming request · ${String(request.device ?? '')}`);
             item.menu.addAction('Accept', command('accept', request.id));
             item.menu.addAction('Reject', command('reject', request.id));
             this._nearby.menu.addMenuItem(item);
         }
-        for (const transfer of status.transfers.slice(0, 16)) {
-            const item = new PopupMenu.PopupSubMenuMenuItem(`${transfer.device} · ${transfer.progress}%`);
+        for (const transfer of (Array.isArray(status.transfers) ? status.transfers.slice(0, 16) : [])) {
+            const item = new PopupMenu.PopupSubMenuMenuItem(`${String(transfer.device ?? '')} · ${transfer.progress}%`);
             if (transfer.cancellable)
                 item.menu.addAction('Cancel transfer', command('cancel', transfer.id));
             this._nearby.menu.addMenuItem(item);
@@ -303,7 +312,7 @@ export class TrayLayer {
         menu.addAction('Find nearby phones', command('scan'));
         if (batch && !status.send_allowed)
             note('Allow temporary Wi-Fi switching and native phone compatibility, or desktop keep-network, in Nearby settings');
-        for (const device of status.devices.slice(0, 16)) {
+        for (const device of (Array.isArray(status.devices) ? status.devices.slice(0, 16) : [])) {
             const selectable = Boolean(batch && status.send_allowed);
             const item = menu.addAction(selectable ? `Send to ${device.name}` : device.name,
                 selectable ? () => this._confirmNearbySend(batch, device, Boolean(status.keep_network)) : null);

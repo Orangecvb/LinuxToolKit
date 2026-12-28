@@ -467,9 +467,17 @@ async fn perform_gatt_exchange(
     // Wait up to 10s for BlueZ to finish resolving GATT services on the connected phone.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let resolved: bool = dev_proxy
-            .get_property("ServicesResolved")
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = remaining.min(DBUS_TIMEOUT);
+        if wait.is_zero() {
+            return Err(NearbyError::Timeout(
+                "timed out waiting for peer GATT services to resolve".into(),
+            ));
+        }
+        let resolved: bool = tokio::time::timeout(wait, dev_proxy.get_property("ServicesResolved"))
             .await
+            .ok()
+            .and_then(|r| r.ok())
             .unwrap_or(false);
         if resolved {
             break;

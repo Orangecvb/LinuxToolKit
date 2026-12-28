@@ -514,6 +514,12 @@ pub(crate) async fn send_files_keep_network(
     request: SendRequest<'_>,
     mut event: impl FnMut(serde_json::Value),
 ) -> Result<(), String> {
+    if request.hotspot_band != HotspotBand::Ghz2_4 {
+        return Err(
+            "--keep-network currently supports 2.4 GHz (channels 1-13) only; retry with --hotspot-band 2.4"
+                .into(),
+        );
+    }
     let _lock = SingleInstanceLock::acquire(state_dir.join("nearby/network.lock"))
         .map_err(|error| error.to_string())?;
     recover_pending_network(state_dir)?;
@@ -1074,6 +1080,11 @@ pub(crate) async fn dispatch(
                     "--keep-network and --approve-network-disconnect are mutually exclusive".into(),
                 );
             }
+            if keep_network && matches!(hotspot_band, CliHotspotBand::Ghz5) {
+                return Err(
+                    "--keep-network currently supports 2.4 GHz (channels 1-13) only; retry with --hotspot-band 2.4".into(),
+                );
+            }
             if let Some(ref sid) = sender_id {
                 if sid.len() != 4 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err("--sender-id must be exactly 4 hex characters (e.g. 7d2b)".into());
@@ -1187,6 +1198,10 @@ pub(crate) async fn dispatch(
         }
         Command::Enable => {
             cfg.nearby.enabled = true;
+            cfg.modules
+                .entry("nearby.mta".to_string())
+                .or_default()
+                .enabled = true;
             store.save(&cfg).map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -1197,6 +1212,10 @@ pub(crate) async fn dispatch(
         Command::Disable => {
             cfg.nearby.enabled = false;
             cfg.nearby.visible = false;
+            cfg.modules
+                .entry("nearby.mta".to_string())
+                .or_default()
+                .enabled = false;
             store.save(&cfg).map_err(|e| e.to_string())?;
             println!(
                 "{}",

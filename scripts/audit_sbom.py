@@ -147,11 +147,22 @@ def main() -> int:
     )
     meta = json.loads(meta_raw)
     packages = sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
+    ws_members = set(meta.get("workspace_members") or [])
+    ws_pkg = next(
+        (p for p in packages if p["id"] in ws_members and p["name"] == "ltk-daemon"),
+        None,
+    )
+    ws_version = (ws_pkg or {}).get("version") or "0.1.0"
+    ws_msrv_str = (ws_pkg or {}).get("rust_version") or "1.95"
+    ws_msrv_parts = tuple(int(x) for x in ws_msrv_str.split(".")[:2] if x.isdigit())
+    if len(ws_msrv_parts) < 2:
+        ws_msrv_parts = (1, 95)
 
     components = []
     lic_counts: Counter[str] = Counter()
     issues = []
-    msrv_above_1_82 = []
+    msrv_above_workspace = []
+    msrv_max = ws_msrv_parts
     forbidden_hits = []
 
     for pkg in packages:
@@ -162,14 +173,22 @@ def main() -> int:
         rust_ver = pkg.get("rust_version")
         source = pkg.get("source") or "workspace"
 
-        if "cattysend" in name.lower() or "cattysend" in str(pkg.get("repository") or "").lower():
+        meta_haystack = " ".join(
+            str(pkg.get(field) or "")
+            for field in ("name", "repository", "description", "homepage")
+        ) + " " + " ".join(str(a) for a in (pkg.get("authors") or []))
+        meta_lower = meta_haystack.lower()
+        if any(m.lower() in meta_lower for m in FORBIDDEN_MARKERS):
             forbidden_hits.append(f"{name}@{version}")
 
         if rust_ver:
             parts = rust_ver.split(".")
             if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                if (int(parts[0]), int(parts[1])) > (1, 82):
-                    msrv_above_1_82.append({"package": f"{name}@{version}", "rust_version": rust_ver})
+                parsed_ver = (int(parts[0]), int(parts[1]))
+                if parsed_ver > msrv_max:
+                    msrv_max = parsed_ver
+                if parsed_ver > ws_msrv_parts:
+                    msrv_above_workspace.append({"package": f"{name}@{version}", "rust_version": rust_ver})
 
         if lic:
             ok, reason = check_license_expr(lic)
@@ -201,16 +220,18 @@ def main() -> int:
         "metadata": {
             "component": {
                 "name": "LinuxToolKit",
-                "version": "0.1.0",
+                "version": ws_version,
                 "licenses": [{"expression": "GPL-3.0-only"}],
             }
         },
         "summary": {
             "total_packages": len(packages),
+            "workspace_msrv": f"{ws_msrv_parts[0]}.{ws_msrv_parts[1]}",
+            "msrv_max": f"{msrv_max[0]}.{msrv_max[1]}",
             "forbidden_hits": forbidden_hits,
             "license_issues": issues,
-            "msrv_above_1_82_count": len(msrv_above_1_82),
-            "msrv_above_1_82": msrv_above_1_82[:20],
+            "msrv_above_workspace_count": len(msrv_above_workspace),
+            "msrv_above_workspace": msrv_above_workspace,
             "top_licenses": dict(lic_counts.most_common(20)),
         },
         "components": components,
@@ -224,9 +245,11 @@ def main() -> int:
         "sbom": str(args.out),
         "sha256": digest,
         "total_packages": len(packages),
+        "workspace_msrv": f"{ws_msrv_parts[0]}.{ws_msrv_parts[1]}",
+        "msrv_max": f"{msrv_max[0]}.{msrv_max[1]}",
         "forbidden_hits": len(forbidden_hits),
         "license_issues": len(issues),
-        "msrv_above_1_82": len(msrv_above_1_82),
+        "msrv_above_workspace": len(msrv_above_workspace),
     }, ensure_ascii=False))
     return 1 if (forbidden_hits or issues) else 0
 

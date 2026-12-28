@@ -844,15 +844,35 @@ fn commit_changes(
         }
         read_settings_with(backend)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
+        let mut rollback_errors = Vec::new();
         for change in changes[..written].iter().rev() {
-            if backend
-                .get(change.schema, change.key)
-                .is_ok_and(|actual| same_setting(change.key, &actual, &change.after))
-            {
-                let _ = backend.set(change.schema, change.key, &change.before);
+            match backend.get(change.schema, change.key) {
+                Ok(actual) if same_setting(change.key, &actual, &change.after) => {
+                    if let Err(err) = backend.set(change.schema, change.key, &change.before) {
+                        rollback_errors.push(format!(
+                            "failed to restore {} {}: {err}",
+                            change.schema, change.key
+                        ));
+                    }
+                }
+                Ok(_) => rollback_errors.push(format!(
+                    "{} {} changed during rollback",
+                    change.schema, change.key
+                )),
+                Err(err) => rollback_errors.push(format!(
+                    "failed to verify {} {} during rollback: {err}",
+                    change.schema, change.key
+                )),
             }
         }
+        if rollback_errors.is_empty() {
+            return Err(error);
+        }
+        return Err(FontError::Conflict(format!(
+            "{error}; rollback: {}",
+            rollback_errors.join("; ")
+        )));
     }
     result
 }
@@ -892,6 +912,12 @@ pub fn apply_for_profile_with_undo(
     patch: &GnomeSettingsPatch,
     baseline: Option<&GnomeFontSettings>,
 ) -> Result<(GnomeFontSettings, GnomeFontUndo)> {
+    if paths.portable {
+        return Err(FontError::Invalid(
+            "system GSettings writes are unavailable in portable mode".into(),
+        ));
+    }
+    let _lock = acquire_gsettings_lock(paths)?;
     require_system_writes(paths, config_file)?;
     let selections = [
         &patch.interface,
@@ -928,8 +954,25 @@ pub fn restore_for_profile(
     config_file: &std::path::Path,
     undo: &GnomeFontUndo,
 ) -> Result<GnomeFontSettings> {
+    if paths.portable {
+        return Err(FontError::Invalid(
+            "system GSettings writes are unavailable in portable mode".into(),
+        ));
+    }
+    let _lock = acquire_gsettings_lock(paths)?;
     require_system_writes(paths, config_file)?;
     restore_with(&SystemGsettings, undo)
+}
+
+fn acquire_gsettings_lock(paths: &ltk_core::AppPaths) -> Result<ltk_core::SingleInstanceLock> {
+    ltk_core::SingleInstanceLock::acquire(paths.runtime_dir.join("font-gsettings.lock")).map_err(
+        |error| match error {
+            ltk_core::CoreError::AlreadyRunning { .. } => {
+                FontError::Conflict("another font setting change is already in progress".into())
+            }
+            other => FontError::Io(other.to_string()),
+        },
+    )
 }
 
 fn require_system_writes(paths: &ltk_core::AppPaths, config_file: &std::path::Path) -> Result<()> {
@@ -1340,6 +1383,71 @@ mod tests {
         };
         assert!(apply_settings_with(&backend, &patch).is_err());
         assert_eq!(ok(backend.get(INTERFACE_SCHEMA, "font-name")), before);
+    }
+
+    struct RollbackFailGsettings {
+        inner: MemoryGsettings,
+        fail_trigger_key: &'static str,
+        fail_rollback_key: &'static str,
+        rollback_triggered: Mutex<bool>,
+    }
+
+    impl GnomeSettingsBackend for RollbackFailGsettings {
+        fn get(&self, schema: &str, key: &str) -> Result<String> {
+            self.inner.get(schema, key)
+        }
+
+        fn set(&self, schema: &str, key: &str, value: &str) -> Result<()> {
+            if key == self.fail_trigger_key {
+                *self
+                    .rollback_triggered
+                    .lock()
+                    .map_err(|_| FontError::Tool("lock".into()))? = true;
+                return Err(FontError::Tool("primary write failed".into()));
+            }
+            if key == self.fail_rollback_key
+                && *self
+                    .rollback_triggered
+                    .lock()
+                    .map_err(|_| FontError::Tool("lock".into()))?
+            {
+                return Err(FontError::Tool("rollback write failed".into()));
+            }
+            self.inner.set(schema, key, value)
+        }
+
+        fn list_keys(&self, schema: &str) -> Result<Vec<String>> {
+            self.inner.list_keys(schema)
+        }
+    }
+
+    #[test]
+    fn rollback_failure_is_surfaced_as_conflict() {
+        let backend = RollbackFailGsettings {
+            inner: MemoryGsettings::gnome_default(),
+            fail_trigger_key: "text-scaling-factor",
+            fail_rollback_key: "font-name",
+            rollback_triggered: Mutex::new(false),
+        };
+        let patch = GnomeSettingsPatch {
+            interface: Some(FontSelection {
+                family: "Noto Sans".into(),
+                size_pt: 11.0,
+                weight: None,
+                slant: None,
+                stretch: None,
+            }),
+            text_scaling_percent: Some(120),
+            ..GnomeSettingsPatch::default()
+        };
+        let err = apply_settings_with(&backend, &patch);
+        assert!(matches!(
+            err,
+            Err(FontError::Conflict(msg))
+                if msg.contains("primary write failed")
+                    && msg.contains("rollback:")
+                    && msg.contains("rollback write failed")
+        ));
     }
 
     #[test]

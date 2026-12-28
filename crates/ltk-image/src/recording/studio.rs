@@ -431,11 +431,25 @@ impl Recovery {
 
     fn record_failure(&self) {
         let failures = self.failures().saturating_add(1).min(MAX_RECOVERY_FAILURES);
-        let _ = write_private(&self.state, format!("{failures}\n").as_bytes());
+        if let Err(err) = write_private(&self.state, format!("{failures}\n").as_bytes()) {
+            eprintln!(
+                "warning: failed to persist recovery failure count at {}: {err}",
+                self.state.display()
+            );
+        }
     }
 
     fn record_success(&self) {
-        let _ = fs::remove_file(&self.state);
+        match fs::remove_file(&self.state) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to clear recovery state at {}: {err}",
+                    self.state.display()
+                );
+            }
+        }
     }
 }
 
@@ -555,7 +569,10 @@ fn verify_png(path: &Path, width: u32, height: u32) -> Result<()> {
 }
 
 fn digest(path: &Path) -> Result<[u8; 32]> {
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err("choose a local Matroska recording file".into());
     }

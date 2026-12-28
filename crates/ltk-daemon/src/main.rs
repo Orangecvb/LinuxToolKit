@@ -237,12 +237,19 @@ impl Module for LiveSearchModule {
             }
             let policy = SearchPolicy::from_roots(roots, &privacy);
             let ft_opt = enable_ft.then_some(ft_dir);
-            let svc = LiveSearchService::start(policy, idx_file, ft_opt).map_err(|e| {
-                ltk_core::CoreError::ModuleFailure {
-                    id: "search.index".to_string(),
-                    action: "start".to_string(),
-                    message: e.to_string(),
-                }
+            let svc = tokio::task::spawn_blocking(move || {
+                LiveSearchService::start(policy, idx_file, ft_opt)
+            })
+            .await
+            .map_err(|e| ltk_core::CoreError::ModuleFailure {
+                id: "search.index".to_string(),
+                action: "start".to_string(),
+                message: format!("start task failed: {e}"),
+            })?
+            .map_err(|e| ltk_core::CoreError::ModuleFailure {
+                id: "search.index".to_string(),
+                action: "start".to_string(),
+                message: e.to_string(),
             })?;
             if let Ok(mut guard) = service_slot.lock() {
                 *guard = Some(svc);
@@ -338,12 +345,20 @@ impl Module for ClipboardModule {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let svc = ClipboardService::open(&state_dir, policy.clone()).map_err(|e| {
-                ltk_core::CoreError::ModuleFailure {
-                    id: "clipboard.manager".to_string(),
-                    action: "start".to_string(),
-                    message: e.to_string(),
-                }
+            let open_policy = policy.clone();
+            let svc = tokio::task::spawn_blocking(move || {
+                ClipboardService::open(&state_dir, open_policy)
+            })
+            .await
+            .map_err(|e| ltk_core::CoreError::ModuleFailure {
+                id: "clipboard.manager".to_string(),
+                action: "start".to_string(),
+                message: format!("start task failed: {e}"),
+            })?
+            .map_err(|e| ltk_core::CoreError::ModuleFailure {
+                id: "clipboard.manager".to_string(),
+                action: "start".to_string(),
+                message: e.to_string(),
             })?;
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(svc);
@@ -446,6 +461,9 @@ struct DaemonState {
 
 fn resolve_paths(cli: &Cli) -> Result<(AppPaths, PathBuf, PathBuf, PathBuf, PathBuf), String> {
     if let Some(ref rt) = cli.runtime_dir {
+        if cli.portable.is_some() {
+            return Err("--runtime-dir and --portable cannot be used together".to_string());
+        }
         let paths = AppPaths::from_root(rt);
         let cfg = cli.config.clone().unwrap_or_else(|| rt.join("config.toml"));
         let sock = rt.join("daemon.sock");
@@ -495,25 +513,68 @@ async fn main() {
 }
 
 async fn dispatch(cli: Cli) -> Result<(), String> {
-    let override_config = cli.config.clone();
-    let portable_opt = cli.portable.clone();
+    let mut cfg_path = cli.config.clone();
+    let mut portable_opt = cli.portable.clone();
+    if (cli.config.is_some() || cli.portable.is_some())
+        && matches!(
+            cli.command,
+            CliCommand::Window { .. } | CliCommand::Tray { .. } | CliCommand::ProbePlatform
+        )
+    {
+        return Err(
+            "--config/--portable are not supported for window, tray, or probe-platform subcommands"
+                .to_string(),
+        );
+    }
+    if cli.runtime_dir.is_some()
+        && matches!(
+            cli.command,
+            CliCommand::Window { .. }
+                | CliCommand::Tray { .. }
+                | CliCommand::Desktop { .. }
+                | CliCommand::Automation { .. }
+                | CliCommand::Todo { .. }
+                | CliCommand::Settings { .. }
+                | CliCommand::Nearby { .. }
+                | CliCommand::ProbePlatform
+        )
+    {
+        return Err(
+            "--runtime-dir is only supported for daemon IPC commands (use --portable/--config for subcommands)"
+                .to_string(),
+        );
+    }
     match cli.command {
         CliCommand::Window { command } => return window::dispatch(command).await,
         CliCommand::Tray { command } => return tray::dispatch(command).await,
-        CliCommand::Desktop { command } => return desktop::dispatch(command).await,
-        CliCommand::Automation { command } => {
-            return automation::dispatch_automation(command).await
+        CliCommand::Desktop { command } => {
+            return desktop::dispatch(command, cfg_path.as_ref(), portable_opt.as_ref()).await;
         }
-        CliCommand::Todo { command } => return automation::dispatch_todo(command).await,
+        CliCommand::Automation { command } => {
+            return automation::dispatch_automation(
+                command,
+                cfg_path.as_deref(),
+                portable_opt.as_deref(),
+            )
+            .await;
+        }
+        CliCommand::Todo { command } => {
+            return automation::dispatch_todo(
+                command,
+                cfg_path.as_deref(),
+                portable_opt.as_deref(),
+            )
+            .await;
+        }
         CliCommand::Settings { command } => {
-            return settings::dispatch(command, override_config.as_ref(), portable_opt.as_ref());
+            return settings::dispatch(command, cfg_path.as_ref(), portable_opt.as_ref());
         }
         CliCommand::Nearby { command } => {
-            return nearby::dispatch(command, override_config.as_ref(), portable_opt.as_ref())
-                .await;
+            return nearby::dispatch(command, cfg_path.as_ref(), portable_opt.as_ref()).await;
         }
         _ => {}
     }
+    let _ = (&mut cfg_path, &mut portable_opt);
 
     if matches!(cli.command, CliCommand::ProbePlatform) {
         let caps = probe_linux_capabilities();
@@ -689,12 +750,36 @@ async fn run_daemon(
         .validate_dependencies()
         .map_err(|e| e.to_string())?;
 
-    // Auto-start only explicitly enabled modules from config.
+    // Auto-start only explicitly enabled modules from config (reconciling top-level flags).
+    let mut startup_enabled = std::collections::BTreeSet::new();
     for (module_id, cfg) in &report.config.modules {
         if cfg.enabled {
-            if let Err(err) = registry.start_module(module_id).await {
-                warn!(module = %module_id, error = %err, "auto-start module failed; continuing isolated");
-            }
+            startup_enabled.insert(module_id.as_str());
+        }
+    }
+    if report.config.nearby.enabled
+        && report
+            .config
+            .modules
+            .get("nearby.mta")
+            .map(|m| m.enabled)
+            .unwrap_or(true)
+    {
+        startup_enabled.insert("nearby.mta");
+    }
+    if report.config.fonts.enabled
+        && report
+            .config
+            .modules
+            .get("fonts.manager")
+            .map(|m| m.enabled)
+            .unwrap_or(true)
+    {
+        startup_enabled.insert("fonts.manager");
+    }
+    for module_id in startup_enabled {
+        if let Err(err) = registry.start_module(module_id).await {
+            warn!(module = %module_id, error = %err, "auto-start module failed; continuing isolated");
         }
     }
 
@@ -915,32 +1000,36 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
             let svc_slot = Arc::clone(&guard.search_service);
             drop(guard);
 
-            let res = if let Ok(slot) = svc_slot.lock() {
-                if let Some(ref svc) = *slot {
-                    if let Ok(idx) = svc.index.read() {
-                        execute_query_with_fulltext(
-                            &idx,
-                            svc.fulltext.as_deref(),
-                            &svc.policy,
-                            &SearchQuery {
-                                text: query,
-                                mode: parsed_mode,
-                                offset,
-                                limit: Some(limit),
-                                timeout_ms: 2_000,
-                            },
-                            None,
-                        )
-                        .map_err(|e| e.to_string())
+            let res = tokio::task::spawn_blocking(move || {
+                if let Ok(slot) = svc_slot.lock() {
+                    if let Some(ref svc) = *slot {
+                        if let Ok(idx) = svc.index.read() {
+                            execute_query_with_fulltext(
+                                &idx,
+                                svc.fulltext.as_deref(),
+                                &svc.policy,
+                                &SearchQuery {
+                                    text: query,
+                                    mode: parsed_mode,
+                                    offset,
+                                    limit: Some(limit),
+                                    timeout_ms: 2_000,
+                                },
+                                None,
+                            )
+                            .map_err(|e| e.to_string())
+                        } else {
+                            Err("search index lock poisoned".to_string())
+                        }
                     } else {
-                        Err("search index lock poisoned".to_string())
+                        Err("module 'search.index' is not running".to_string())
                     }
                 } else {
-                    Err("module 'search.index' is not running".to_string())
+                    Err("search service lock poisoned".to_string())
                 }
-            } else {
-                Err("search service lock poisoned".to_string())
-            };
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("search worker task failed: {e}")));
 
             match res {
                 Ok(data) => Response::SearchData {
@@ -956,15 +1045,19 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
             let guard = state.lock().await;
             let svc_slot = Arc::clone(&guard.search_service);
             drop(guard);
-            let res = if let Ok(slot) = svc_slot.lock() {
-                if let Some(ref svc) = *slot {
-                    svc.trigger_rescan().map_err(|e| e.to_string())
+            let res = tokio::task::spawn_blocking(move || {
+                if let Ok(slot) = svc_slot.lock() {
+                    if let Some(ref svc) = *slot {
+                        svc.trigger_rescan().map_err(|e| e.to_string())
+                    } else {
+                        Err("module 'search.index' is not running".to_string())
+                    }
                 } else {
-                    Err("module 'search.index' is not running".to_string())
+                    Err("search service lock poisoned".to_string())
                 }
-            } else {
-                Err("search service lock poisoned".to_string())
-            };
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("rescan worker task failed: {e}")));
             match res {
                 Ok(stats) => Response::SearchData {
                     json: serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string()),

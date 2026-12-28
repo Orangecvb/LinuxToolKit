@@ -284,7 +284,7 @@ fn normalize_app_list(list: Vec<String>) -> Vec<String> {
     out
 }
 
-fn is_sensitive_path(path: &str) -> bool {
+pub(crate) fn is_sensitive_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     lower.contains("/.ssh/")
         || lower.contains("/.gnupg/")

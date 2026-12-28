@@ -548,7 +548,9 @@ impl P2pCharObj {
                 "CHAR_P2P decryption failed: {err}"
             )));
         }
-        let _ = self.tx.try_send(req);
+        self.tx
+            .try_send(req)
+            .map_err(|_| fdo::Error::Failed("receiver busy".into()))?;
         Ok(())
     }
 }

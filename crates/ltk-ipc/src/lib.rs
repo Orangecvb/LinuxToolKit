@@ -9,6 +9,7 @@
 use ltk_core::ModuleSnapshot;
 use rustix::fs::{chmod, Mode};
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -283,11 +284,41 @@ where
 /// Binds a Unix domain socket with owner-only (`0o600`) permissions.
 pub fn bind_private_socket(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = chmod(parent, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+        if !parent.as_os_str().is_empty() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(IpcError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "socket parent is not a real directory: {}",
+                                parent.display()
+                            ),
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+            chmod(parent, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(|errno| {
+                IpcError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+            })?;
+        }
     }
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to replace non-socket path: {}", path.display()),
+                )));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(IpcError::Io(err)),
     }
     let listener = UnixListener::bind(path)?;
     chmod(path, Mode::RUSR | Mode::WUSR)
@@ -378,5 +409,44 @@ mod tests {
         assert!(client2.write_all(&hdr).await.is_ok());
         let res2: Result<RequestEnvelope> = read_frame(&mut server2, PROTOCOL_VERSION).await;
         assert!(matches!(res2, Err(IpcError::FrameTooLarge { .. })));
+    }
+
+    #[tokio::test]
+    async fn bind_private_socket_refuses_non_socket_and_symlink_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ltk-ipc-bind-{}",
+            ltk_core::random_hex_id().unwrap_or_else(|_| "0".into())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let regular = dir.join("not-a-socket");
+        assert!(std::fs::write(&regular, b"keep").is_ok());
+        assert!(bind_private_socket(&regular).is_err());
+        assert_eq!(std::fs::read(&regular).ok().as_deref(), Some(&b"keep"[..]));
+
+        let link_target = dir.join("real-dir");
+        assert!(std::fs::create_dir_all(&link_target).is_ok());
+        let link_parent = dir.join("sym-dir");
+        assert!(std::os::unix::fs::symlink(&link_target, &link_parent).is_ok());
+        assert!(bind_private_socket(&link_parent.join("daemon.sock")).is_err());
+
+        let sock_dir = dir.join("run");
+        let sock = sock_dir.join("daemon.sock");
+        let listener = bind_private_socket(&sock);
+        assert!(listener.is_ok());
+        let sock_mode = std::fs::symlink_metadata(&sock)
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok();
+        assert_eq!(sock_mode, Some(0o600));
+        let dir_mode = std::fs::symlink_metadata(&sock_dir)
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok();
+        assert_eq!(dir_mode, Some(0o700));
+        drop(listener);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

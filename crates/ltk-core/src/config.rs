@@ -429,6 +429,46 @@ impl AppConfig {
             ));
         }
 
+        // Validate clipboard bounds and shortcut hints.
+        if !(16..=1_000).contains(&self.clipboard.preview_max_chars) {
+            return Err(CoreError::ConfigParse(
+                "clipboard.preview_max_chars must be 16..=1000".into(),
+            ));
+        }
+        if self.clipboard.max_items == 0 || self.clipboard.max_items > 100_000 {
+            return Err(CoreError::ConfigParse(
+                "clipboard.max_items must be 1..=100000".into(),
+            ));
+        }
+        if self.clipboard.max_item_bytes == 0 {
+            return Err(CoreError::ConfigParse(
+                "clipboard.max_item_bytes must be > 0".into(),
+            ));
+        }
+        if self.clipboard.max_total_bytes < self.clipboard.max_item_bytes {
+            return Err(CoreError::ConfigParse(
+                "clipboard.max_total_bytes must be >= clipboard.max_item_bytes".into(),
+            ));
+        }
+        for (field, accel) in [
+            ("clipboard.shortcut_toggle", &self.clipboard.shortcut_toggle),
+            (
+                "clipboard.shortcut_previous",
+                &self.clipboard.shortcut_previous,
+            ),
+            ("clipboard.shortcut_next", &self.clipboard.shortcut_next),
+            (
+                "clipboard.shortcut_private",
+                &self.clipboard.shortcut_private,
+            ),
+        ] {
+            if !accel.is_empty() && !validate_accelerator(accel) {
+                return Err(CoreError::ConfigParse(format!(
+                    "invalid accelerator for '{field}': '{accel}'"
+                )));
+            }
+        }
+
         // Validate shortcut format and prevent duplicate accelerator collisions.
         let mut seen_accels: BTreeMap<String, String> = BTreeMap::new();
         for (action, accel) in &self.shortcuts {
@@ -1028,5 +1068,42 @@ shortcut_private = "<Super>l"
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn validates_clipboard_config_bounds_and_shortcuts() {
+        assert!(AppConfig::default().validate().is_ok());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.preview_max_chars = 8;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.preview_max_chars = 1_001;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.max_items = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.max_items = 100_001;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.max_item_bytes = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.max_total_bytes = cfg.clipboard.max_item_bytes - 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.shortcut_toggle = "invalid-accel".to_string();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.clipboard.shortcut_private = String::new();
+        assert!(cfg.validate().is_ok());
     }
 }

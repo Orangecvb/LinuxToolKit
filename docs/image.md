@@ -1,6 +1,6 @@
 # 截图与图像工具
 
-`ltk-image` 是独立的按需进程，退出后不保留后台监听或项目历史。使用 Rust 1.95 或更新版本。默认构建提供命令行功能，预览需要启用桌面特性。
+`ltk-image` 是独立的按需进程，退出后不保留后台监听或项目历史。默认构建需要 Rust 1.95 或更新版本（启用 `ltk-fonts/desktop-gui` 的完整图形工作区构建因传递依赖需要 Rust 1.96 或更新版本）。默认构建提供命令行功能，预览需要启用桌面特性。
 
 ```bash
 cargo build --locked -p ltk-image --features desktop-gui

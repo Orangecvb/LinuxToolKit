@@ -193,8 +193,17 @@ pub(crate) enum TodoCommand {
     },
 }
 
-fn paths() -> Result<AutomationPaths, String> {
-    let app = AppPaths::resolve().map_err(|err| err.to_string())?;
+fn paths(
+    override_config: Option<&std::path::Path>,
+    portable: Option<&std::path::Path>,
+) -> Result<AutomationPaths, String> {
+    if override_config.is_some() {
+        return Err(
+            "--config is not supported for automation/todo subcommands; use --portable instead"
+                .to_string(),
+        );
+    }
+    let app = AppPaths::resolve_with_portable(portable).map_err(|err| err.to_string())?;
     Ok(AutomationPaths::from_app_paths(&app))
 }
 
@@ -236,8 +245,12 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn dispatch_automation(command: AutomationCommand) -> Result<(), String> {
-    let p = paths()?;
+pub(crate) async fn dispatch_automation(
+    command: AutomationCommand,
+    override_config: Option<&std::path::Path>,
+    portable: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let p = paths(override_config, portable)?;
     let wf_store = WorkflowStore::new(&p.workflows_dir);
     let journal_store = JournalStore::new(&p.runs_dir);
 
@@ -290,7 +303,7 @@ pub(crate) async fn dispatch_automation(command: AutomationCommand) -> Result<()
                 .map_err(|e| e.to_string())?;
             let mut existing_todos = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
             persist_created_todos(&p.todos_file, &mut existing_todos, &journal.created_todos)?;
-            let _ = journal_store.save(&journal).map_err(|e| e.to_string())?;
+            journal_store.save(&journal).map_err(|e| e.to_string())?;
             print_json(&journal)
         }
         AutomationCommand::Resume {
@@ -320,7 +333,7 @@ pub(crate) async fn dispatch_automation(command: AutomationCommand) -> Result<()
                 .map_err(|e| e.to_string())?;
             let mut existing_todos = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
             persist_created_todos(&p.todos_file, &mut existing_todos, &updated.created_todos)?;
-            let _ = journal_store.save(&updated).map_err(|e| e.to_string())?;
+            journal_store.save(&updated).map_err(|e| e.to_string())?;
             print_json(&updated)
         }
         AutomationCommand::Runs => {
@@ -352,8 +365,12 @@ pub(crate) async fn dispatch_automation(command: AutomationCommand) -> Result<()
     }
 }
 
-pub(crate) async fn dispatch_todo(command: TodoCommand) -> Result<(), String> {
-    let p = paths()?;
+pub(crate) async fn dispatch_todo(
+    command: TodoCommand,
+    override_config: Option<&std::path::Path>,
+    portable: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let p = paths(override_config, portable)?;
     let mut store = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
 
     match command {

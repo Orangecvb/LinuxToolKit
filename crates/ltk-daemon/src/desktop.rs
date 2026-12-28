@@ -106,7 +106,7 @@ fn install_desktop_service() -> Result<(), String> {
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(&unit_path, content).map_err(|error| error.to_string())?;
+    write_atomic_private(&unit_path, content.as_bytes()).map_err(|error| error.to_string())?;
     systemctl_user(&["daemon-reload"])?;
     systemctl_user(&["enable", "--now", SERVICE_UNIT_NAME])?;
     println!(
@@ -133,17 +133,25 @@ fn uninstall_desktop_service() -> Result<(), String> {
             ));
         }
     }
-    let _ = systemctl_user(&["disable", "--now", SERVICE_UNIT_NAME]);
+    let mut warnings = Vec::new();
+    if let Err(err) = systemctl_user(&["disable", "--now", SERVICE_UNIT_NAME]) {
+        if existed {
+            warnings.push(err);
+        }
+    }
     if existed {
         std::fs::remove_file(&unit_path).map_err(|error| error.to_string())?;
     }
-    let _ = systemctl_user(&["daemon-reload"]);
+    if let Err(err) = systemctl_user(&["daemon-reload"]) {
+        warnings.push(err);
+    }
     println!(
         "{}",
         serde_json::json!({
             "service": SERVICE_UNIT_NAME,
             "unit": unit_path,
             "removed": existed,
+            "warnings": warnings,
         })
     );
     Ok(())
@@ -769,7 +777,11 @@ fn resolve_rule(
         .map(|rule| rule.action)
 }
 
-pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
+pub(crate) async fn dispatch(
+    command: Command,
+    override_config: Option<&PathBuf>,
+    portable: Option<&PathBuf>,
+) -> Result<(), String> {
     if matches!(command, Command::StopInput) {
         return tokio::time::timeout(Duration::from_secs(2), async {
             let connection = Connection::session().await?;
@@ -780,15 +792,29 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
         .map_err(|_| "desktop session bus timed out".to_string())?
         .map_err(|error| error.to_string());
     }
-    let paths = AppPaths::resolve().map_err(|error| error.to_string())?;
-    let config = paths.config_dir.join("desktop.json");
+    let paths = AppPaths::resolve_with_portable(portable.map(|p| p.as_path()))
+        .map_err(|e| e.to_string())?;
+    let app_cfg_path = override_config
+        .cloned()
+        .unwrap_or_else(|| paths.config_file());
+    let app_cfg = ltk_core::ConfigStore::new(&app_cfg_path)
+        .load()
+        .map_err(|error| error.to_string())?
+        .config;
+    let config = paths.config_dir.join(&app_cfg.tray.layout_file);
     let settings = load(&config)?;
     match command {
         Command::StopInput => {}
         Command::InstallService => {
+            if paths.portable {
+                return Err("cannot install a user systemd service in portable mode".to_string());
+            }
             install_desktop_service()?;
         }
         Command::UninstallService => {
+            if paths.portable {
+                return Err("cannot uninstall a user systemd service in portable mode".to_string());
+            }
             uninstall_desktop_service()?;
         }
         Command::Config => {
@@ -801,10 +827,23 @@ pub(crate) async fn dispatch(command: Command) -> Result<(), String> {
             enable_input,
             bounded_tray,
         } => {
+            if !app_cfg.tray.enabled
+                && !app_cfg
+                    .modules
+                    .get("tray")
+                    .map(|m| m.enabled)
+                    .unwrap_or(false)
+            {
+                // Preserve direct opt-in desktop runs unless explicitly disabled in modules.
+                if app_cfg.modules.get("tray").is_some_and(|m| !m.enabled) {
+                    return Err("tray module is disabled in config; enable it via `ltk-daemon settings module tray --enabled true`".to_string());
+                }
+            }
+            let effective_bounded = bounded_tray || app_cfg.tray.bounded_mode;
             paths.ensure_dirs().map_err(|error| error.to_string())?;
             let _lock = SingleInstanceLock::acquire(paths.runtime_dir.join("desktop.lock"))
                 .map_err(|error| error.to_string())?;
-            let watcher = bounded_tray.then(Watcher::default);
+            let watcher = effective_bounded.then(Watcher::default);
             let nearby = NearbyDesktop::new(paths.clone());
             let service = Desktop {
                 config,

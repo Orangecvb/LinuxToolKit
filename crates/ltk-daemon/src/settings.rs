@@ -278,6 +278,21 @@ pub(crate) fn dispatch(
             Ok(())
         }
         Command::Module { id, enabled } => {
+            const KNOWN_MODULES: &[&str] = &[
+                "core.health",
+                "search.index",
+                "clipboard.manager",
+                "nearby.mta",
+                "fonts.manager",
+                "tray",
+                "automation",
+            ];
+            if !KNOWN_MODULES.contains(&id.as_str()) {
+                return Err(format!(
+                    "unknown module id '{id}' (expected one of: {})",
+                    KNOWN_MODULES.join(", ")
+                ));
+            }
             let (_paths, cfg_path) = resolve_paths(override_config, global_portable)?;
             let store = ConfigStore::new(&cfg_path);
             let mut cfg = store.load().map_err(|e| e.to_string())?.config;
@@ -652,7 +667,6 @@ fn dispatch_fonts(
                     }
                 };
                 if current != previous {
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     println!(
                         "{}",
                         serde_json::to_string(&serde_json::json!({
@@ -661,6 +675,7 @@ fn dispatch_fonts(
                         }))
                         .map_err(|e| e.to_string())?
                     );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     previous = current;
                     events = events.saturating_add(1);
                     if max_events > 0 && events >= max_events {
@@ -749,6 +764,7 @@ fn dispatch_fonts(
                     "applied": true,
                     "fontconfig": update.fontconfig,
                     "cache_refreshed": update.cache_refreshed,
+                    "cache_error": update.cache_error,
                     "restart_required": true,
                     "note": "Fontconfig matrix X scaling verified on GTK3 and GTK4/Pango; restart running apps to apply. Applies to all Fontconfig fonts including monospace.",
                 }))

@@ -2,8 +2,11 @@
 Type=Application
 Name=LinuxToolKit Font Settings
 Name[zh_CN]=LinuxToolKit 字体设置
+Comment=Configure GNOME system fonts, scaling, letter spacing and width
+Comment[zh_CN]=配置 GNOME 系统字体、缩放、字距与字宽
 Exec=/usr/bin/ltk-font-settings
 TryExec=/usr/bin/ltk-font-settings
 Icon=preferences-desktop-font
 Terminal=false
 Categories=Settings;DesktopSettings;
+StartupWMClass=org.linuxtoolkit.FontSettings

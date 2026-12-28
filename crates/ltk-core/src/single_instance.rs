@@ -2,7 +2,7 @@
 
 use crate::error::{CoreError, Result};
 use crate::paths::ensure_private_dir;
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, FlockOperation, OFlags};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -31,11 +31,32 @@ impl SingleInstanceLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&path)
-            .map_err(|source| CoreError::Io {
-                path: path.clone(),
-                source,
+            .map_err(|source| {
+                if source.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    CoreError::InvalidPath(format!(
+                        "refusing symlink lock file: {}",
+                        path.display()
+                    ))
+                } else {
+                    CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }
+                }
             })?;
+
+        let meta = file.metadata().map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing non-regular lock file: {}",
+                path.display()
+            )));
+        }
 
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
@@ -110,6 +131,28 @@ mod tests {
         assert!(third.is_ok(), "third acquire failed: {third:?}");
 
         drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_symlink_lock_file() {
+        let nonce = crate::safe_fs::random_hex_id().unwrap_or_else(|_| "0".to_string());
+        let dir = std::env::temp_dir().join(format!("ltk-lock-sym-{nonce}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let target = dir.join("victim.txt");
+        assert!(std::fs::write(&target, b"keep-me").is_ok());
+        let lock_path = dir.join("daemon.lock");
+        assert!(std::os::unix::fs::symlink(&target, &lock_path).is_ok());
+
+        let res = SingleInstanceLock::acquire(&lock_path);
+        assert!(matches!(res, Err(CoreError::InvalidPath(_))));
+        assert_eq!(
+            std::fs::read(&target).ok().as_deref(),
+            Some(&b"keep-me"[..])
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

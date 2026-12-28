@@ -3,7 +3,7 @@
 ## 工作区约束
 
 - `unsafe_code = "forbid"`、`missing_docs = "warn"`、`clippy::unwrap_used = "warn"`、`clippy::expect_used = "warn"`。
-- 统一许可证 `GPL-3.0-only`（219 个解析依赖包均无缺失且兼容）。
+- 统一许可证 `GPL-3.0-only`（全部解析依赖均兼容且无禁用依赖；默认构建 317 包，启用 `ltk-fonts/desktop-gui` 为 585 包）。
 - 无 Electron/WebView、无 Windows 目标代码、默认不请求提权或常驻高权限服务。
 - `dev` profile 默认 `debug = "line-tables-only"`；`release` profile 使用 `lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`。
 
@@ -60,13 +60,16 @@ ltk-daemon settings fonts reset-advanced
 
 - 传输：Unix Domain Socket（`daemon.sock`，权限 `0o600`）。
 - 帧头（10 字节大端）：`LTKI` 魔数 + `u16` 版本（`1`）+ `u32` 载荷长度（上限 `1 MiB`）。
-- 载荷：UTF-8 JSON（支持 `Ping`、`GetStatus`、`StartModule`、`StopModule`、`SearchFiles`、`TriggerRescan`、`SpawnWorker`、`StopWorker`、`Shutdown`）。
+- 载荷：UTF-8 JSON（支持 `Ping`、`GetStatus`、`StartModule`、`StopModule`、`SearchFiles`、`TriggerRescan`、`GetSearchHealth`、`ClipboardCall`、`GetClipboardHealth`、`SpawnWorker`、`StopWorker`、`Shutdown`）。
 - 服务端保护：并发连接上限 `64`（`Semaphore`）、单帧读超时 `5 s`、单帧写超时 `5 s`、非法魔数/版本错配/超限载荷直接拒绝。
 
 ## 守护进程内置模块
 
 - `core.health`：实时健康遥测模块，统计运行时间与已服务 IPC 请求数。
 - `search.index`（依赖 `core.health`）：接入真实 `ltk_search::LiveSearchService`（紧凑元数据索引 + 持久化 Tantivy 全文索引 + `inotify` 后台合并监听），停止模块即销毁监听线程并落盘。
+- `clipboard.manager`（依赖 `core.health`）：剪贴板历史、文本扩展与 `ChaCha20-Poly1305` 本地加密存储，停止模块即取消清理任务并释放写锁。
+- `nearby.mta`（依赖 `core.health`）：跨品牌 MTA 原生互传核心与能力状态。
+- `fonts.manager`：系统字体管理配置与受控写权限开关（不运行后台写入器）。
 
 ## 单实例与工作进程监督
 
@@ -75,7 +78,7 @@ ltk-daemon settings fonts reset-advanced
 
 ## GNOME 窗口与快捷键
 
-GNOME Shell 46 Wayland 的窗口操作需要可选的 [LinuxToolKit Desktop Bridge](../desktop/gnome/linuxtoolkit@linuxtoolkit.local/)。将扩展目录复制到当前用户的 `${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/`，保留目录名 `linuxtoolkit@linuxtoolkit.local`。首次安装后注销并重新登录，然后在 GNOME 扩展管理器中启用。停用扩展会立即解除 LinuxToolKit 注册的快捷键并关闭桥接接口。卸载前先停用，再在扩展管理器中移除用户扩展。
+GNOME Shell 46 Wayland 的窗口操作需要可选的 [LinuxToolKit Desktop Bridge](../desktop/gnome/linuxtoolkit@linuxtoolkit.local/)（`.deb` 安装包暂存于 `/usr/share/linuxtoolkit/gnome-extension/linuxtoolkit@linuxtoolkit.local`，不静默启用）。将扩展目录复制到当前用户的 `${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/`，保留目录名 `linuxtoolkit@linuxtoolkit.local`。首次安装后注销并重新登录，然后在 GNOME 扩展管理器中启用。停用扩展会立即解除 LinuxToolKit 注册的快捷键并关闭桥接接口。卸载前先停用，再在扩展管理器中移除用户扩展。
 
 ```bash
 ltk-daemon window status
@@ -132,7 +135,7 @@ Rust CLI 通过会话 D-Bus 查询 `org.gnome.Shell` 的当前拥有者，再向
 `ltk-automation`（Cargo 特性 `lua` 默认启用，可单独关闭）提供纯 Rust、零 `unsafe`、无新增外部依赖的本地工作流引擎与待办系统，经 `ltk-daemon` 子命令暴露：
 
 ```bash
-ltk-daemon automation workflow ...   # list/save/show/delete/preview/run/resume/runs/run-show
+ltk-daemon automation list|save|show|delete|preview|run|resume|runs|run-show
 ltk-daemon automation lua-eval 'return 1 + 2'
 ltk-daemon todo add "核对配置" --priority high --due 2026-12-28T09:00:00+08:00 --repeat monthly:1:28
 ltk-daemon todo search --text 核对 --min-priority high
@@ -155,7 +158,7 @@ ltk-daemon todo plan "- 紧急修复构建\n- 编写测试并归档"
 - **传输与网络回滚**：有界流式接收强制 `O_NOFOLLOW`、非符号链接目录、`0o600` 无覆盖原子发布（重名自动加 `(n)`）、ZIP 膨胀率与配额限制、取消清理及 SHA-256 校验。Wi-Fi Direct 事务日志持久化于 `$XDG_STATE_HOME/linuxtoolkit/nearby/network_journal.json`（`0o600`，不存明文 PSK），单网卡并发未确认时拒绝断网；回滚仅按严格校验的 UUID 删除本会话创建资源，幂等处理已删资源。
 - **Linux 发送热点**：`ltk-daemon nearby send` 默认使用 2.4 GHz 信道 6。可通过 `--hotspot-band 5` 选择 5 GHz 信道 36（5180 MHz），取决于网卡、当地信道规则与接收设备支持。需要回退时重新执行并指定 `--hotspot-band 2.4`。MTA 握手与 NetworkManager 使用同一频段和信道。
 - **不断网发送（Wi-Fi Direct GO）**：`ltk-daemon nearby send --keep-network` 通过 `pkexec` 启动 `/usr/bin/ltk-nearby-helper keep-network`（受限 root 助手，只接受固定参数：2.4 GHz 频率、192.168.49.1/24、固定 DHCP 范围）。助手先校验自身为 root 所有且普通用户不可改的可信安装路径，再在 `/run/ltk-nearby-helper/` 下获取跨进程独占锁，读取/恢复上一次中断事务（只清理日志中证明属于 LinuxToolKit 的资源，无法证实时报告冲突而不按名称删除），随后将本次事务（boot id、pid/启动时间、调用者 UID、接口与 ifindex、DHCP 进程、策略状态）持久化到 `/run/ltk-nearby-helper/state.json`。它临时原子写入 `/etc/dbus-1/system.d/zz-ltk-nearby-keepnet.conf`（仅拒绝 `fi.w1.wpa_supplicant1` 的 `RemoveInterface`，带 LinuxToolKit 标记）并 `systemctl reload dbus`，经 root 所有的 `/run/wpa_supplicant/p2p-dev-*` 控制 socket 发 `P2P_GROUP_ADD`，只对本次新建组的 ifindex 记录并配置地址、启动 `dnsmasq`，向 stdout 输出一行组凭据 JSON 后等待 stdin EOF/信号；退出时以可重试流程停 dnsmasq、`P2P_GROUP_REMOVE`、删除该 drop-in 并重载 dbus，确认全部恢复后才清除事务日志并报告成功。系统单元 `ltk-nearby-recover.service` 与 `ltk-nearby-helper recover` 在启动时清理遗留会话，卸载时 `ltk-nearby-admin remove-polkit-rule` 与 `recover` 清理规则和临时资源。授权方式由 `[nearby] keep_network_auth`（默认 `prompt`）与 `ltk-daemon nearby keep-network-auth <prompt|remember>` 控制：`prompt` 每次经 polkit 对话框输入管理员密码；`remember` 运行独立的 `/usr/bin/ltk-nearby-admin install-polkit-rule`（该二进制不受免密规则覆盖，管理操作始终需要管理员认证），仅写入当前请求用户（`PKEXEC_UID`/`SUDO_UID` 对应账户）、本地活动会话的每用户文件 `/etc/polkit-1/rules.d/50-linuxtoolkit-nearby-helper-<user>.rules`，只放行 `/usr/bin/ltk-nearby-helper`；不信任 `target/`、HOME 或临时目录路径，不按 `sudo` 组授权。`ltk-nearby-admin` 与启动助手自身均校验 `/proc/self/exe` 必须为 root 所有、组/其他不可写、无符号链接的 `/usr/bin` 安装路径，用户可写构建路径无法经 `pkexec` 提权执行。用户可随时用 `prompt` 或 `ltk-nearby-admin remove-polkit-rule` 撤销。仓库模板见 `desktop/polkit/50-linuxtoolkit-nearby-helper.rules`（仅作参考，不随包启用）。升级迁移：`ltk-nearby-helper recover`（开机与每 30 秒由 `ltk-nearby-recover.service`/`.timer` 执行，也在卸载时调用）会删除旧版共享规则（无论是否带标记，只要匹配旧模板或按 `sudo` 组/内嵌用户可写路径放行）；独立的 timer 可在助手被 SIGKILL 后 30 秒内清理遗留 D-Bus 策略与组接口并把冲突写入日志；配置中的 `keep_network_auth = "remember"` 保留，下次发送时仅提示一次管理员重新授权并原子写入当前用户规则（用户状态目录标记 `nearby/polkit_rule_v2`），之后恢复免密发送；若系统/管理员规则已被外部删除，也会在下次发送时重建一次。
-- **控制平面与右键入口**：`ltk-daemon nearby {status,probe,vendors,scan,advertise,send,receive,enable,disable,visible,trust-list,trust-revoke,history,clear-history,recover,install-nautilus-script,uninstall-nautilus-script}`。`advertise` 通过 BlueZ `LEAdvertisingManager1`（`0x3331` / `0x01ff` / `0xffff` UTF-8 设备名）与 `GattManager1`（`0x9955` / `0x9954` / `0x9953`）发布可发现状态，并在接收 `CHAR_P2P` 载荷后立即脱敏与 `zeroize`；`scan` 解码 `0xffff` 名称并屏蔽 BlueZ MAC 格式 `Alias`。Nautilus 右键采用可选、可逆的用户级 `~/.local/share/nautilus/scripts/`；`desktop.rs::nearby_command` 校验 `org.gnome.Shell` 调用方，默认关闭。
+- **控制平面与右键入口**：`ltk-daemon nearby {status,probe,vendors,scan,advertise,send,receive,enable,disable,visible,keep-network-auth,trust-list,trust-revoke,history,clear-history,recover,install-nautilus-script,uninstall-nautilus-script}`。`advertise` 通过 BlueZ `LEAdvertisingManager1`（`0x3331` / `0x01ff` / `0xffff` UTF-8 设备名）与 `GattManager1`（`0x9955` / `0x9954` / `0x9953`）发布可发现状态，并在接收 `CHAR_P2P` 载荷后立即脱敏与 `zeroize`；`scan` 解码 `0xffff` 名称并屏蔽 BlueZ MAC 格式 `Alias`。Nautilus 右键采用可选、可逆的用户级 `~/.local/share/nautilus/scripts/`；`desktop.rs::nearby_command` 校验 `org.gnome.Shell` 调用方，默认关闭。
 - **GNOME 文件管理器发送**：使用 `nearby install-nautilus-script` 注册可选的 Nautilus 脚本，并运行 `desktop run`。从文件右键菜单选择该脚本只会暂存本地普通文件。顶栏「Nearby sharing」可以扫描设备、确认收件手机与文件后发送，并查看进度、取消或重试。桌面发送要求 `[nearby]` 已启用，同时允许 `allow_single_nic_disconnect` 和 `allow_legacy_compat_mode`，并在每次发送前确认临时离网与原生兼容风险。设置 `[nearby] desktop_keep_network = true` 时桌面发送改走独立 Wi-Fi Direct 组（`send_files_keep_network`，保留当前 Wi-Fi；确认对话框改为提示可能弹出管理员授权），此时不再要求 `allow_single_nic_disconnect`；`NearbyStatus` 快照新增 `keep_network` 字段供托盘调整文案与阶段提示。暂存和设备缓存只存在于桌面服务内存中。接收仍由 `nearby receive` 提供。
 - **兼容矩阵与当前边界**：`ltk-daemon settings compat` 如实标记 GNOME Wayland、KDE Wayland 与 X11 能力，并对比捆绑与已安装扩展版本、记录 `ubuntu-appindicators` 共存状态；保持按桌面与设备区分实测支持。
 

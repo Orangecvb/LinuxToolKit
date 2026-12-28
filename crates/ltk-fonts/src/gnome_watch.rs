@@ -47,15 +47,18 @@ impl GnomeFontWatch {
 
     /// Whether both subscriptions are still receiving events.
     pub fn is_running(&self) -> bool {
-        self.monitors
-            .iter()
-            .all(|monitor| !monitor.reader.is_finished())
+        self.monitors.iter().all(|monitor| {
+            monitor
+                .reader
+                .as_ref()
+                .is_some_and(|reader| !reader.is_finished())
+        })
     }
 }
 
 struct Monitor {
     child: Child,
-    reader: JoinHandle<()>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
@@ -79,7 +82,10 @@ impl Monitor {
             .name("font-settings-watch".into())
             .spawn(move || read_changes(BufReader::new(stdout), keys, &changed))
         {
-            Ok(reader) => Ok(Self { child, reader }),
+            Ok(reader) => Ok(Self {
+                child,
+                reader: Some(reader),
+            }),
             Err(error) => {
                 stop(&mut child);
                 Err(FontError::Tool(format!(
@@ -94,6 +100,9 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         // Closing the writer releases the reader. Child's Drop would leave it running.
         stop(&mut self.child);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 

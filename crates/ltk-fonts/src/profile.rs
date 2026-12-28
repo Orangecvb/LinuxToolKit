@@ -22,6 +22,8 @@ pub struct AdvancedUpdate {
     pub fontconfig: Option<WidthStatus>,
     /// Fontconfig cache refresh completed for a system width change.
     pub cache_refreshed: bool,
+    /// Error message when `fc-cache` failed (absent on success or when not run).
+    pub cache_error: Option<String>,
 }
 
 impl<'a> FontProfile<'a> {
@@ -119,15 +121,25 @@ impl<'a> FontProfile<'a> {
         let home = self.config_home()?;
         let gtk = GtkCssManager::new(home.clone());
         let fontconfig = FontconfigWidthManager::new(home);
-        let old_gtk = spacing.map(|_| gtk.status()).transpose()?;
+        let inspected_gtk = spacing.map(|_| gtk.inspect()).transpose()?;
+        let (old_gtk, gtk_structural_conflict) = match inspected_gtk {
+            Some((status, structural)) => (Some(status), structural),
+            None => (None, false),
+        };
         let old_width = width.map(|_| fontconfig.status()).transpose()?;
-        if old_gtk.as_ref().is_some_and(|s| {
-            s.conflict
-                || baseline
-                    .is_some_and(|b| b.gtk.letter_spacing_tenths_px != s.letter_spacing_tenths_px)
-        }) || old_width.as_ref().is_some_and(|s| {
-            s.conflict || baseline.is_some_and(|b| b.fontconfig.width_percent != s.width_percent)
-        }) {
+        let is_reset_gtk = spacing == Some(0) && matches!(width, None | Some(100));
+        if gtk_structural_conflict
+            || old_gtk.as_ref().is_some_and(|s| {
+                (!is_reset_gtk && s.conflict)
+                    || baseline.is_some_and(|b| {
+                        b.gtk.letter_spacing_tenths_px != s.letter_spacing_tenths_px
+                    })
+            })
+            || old_width.as_ref().is_some_and(|s| {
+                s.conflict
+                    || baseline.is_some_and(|b| b.fontconfig.width_percent != s.width_percent)
+            })
+        {
             return Err(FontError::Conflict(
                 "managed font settings changed; reload before applying".into(),
             ));
@@ -164,7 +176,11 @@ impl<'a> FontProfile<'a> {
             if let (Some(written), Some(original)) = (&gtk_written, old_gtk) {
                 match gtk.status() {
                     Ok(current) if current == *written => {
-                        if let Err(err) = gtk.restore_letter_spacing(&original) {
+                        if original.conflict {
+                            rollback_errors.push(
+                                "cannot automatically restore divergent GTK spacing blocks".into(),
+                            );
+                        } else if let Err(err) = gtk.restore_letter_spacing(&original) {
                             rollback_errors.push(err.to_string());
                         }
                     }
@@ -183,16 +199,73 @@ impl<'a> FontProfile<'a> {
             )));
         }
 
-        let cache_refreshed =
-            width.is_some() && !self.paths.portable && refresh_fontconfig_cache().is_ok();
+        let (cache_refreshed, cache_error) = if width.is_some() && !self.paths.portable {
+            match refresh_fontconfig_cache() {
+                Ok(()) => (true, None),
+                Err(err) => (false, Some(err.to_string())),
+            }
+        } else {
+            (false, None)
+        };
         Ok(AdvancedUpdate {
             gtk: gtk_written,
             fontconfig: width_written,
             cache_refreshed,
+            cache_error,
         })
     }
 }
 
 fn io_error(error: ltk_core::CoreError) -> FontError {
     FontError::Io(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reset_clears_divergent_gtk_spacing_but_rejects_malformed_markers() {
+        let root = std::env::temp_dir().join(format!(
+            "ltk-fonts-profile-{}-{}",
+            std::process::id(),
+            ltk_core::random_hex_id().unwrap_or_else(|_| "0".into())
+        ));
+        let mut paths = AppPaths::from_root(&root);
+        paths.portable = true;
+        let config_path = paths.config_file();
+        let store = ConfigStore::new(&config_path);
+        let mut cfg = ltk_core::AppConfig::default();
+        cfg.fonts.enabled = true;
+        assert!(store.save(&cfg).is_ok());
+
+        let profile = FontProfile::new(&paths, &config_path);
+        let home = paths.data_dir.join("font-xdg-config");
+        let gtk = GtkCssManager::new(home);
+        assert!(gtk.apply_letter_spacing(5).is_ok());
+        let gtk4 = fs::read_to_string(gtk.gtk4_path()).unwrap_or_default();
+        assert!(fs::write(gtk.gtk4_path(), gtk4.replace("0.5px", "2px")).is_ok());
+        assert!(gtk.status().is_ok_and(|s| s.conflict));
+
+        // Resetting must succeed for divergent well-formed managed blocks.
+        let cleared = profile.apply_advanced(Some(0), Some(100), None);
+        assert!(cleared.is_ok());
+        assert!(gtk
+            .status()
+            .is_ok_and(|s| !s.conflict && s.letter_spacing_tenths_px == 0));
+
+        // Malformed markers must still be rejected even during reset.
+        assert!(fs::write(
+            gtk.gtk3_path(),
+            format!("{}\nbroken\n", crate::GTK_BLOCK_START)
+        )
+        .is_ok());
+        assert!(matches!(
+            profile.apply_advanced(Some(0), Some(100), None),
+            Err(FontError::Conflict(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

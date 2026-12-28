@@ -135,6 +135,8 @@ pub fn eval_sandbox(
         deadline: Instant::now() + limits.timeout,
         steps: 0,
         mem_used: 0,
+        table_entries_total: 0,
+        max_table_entries_total: limits.max_table_entries.saturating_mul(16).max(64),
         depth: 0,
         scopes: vec![BTreeMap::new()],
         vars: initial_vars.clone(),
@@ -975,7 +977,7 @@ enum Val {
     Nil,
     Bool(bool),
     Num(f64),
-    Str(String),
+    Str(Rc<str>),
     Table(Rc<RefCell<BTreeMap<String, Val>>>),
     Func {
         params: Vec<String>,
@@ -996,6 +998,8 @@ struct Vm {
     deadline: Instant,
     steps: u64,
     mem_used: usize,
+    table_entries_total: usize,
+    max_table_entries_total: usize,
     depth: usize,
     scopes: Vec<BTreeMap<String, Val>>,
     vars: BTreeMap<String, String>,
@@ -1027,6 +1031,17 @@ impl Vm {
             return Err(AutomationError::Sandbox(format!(
                 "memory limit exceeded ({} bytes)",
                 self.limits.max_memory_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_table_entry(&mut self) -> Result<()> {
+        self.table_entries_total = self.table_entries_total.saturating_add(1);
+        if self.table_entries_total > self.max_table_entries_total {
+            return Err(AutomationError::Sandbox(format!(
+                "total table entry limit exceeded ({})",
+                self.max_table_entries_total
             )));
         }
         Ok(())
@@ -1093,6 +1108,11 @@ impl Vm {
         match stmt {
             Stmt::Local(name, expr) => {
                 let val = self.eval_expr(expr)?;
+                self.charge_mem(
+                    name.len()
+                        .saturating_add(32)
+                        .saturating_add(val_mem_cost(&val)),
+                )?;
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name.clone(), val);
                 }
@@ -1109,15 +1129,23 @@ impl Vm {
                 let target = self.eval_expr(obj_expr)?;
                 if let Val::Table(rc) = target {
                     let mut map = rc.borrow_mut();
-                    if !map.contains_key(&key) && map.len() >= self.limits.max_table_entries {
+                    let is_new = !map.contains_key(&key);
+                    if is_new && map.len() >= self.limits.max_table_entries {
                         return Err(AutomationError::Sandbox(
                             "table entry limit exceeded".into(),
                         ));
                     }
-                    self.charge_mem(key.len() + 32)?;
                     if matches!(val, Val::Nil) {
                         map.remove(&key);
                     } else {
+                        if is_new {
+                            self.charge_table_entry()?;
+                        }
+                        self.charge_mem(
+                            key.len()
+                                .saturating_add(val_mem_cost(&val))
+                                .saturating_add(32),
+                        )?;
                         map.insert(key, val);
                     }
                     return Ok(Flow::None);
@@ -1230,15 +1258,26 @@ impl Vm {
                             let mut v = Vec::new();
                             let mut idx = 1usize;
                             while let Some(item) = map.get(&idx.to_string()) {
+                                self.tick()?;
+                                self.charge_mem(32usize.saturating_add(val_mem_cost(item)))?;
                                 v.push((Val::Num(idx as f64), item.clone()));
                                 idx += 1;
                             }
                             v
                         }
-                        "pairs" => map
-                            .iter()
-                            .map(|(k, v)| (Val::Str(k.clone()), v.clone()))
-                            .collect(),
+                        "pairs" => {
+                            let mut v = Vec::with_capacity(map.len());
+                            for (k, item) in map.iter() {
+                                self.tick()?;
+                                self.charge_mem(
+                                    k.len()
+                                        .saturating_add(32)
+                                        .saturating_add(val_mem_cost(item)),
+                                )?;
+                                v.push((Val::Str(Rc::from(k.as_str())), item.clone()));
+                            }
+                            v
+                        }
                         other => {
                             return Err(AutomationError::Sandbox(format!(
                                 "unsupported iterator '{other}'"
@@ -1308,7 +1347,8 @@ impl Vm {
                 if s.len() > self.limits.max_string_bytes {
                     return Err(AutomationError::Sandbox("string limit exceeded".into()));
                 }
-                Ok(Val::Str(s.clone()))
+                self.charge_mem(s.len())?;
+                Ok(Val::Str(Rc::from(s.as_str())))
             }
             Expr::Var(name) => self.get_var(name),
             Expr::Func { params, body } => Ok(Val::Func {
@@ -1333,7 +1373,12 @@ impl Vm {
                         }
                     };
                     let val = self.eval_expr(v_expr)?;
-                    self.charge_mem(key.len() + 32)?;
+                    self.charge_table_entry()?;
+                    self.charge_mem(
+                        key.len()
+                            .saturating_add(val_mem_cost(&val))
+                            .saturating_add(32),
+                    )?;
                     map.insert(key, val);
                 }
                 self.charge_mem(64)?;
@@ -1393,7 +1438,7 @@ impl Vm {
                             return Err(AutomationError::Sandbox("string limit exceeded".into()));
                         }
                         self.charge_mem(out.len())?;
-                        Ok(Val::Str(out))
+                        Ok(Val::Str(Rc::from(out)))
                     }
                     BinaryOp::Eq => Ok(Val::Bool(val_eq(&l, &r))),
                     BinaryOp::Ne => Ok(Val::Bool(!val_eq(&l, &r))),
@@ -1463,18 +1508,15 @@ impl Vm {
     fn call_builtin(&mut self, name: &str, args: &[Val]) -> Result<Val> {
         let first = args.first().cloned().unwrap_or(Val::Nil);
         match name {
-            "global.type" => Ok(Val::Str(
-                match first {
-                    Val::Nil => "nil",
-                    Val::Bool(_) => "boolean",
-                    Val::Num(_) => "number",
-                    Val::Str(_) => "string",
-                    Val::Table(_) => "table",
-                    Val::Func { .. } | Val::Builtin(_) => "function",
-                }
-                .to_string(),
-            )),
-            "global.tostring" => Ok(Val::Str(val_to_output(&first))),
+            "global.type" => Ok(Val::Str(Rc::from(match first {
+                Val::Nil => "nil",
+                Val::Bool(_) => "boolean",
+                Val::Num(_) => "number",
+                Val::Str(_) => "string",
+                Val::Table(_) => "table",
+                Val::Func { .. } | Val::Builtin(_) => "function",
+            }))),
+            "global.tostring" => Ok(Val::Str(Rc::from(val_to_output(&first)))),
             "global.tonumber" => match first {
                 Val::Num(n) => Ok(Val::Num(n)),
                 Val::Str(s) => Ok(s.trim().parse::<f64>().map(Val::Num).unwrap_or(Val::Nil)),
@@ -1495,7 +1537,11 @@ impl Vm {
             // Context bridge
             "global.ctx.get" => {
                 let k = val_to_output(&first);
-                Ok(self.vars.get(&k).cloned().map(Val::Str).unwrap_or(Val::Nil))
+                Ok(self
+                    .vars
+                    .get(&k)
+                    .map(|s| Val::Str(Rc::from(s.as_str())))
+                    .unwrap_or(Val::Nil))
             }
             "global.ctx.set" => {
                 let k = val_to_output(&first);
@@ -1545,7 +1591,7 @@ impl Vm {
                     ));
                 }
                 self.charge_mem(out.len())?;
-                Ok(Val::Str(out))
+                Ok(Val::Str(Rc::from(out)))
             }
             "global.string.lower" => {
                 let out = val_to_output(&first).to_lowercase();
@@ -1555,9 +1601,9 @@ impl Vm {
                     ));
                 }
                 self.charge_mem(out.len())?;
-                Ok(Val::Str(out))
+                Ok(Val::Str(Rc::from(out)))
             }
-            "global.string.trim" => Ok(Val::Str(val_to_output(&first).trim().to_string())),
+            "global.string.trim" => Ok(Val::Str(Rc::from(val_to_output(&first).trim()))),
             "global.string.sub" => {
                 let s = val_to_output(&first);
                 let chars: Vec<char> = s.chars().collect();
@@ -1591,11 +1637,13 @@ impl Vm {
                 }
                 .clamp(0, len);
                 if start_pos >= end_excl {
-                    return Ok(Val::Str(String::new()));
+                    return Ok(Val::Str(Rc::from("")));
                 }
                 let s_idx = start_pos.min(len) as usize;
                 let e_idx = end_excl as usize;
-                Ok(Val::Str(chars[s_idx..e_idx].iter().collect()))
+                Ok(Val::Str(Rc::from(
+                    chars[s_idx..e_idx].iter().collect::<String>(),
+                )))
             }
             "global.string.rep" => {
                 let s = val_to_output(&first);
@@ -1608,7 +1656,7 @@ impl Vm {
                     return Err(AutomationError::Sandbox("string.rep limit exceeded".into()));
                 }
                 self.charge_mem(s.len().saturating_mul(n))?;
-                Ok(Val::Str(s.repeat(n)))
+                Ok(Val::Str(Rc::from(s.repeat(n))))
             }
             "global.string.find" => {
                 let hay = val_to_output(&first);
@@ -1630,6 +1678,7 @@ impl Vm {
                 let mut out = String::new();
                 let mut rest = hay.as_str();
                 while let Some(pos) = rest.find(&from) {
+                    self.tick()?;
                     let prefix = &rest[..pos];
                     let projected = out
                         .len()
@@ -1651,7 +1700,7 @@ impl Vm {
                 }
                 out.push_str(rest);
                 self.charge_mem(out.len())?;
-                Ok(Val::Str(out))
+                Ok(Val::Str(Rc::from(out)))
             }
             // Safe math stdlib
             "global.math.abs" => Ok(Val::Num(as_num(&first)?.abs())),
@@ -1697,7 +1746,7 @@ impl Vm {
                     idx += 1;
                 }
                 self.charge_mem(total)?;
-                Ok(Val::Str(parts.join(&sep)))
+                Ok(Val::Str(Rc::from(parts.join(&sep))))
             }
             other => Err(AutomationError::PermissionDenied(format!(
                 "function '{other}' is not permitted in Lua sandbox"
@@ -1721,6 +1770,16 @@ fn as_num(val: &Val) -> Result<f64> {
     }
 }
 
+fn val_mem_cost(val: &Val) -> usize {
+    match val {
+        Val::Str(s) => s.len(),
+        Val::Table(_) => 64,
+        Val::Func { .. } => 64,
+        Val::Builtin(_) => 32,
+        _ => 16,
+    }
+}
+
 fn val_to_output(val: &Val) -> String {
     match val {
         Val::Nil => String::new(),
@@ -1732,7 +1791,7 @@ fn val_to_output(val: &Val) -> String {
                 n.to_string()
             }
         }
-        Val::Str(s) => s.clone(),
+        Val::Str(s) => s.to_string(),
         Val::Table(_) => "<table>".into(),
         Val::Func { .. } | Val::Builtin(_) => "<function>".into(),
     }
@@ -1763,5 +1822,56 @@ fn val_cmp(a: &Val, b: &Val) -> Result<i32> {
         _ => Err(AutomationError::Sandbox(
             "incompatible comparison operands".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ltk_core::CancellationSource;
+
+    #[test]
+    fn literal_loop_and_cyclic_table_allocation_hit_budget() {
+        let vars = BTreeMap::new();
+        let (_src, cancel) = CancellationSource::new();
+        let limits = SandboxLimits::default();
+
+        // Repeatedly evaluating a 64 KiB string literal in a loop must hit max_memory_bytes.
+        let big = "x".repeat(60 * 1024);
+        let script = format!("for i = 1, 100 do local s = '{big}' end");
+        let res = eval_sandbox(&script, &vars, &[], &limits, &cancel);
+        assert!(
+            matches!(res, Err(AutomationError::Sandbox(ref m)) if m.contains("memory limit")),
+            "expected memory limit error, got {res:?}"
+        );
+
+        // Creating cyclic tables in a loop must hit total table entry or memory limit cleanly.
+        let tight = SandboxLimits {
+            max_table_entries: 16,
+            ..SandboxLimits::default()
+        };
+        let cycle_script =
+            "for i = 1, 5000 do local a = {}; a.self = a; local b = {prev = a}; a.next = b end";
+        let res2 = eval_sandbox(cycle_script, &vars, &[], &tight, &cancel);
+        assert!(
+            matches!(
+                res2,
+                Err(AutomationError::Sandbox(ref m))
+                    if m.contains("total table entry limit") || m.contains("memory limit")
+            ),
+            "expected table/memory limit error, got {res2:?}"
+        );
+
+        // string.gsub must tick steps per replacement iteration.
+        let step_tight = SandboxLimits {
+            max_steps: 50,
+            ..SandboxLimits::default()
+        };
+        let gsub_script = "local s = string.rep('a', 200); return string.gsub(s, 'a', 'b')";
+        let res3 = eval_sandbox(gsub_script, &vars, &[], &step_tight, &cancel);
+        assert!(
+            matches!(res3, Err(AutomationError::Sandbox(ref m)) if m.contains("step limit")),
+            "expected step limit error from gsub, got {res3:?}"
+        );
     }
 }

@@ -60,9 +60,15 @@ pub fn read_file_bounded_nofollow(path: &Path, max_bytes: u64) -> Result<Option<
             | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
-    .map_err(|errno| CoreError::Io {
-        path: path.to_path_buf(),
-        source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::LOOP {
+            CoreError::InvalidPath(format!("refusing to read symlink: {}", path.display()))
+        } else {
+            CoreError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::from_raw_os_error(errno.raw_os_error()),
+            }
+        }
     })?;
     let file = File::from(fd);
     let fmeta = file.metadata().map_err(|source| CoreError::Io {

@@ -8,10 +8,11 @@
 
 use clap::{Parser, Subcommand};
 use ltk_nearby_helper::{
-    check_rule_directory, polkit_rule_path_for_user, remove_rule_file, render_polkit_rule,
-    resolve_requesting_user, rule_is_current_safe, rule_is_linuxkit_owned, rule_needs_migration,
-    validate_installed_helper, validate_self_is_trusted_admin, write_rule_file, ADMIN_PATH,
-    HELPER_PATH, LEGACY_POLKIT_RULE_PATH, POLKIT_RULES_DIR, POLKIT_RULE_MARKER, POLKIT_RULE_PREFIX,
+    check_rule_directory, polkit_rule_path_for_user, read_bounded, remove_rule_file,
+    render_polkit_rule, resolve_requesting_user, rule_is_current_safe, rule_is_linuxkit_owned,
+    rule_needs_migration, validate_installed_helper, validate_self_is_trusted_admin,
+    write_rule_file, ADMIN_PATH, HELPER_PATH, LEGACY_POLKIT_RULE_PATH, MAX_RULE_BYTES,
+    POLKIT_RULES_DIR, POLKIT_RULE_MARKER, POLKIT_RULE_PREFIX,
 };
 use std::path::{Path, PathBuf};
 
@@ -86,8 +87,8 @@ fn install_polkit_rule() -> Result<(), String> {
     let legacy = Path::new(LEGACY_POLKIT_RULE_PATH);
     let legacy_removed = match std::fs::symlink_metadata(legacy) {
         Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
-            match std::fs::read_to_string(legacy) {
-                Ok(existing) if rule_is_linuxkit_owned(&existing) => {
+            match read_bounded(legacy, MAX_RULE_BYTES) {
+                Ok(existing) if rule_is_linuxkit_owned(&String::from_utf8_lossy(&existing)) => {
                     remove_rule_file(legacy)?;
                     true
                 }
@@ -111,17 +112,25 @@ fn install_polkit_rule() -> Result<(), String> {
     Ok(())
 }
 
+fn target_user_for_removal(
+    all: bool,
+    resolved: Result<String, String>,
+) -> Result<Option<String>, String> {
+    if all {
+        Ok(None)
+    } else {
+        resolved.map(Some)
+    }
+}
+
 fn remove_polkit_rule(all: bool) -> Result<(), String> {
     require_trusted_admin()?;
     let mut removed = Vec::new();
 
-    // User-initiated removal (via pkexec/sudo) removes that user's rule. Package removal and plain
-    // root maintenance pass `--all` so every LinuxToolKit rule is cleaned regardless of SUDO_UID.
-    let requested_user = if all {
-        None
-    } else {
-        resolve_requesting_user().ok()
-    };
+    // User-initiated removal (via pkexec/sudo) removes that user's rule and fails closed if the
+    // requesting uid cannot be determined. Package removal and plain root maintenance pass `--all`
+    // so every LinuxToolKit rule is cleaned regardless of SUDO_UID.
+    let requested_user = target_user_for_removal(all, resolve_requesting_user())?;
     match requested_user {
         Some(user) => {
             let path = polkit_rule_path_for_user(&user)?;
@@ -143,8 +152,10 @@ fn remove_polkit_rule(all: bool) -> Result<(), String> {
                     let owned = std::fs::symlink_metadata(&path)
                         .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
                         .unwrap_or(false)
-                        && std::fs::read_to_string(&path)
-                            .map(|content| rule_is_linuxkit_owned(&content))
+                        && read_bounded(&path, MAX_RULE_BYTES)
+                            .map(|content| {
+                                rule_is_linuxkit_owned(&String::from_utf8_lossy(&content))
+                            })
                             .unwrap_or(false);
                     if !owned {
                         eprintln!(
@@ -168,8 +179,8 @@ fn remove_polkit_rule(all: bool) -> Result<(), String> {
     let legacy = Path::new(LEGACY_POLKIT_RULE_PATH);
     match std::fs::symlink_metadata(legacy) {
         Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
-            let owned = std::fs::read_to_string(legacy)
-                .map(|content| rule_is_linuxkit_owned(&content))
+            let owned = read_bounded(legacy, MAX_RULE_BYTES)
+                .map(|content| rule_is_linuxkit_owned(&String::from_utf8_lossy(&content)))
                 .unwrap_or(false);
             if owned && remove_rule_file(legacy)? {
                 removed.push(legacy.to_path_buf());
@@ -198,7 +209,9 @@ fn status() -> Result<(), String> {
                 continue;
             }
             let path = entry.path();
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let content = read_bounded(&path, MAX_RULE_BYTES)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             rules.push(serde_json::json!({
                 "path": path.display().to_string(),
                 "managed": rule_is_linuxkit_owned(&content),
@@ -220,4 +233,22 @@ fn status() -> Result<(), String> {
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_polkit_rule_fails_closed_without_all() {
+        assert_eq!(
+            target_user_for_removal(true, Err("missing uid".into())),
+            Ok(None)
+        );
+        assert_eq!(
+            target_user_for_removal(false, Ok("alice".into())),
+            Ok(Some("alice".into()))
+        );
+        assert!(target_user_for_removal(false, Err("root uid".into())).is_err());
+    }
 }

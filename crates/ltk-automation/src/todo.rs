@@ -2,6 +2,7 @@
 
 use crate::error::{AutomationError, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Months, NaiveDate, Utc};
+use ltk_core::safe_fs::read_file_bounded_nofollow;
 use ltk_core::{random_hex_id, write_atomic_private, write_atomic_private_file};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -340,15 +341,9 @@ impl TodoStore {
 
     /// Loads todos from disk; returns empty store if the file does not exist.
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(bytes) = read_file_bounded_nofollow(path, MAX_IMPORT_BYTES as u64)? else {
             return Ok(Self::new());
-        }
-        let bytes = std::fs::read(path)?;
-        if bytes.len() > MAX_IMPORT_BYTES {
-            return Err(AutomationError::Validation(
-                "todo store exceeds 16 MiB limit".into(),
-            ));
-        }
+        };
         let doc: TodoDocument = serde_json::from_slice(&bytes)
             .map_err(|err| AutomationError::Serialization(err.to_string()))?;
         if doc.schema_version != TODO_SCHEMA_VERSION {
@@ -544,12 +539,10 @@ impl TodoStore {
 
     /// Imports todos from a bounded JSON file with explicit conflict handling.
     pub fn import_json(&mut self, path: &Path, policy: ConflictPolicy) -> Result<ImportReport> {
-        let bytes = std::fs::read(path)?;
-        if bytes.len() > MAX_IMPORT_BYTES {
-            return Err(AutomationError::Validation(
-                "import file exceeds 16 MiB limit".into(),
-            ));
-        }
+        let bytes =
+            read_file_bounded_nofollow(path, MAX_IMPORT_BYTES as u64)?.ok_or_else(|| {
+                AutomationError::NotFound(format!("import file '{}' not found", path.display()))
+            })?;
         let doc: TodoDocument = serde_json::from_slice(&bytes)
             .map_err(|err| AutomationError::Serialization(err.to_string()))?;
         if doc.schema_version != TODO_SCHEMA_VERSION {

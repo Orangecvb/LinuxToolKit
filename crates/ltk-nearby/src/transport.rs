@@ -19,7 +19,7 @@ use crate::transfer::{
 };
 use futures_util::{SinkExt, StreamExt};
 use ltk_core::module::CancellationToken;
-use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
+use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -43,6 +43,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const RECEIVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TRANSFER_ACTIVITY_INTERVAL_BYTES: usize = 1024 * 1024;
+const MIN_FREE_DISK_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 
 /// Explicit per-session TLS verification policy (`C004 P8-T02-R08`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +134,9 @@ async fn connect_tls_stream(
 
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|err| NearbyError::Security(format!("OpenSSL client init failed: {err}")))?;
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_2))
+        .map_err(|err| NearbyError::Security(format!("OpenSSL min TLS version failed: {err}")))?;
     // Peer certificate is inspected & enforced immediately after handshake against `policy`.
     builder.set_verify(SslVerifyMode::NONE);
     let connector = builder.build();
@@ -276,6 +281,7 @@ where
         addr,
         &offer.task_id,
         &opts.dest_dir,
+        offer.total_bytes,
         opts.max_total_bytes,
         &pinned_download_policy,
         cancel,
@@ -855,7 +861,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
             ZIP_METHOD_DEFLATE => {
                 // DEFLATE streams are self-terminating, so the payload can be streamed without
                 // sizes in the local header; the signed data descriptor follows the last block.
-                let (receipt, actual_crc) = {
+                let (receipt, actual_crc, actual_comp) = {
                     let decoder = flate2::bufread::DeflateDecoder::new(&mut *reader);
                     let mut crc_reader = Crc32Reader {
                         inner: decoder,
@@ -870,9 +876,16 @@ fn stream_zip_entry_body<R: io::BufRead>(
                         &mut crc_reader,
                         |_| {},
                     )?;
-                    (receipt, crc_reader.crc.finalize())
+                    let comp_bytes = crc_reader.inner.total_in();
+                    (receipt, crc_reader.crc.finalize(), comp_bytes)
                 };
-                let (desc_crc, _desc_comp, desc_uncomp) = read_data_descriptor(reader)?;
+                let (desc_crc, desc_comp, desc_uncomp) = read_data_descriptor(reader)?;
+                if actual_comp != desc_comp {
+                    let _ = std::fs::remove_file(&receipt.final_path);
+                    return Err(NearbyError::FileSafety(
+                        "ZIP entry compressed size mismatch; received file discarded".into(),
+                    ));
+                }
                 verify_entry_receipt(receipt, desc_crc, actual_crc, Some(desc_uncomp))
             }
             ZIP_METHOD_STORED => {
@@ -990,6 +1003,50 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
+fn cleanup_published_receipts(receipts: &[ReceivedFileReceipt]) {
+    for receipt in receipts {
+        if let Err(err) = std::fs::remove_file(&receipt.final_path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(error = %err, "failed to remove partial batch file");
+            }
+        }
+    }
+}
+
+fn check_free_disk_space(dest_dir: &Path, required_bytes: u64) -> Result<()> {
+    let space = rustix::fs::statvfs(dest_dir)
+        .map_err(|err| NearbyError::Io(format!("cannot check free disk space: {err}")))?;
+    let block_size = if space.f_frsize > 0 {
+        space.f_frsize
+    } else {
+        space.f_bsize
+    };
+    if block_size == 0 || space.f_bavail == 0 {
+        return Err(NearbyError::FileSafety(
+            "insufficient free disk space for transfer".into(),
+        ));
+    }
+    let available = space.f_bavail.saturating_mul(block_size);
+    let needed = required_bytes.saturating_add(MIN_FREE_DISK_RESERVE_BYTES);
+    if available < needed {
+        return Err(NearbyError::FileSafety(format!(
+            "insufficient free disk space: need {needed} bytes (including 64 MiB reserve), have {available} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn is_http_200_status(status_line: &str) -> bool {
+    let mut parts = status_line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    (version == "HTTP/1.1" || version == "HTTP/1.0") && code == "200"
+}
+
 /// Synchronous bounded stream extractor for a ZIP byte stream (no seeking, O(64 KiB) RAM per entry).
 fn extract_zip_stream<R: Read>(
     reader: R,
@@ -1005,43 +1062,56 @@ fn extract_zip_stream<R: Read>(
     };
     let mut reader = io::BufReader::with_capacity(ZIP_TASK_BUFFER_BYTES, counting);
     let mut receipts = Vec::new();
-    let mut total_uncompressed = 0u64;
-    let mut entries_seen = 0usize;
+    let res = (|| -> Result<()> {
+        let mut total_uncompressed = 0u64;
+        let mut entries_seen = 0usize;
 
-    loop {
-        if cancel.is_cancelled() {
-            return Err(NearbyError::Cancelled);
-        }
-        let Some(header) = read_next_zip_entry_header(&mut reader)? else {
-            break;
-        };
-        entries_seen = entries_seen.saturating_add(1);
-        if entries_seen > ZIP_MAX_ENTRIES {
-            return Err(NearbyError::FileSafety(format!(
-                "archive exceeded the maximum of {ZIP_MAX_ENTRIES} ZIP entries"
-            )));
-        }
-        if header.is_dir {
-            if header.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 {
-                return Err(zip_stream_err(
-                    "directory entry with data descriptor is not supported",
-                ));
+        loop {
+            if cancel.is_cancelled() {
+                return Err(NearbyError::Cancelled);
             }
-            let mut skip = (&mut reader).take(u64::from(header.compressed_size));
-            io::copy(&mut skip, &mut io::sink())
-                .map_err(|e| zip_stream_err(format!("directory entry skip failed: {e}")))?;
-            continue;
+            let Some(header) = read_next_zip_entry_header(&mut reader)? else {
+                break;
+            };
+            entries_seen = entries_seen.saturating_add(1);
+            if entries_seen > ZIP_MAX_ENTRIES {
+                return Err(NearbyError::FileSafety(format!(
+                    "archive exceeded the maximum of {ZIP_MAX_ENTRIES} ZIP entries"
+                )));
+            }
+            if header.is_dir {
+                if header.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 {
+                    return Err(zip_stream_err(
+                        "directory entry with data descriptor is not supported",
+                    ));
+                }
+                let mut skip = (&mut reader).take(u64::from(header.compressed_size));
+                io::copy(&mut skip, &mut io::sink())
+                    .map_err(|e| zip_stream_err(format!("directory entry skip failed: {e}")))?;
+                continue;
+            }
+            if receipts.len() >= MAX_FILES_PER_REQUEST {
+                return Err(NearbyError::FileSafety(format!(
+                    "archive exceeded maximum file count {MAX_FILES_PER_REQUEST}"
+                )));
+            }
+            let remaining = max_total_bytes.saturating_sub(total_uncompressed);
+            let receipt = stream_zip_entry_body(&mut reader, &header, dest_dir, remaining, cancel)?;
+            let size = receipt.size_bytes;
+            // Push immediately so any subsequent error (including expansion-ratio check) removes it.
+            receipts.push(receipt);
+            total_uncompressed = total_uncompressed.saturating_add(size);
+            validate_archive_expansion(
+                reader.get_ref().bytes,
+                total_uncompressed,
+                max_total_bytes,
+            )?;
         }
-        if receipts.len() >= MAX_FILES_PER_REQUEST {
-            return Err(NearbyError::FileSafety(format!(
-                "archive exceeded maximum file count {MAX_FILES_PER_REQUEST}"
-            )));
-        }
-        let remaining = max_total_bytes.saturating_sub(total_uncompressed);
-        let receipt = stream_zip_entry_body(&mut reader, &header, dest_dir, remaining, cancel)?;
-        total_uncompressed = total_uncompressed.saturating_add(receipt.size_bytes);
-        validate_archive_expansion(reader.get_ref().bytes, total_uncompressed, max_total_bytes)?;
-        receipts.push(receipt);
+        Ok(())
+    })();
+    if let Err(err) = res {
+        cleanup_published_receipts(&receipts);
+        return Err(err);
     }
     Ok(receipts)
 }
@@ -1050,10 +1120,12 @@ async fn download_and_extract_zip(
     addr: SocketAddr,
     task_id: &str,
     dest_dir: &Path,
+    expected_bytes: u64,
     max_total_bytes: u64,
     tls_policy: &TlsPeerPolicy,
     cancel: &CancellationToken,
 ) -> Result<Vec<ReceivedFileReceipt>> {
+    check_free_disk_space(dest_dir, expected_bytes.min(max_total_bytes))?;
     let (mut stream, head_bytes, leftover) = until_cancelled(cancel, async {
     let (mut stream, _) = connect_tls_stream(addr, tls_policy).await?;
     let req = format!(
@@ -1078,7 +1150,7 @@ async fn download_and_extract_zip(
     let status_line = lines
         .next()
         .ok_or_else(|| NearbyError::Protocol("empty HTTP response".into()))?;
-    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+    if !is_http_200_status(status_line) {
         return Err(NearbyError::Protocol(format!(
             "download endpoint rejected request: {status_line}"
         )));
@@ -1096,6 +1168,10 @@ async fn download_and_extract_zip(
             }
         }
     }
+    let required_bytes = expected_bytes
+        .max(content_length.unwrap_or(0))
+        .min(max_total_bytes);
+    check_free_disk_space(dest_dir, required_bytes)?;
 
     let (tx, rx) = std_mpsc::sync_channel::<io::Result<Vec<u8>>>(PIPE_BOUNDED_CHUNKS);
     let dest_owned = dest_dir.to_path_buf();
@@ -1123,10 +1199,17 @@ async fn download_and_extract_zip(
         .await
         .map_err(|e| NearbyError::Io(format!("ZIP extractor task failed: {e}")))?;
     match (pump_res, zip_res) {
-        (Err(NearbyError::Cancelled), _) => Err(NearbyError::Cancelled),
+        (Err(NearbyError::Cancelled), Ok(receipts)) => {
+            cleanup_published_receipts(&receipts);
+            Err(NearbyError::Cancelled)
+        }
+        (Err(NearbyError::Cancelled), Err(_)) => Err(NearbyError::Cancelled),
         (Ok(()), Ok(receipts)) => Ok(receipts),
         (_, Err(zip_err)) => Err(zip_err),
-        (Err(pump_err), Ok(_)) => Err(pump_err),
+        (Err(pump_err), Ok(receipts)) => {
+            cleanup_published_receipts(&receipts);
+            Err(pump_err)
+        }
     }
 }
 
@@ -1543,13 +1626,16 @@ impl MtaSenderServer {
 
         loop {
             if cancel.is_cancelled() {
+                connections.shutdown().await;
                 return Err(NearbyError::Cancelled);
             }
             if let Some(res) = outcome.lock().await.take() {
+                connections.shutdown().await;
                 return res;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                connections.shutdown().await;
                 return Err(NearbyError::Timeout(
                     "MTA sender session timed out waiting for peer".into(),
                 ));
@@ -1563,11 +1649,19 @@ impl MtaSenderServer {
                 _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = done_notify.notified() => {
                     if let Some(res) = outcome.lock().await.take() {
+                        connections.shutdown().await;
                         return res;
                     }
                 }
-                accept_res = tokio::time::timeout(remaining, self.listener.accept()) => {
+                _ = tokio::time::sleep(remaining), if connections.len() >= MAX_CONCURRENT_CONNECTIONS => {
+                    connections.shutdown().await;
+                    return Err(NearbyError::Timeout(
+                        "MTA sender session timed out waiting for peer".into(),
+                    ));
+                }
+                accept_res = tokio::time::timeout(remaining, self.listener.accept()), if connections.len() < MAX_CONCURRENT_CONNECTIONS => {
                     let Ok(Ok((tcp, _peer_addr))) = accept_res else {
+                        connections.shutdown().await;
                         return Err(NearbyError::Timeout("MTA sender accept timed out".into()));
                     };
                     let _ = tcp.set_nodelay(true);
@@ -2522,6 +2616,79 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert!(published.is_empty(), "corrupt entry must not stay on disk");
+
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn http_status_line_check_requires_exact_200_token() {
+        assert!(is_http_200_status("HTTP/1.1 200 OK"));
+        assert!(is_http_200_status("HTTP/1.0 200"));
+        assert!(is_http_200_status("HTTP/1.1 200"));
+        assert!(!is_http_200_status("HTTP/1.1 404 Not Found 200"));
+        assert!(!is_http_200_status("HTTP/1.1 403 200"));
+        assert!(!is_http_200_status("HTTP/1.1 2000 OK"));
+        assert!(!is_http_200_status("BAD 200 OK"));
+        assert!(!is_http_200_status(""));
+    }
+
+    #[test]
+    fn extract_zip_stream_cleans_partial_batch_without_touching_existing_files() -> Result<()> {
+        let dst_dir = std::env::temp_dir().join(format!(
+            "ltk-nearby-partial-{}-{}",
+            std::process::id(),
+            random_hex_id()?
+        ));
+        std::fs::create_dir_all(&dst_dir).map_err(|e| NearbyError::Io(e.to_string()))?;
+        let pre_existing = dst_dir.join("keep.txt");
+        std::fs::write(&pre_existing, b"keep-me").map_err(|e| NearbyError::Io(e.to_string()))?;
+
+        let mut archive = Vec::new();
+        append_android_zip_entry(&mut archive, "0/first.txt", b"hello")?;
+        append_android_zip_entry(&mut archive, "1/second.txt", b"world")?;
+        // Corrupt the second entry's descriptor CRC-32 so the batch fails after publishing first.txt.
+        let sig_pos = archive
+            .windows(4)
+            .rposition(|w| w == ZIP_DATA_DESCRIPTOR_SIG.to_le_bytes())
+            .ok_or_else(|| NearbyError::Protocol("missing descriptor in test archive".into()))?;
+        archive[sig_pos + 4] ^= 0xff;
+
+        let (_src, cancel) = CancellationSource::new();
+        assert!(extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel).is_err());
+        assert!(!dst_dir.join("first.txt").exists());
+        assert!(!dst_dir.join("second.txt").exists());
+        assert_eq!(
+            std::fs::read(&pre_existing).map_err(|e| NearbyError::Io(e.to_string()))?,
+            b"keep-me"
+        );
+
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_zip_stream_rejects_mismatched_descriptor_compressed_size() -> Result<()> {
+        let dst_dir = std::env::temp_dir().join(format!(
+            "ltk-nearby-compdesc-{}-{}",
+            std::process::id(),
+            random_hex_id()?
+        ));
+        std::fs::create_dir_all(&dst_dir).map_err(|e| NearbyError::Io(e.to_string()))?;
+
+        let mut archive = Vec::new();
+        append_android_zip_entry(&mut archive, "0/entry.bin", b"payload-data-for-comp-check")?;
+        let sig_pos = archive
+            .windows(4)
+            .rposition(|w| w == ZIP_DATA_DESCRIPTOR_SIG.to_le_bytes())
+            .ok_or_else(|| NearbyError::Protocol("missing descriptor in test archive".into()))?;
+        // Descriptor layout: sig (4) + crc (4) + compressed_size (4) + uncompressed_size (4).
+        archive[sig_pos + 8] ^= 0x01;
+
+        let (_src, cancel) = CancellationSource::new();
+        let res = extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel);
+        assert!(matches!(res, Err(NearbyError::FileSafety(_))));
+        assert!(!dst_dir.join("entry.bin").exists());
 
         let _ = std::fs::remove_dir_all(&dst_dir);
         Ok(())

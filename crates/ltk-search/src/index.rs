@@ -12,9 +12,10 @@ use crate::policy::{
     detect_mount_snapshot, os_path_bytes, path_from_os_bytes, RootMountState, SearchPolicy,
 };
 use ltk_core::paths::ensure_private_dir;
-use ltk_core::{random_hex_id, write_atomic_private, CancellationToken};
+use ltk_core::safe_fs::read_file_bounded_nofollow;
+use ltk_core::{random_hex_id, write_atomic_private, CancellationToken, CoreError};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, FlockOperation, OFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -32,6 +33,9 @@ pub const INDEX_SCHEMA_VERSION: u32 = 3;
 
 /// Bounded retry attempts for transient Tantivy/persist/rescan write failures.
 const MAX_WRITE_RETRIES: u32 = 3;
+
+/// Maximum permitted compact index JSON size when loading from disk (256 MiB).
+const MAX_INDEX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Exclusive advisory process lock guarding writes to a persisted index pair.
 #[derive(Debug)]
@@ -60,9 +64,12 @@ impl IndexWriterLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&path)
             .map_err(|source| {
-                if source.kind() == std::io::ErrorKind::PermissionDenied {
+                if source.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    SearchError::SymlinkRejected(path.clone())
+                } else if source.kind() == std::io::ErrorKind::PermissionDenied {
                     SearchError::PermissionDenied {
                         path: path.clone(),
                         source,
@@ -74,6 +81,20 @@ impl IndexWriterLock {
                     }
                 }
             })?;
+
+        let meta = file.metadata().map_err(|source| SearchError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(SearchError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "lock path is not a regular file",
+                ),
+            });
+        }
 
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
@@ -929,19 +950,30 @@ impl FileIndex {
 
     /// Loads a persisted compact index from `path` (preserving raw non-UTF-8 OS bytes).
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::PermissionDenied {
-                SearchError::PermissionDenied {
-                    path: path.to_path_buf(),
-                    source,
+        let bytes = read_file_bounded_nofollow(path, MAX_INDEX_FILE_BYTES)
+            .map_err(|err| match err {
+                CoreError::Io { path, source }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    SearchError::PermissionDenied { path, source }
                 }
-            } else {
-                SearchError::Io {
-                    path: path.to_path_buf(),
-                    source,
+                CoreError::Io { path, source } => SearchError::Io { path, source },
+                CoreError::InvalidPath(msg) => {
+                    if msg.contains("symlink") {
+                        SearchError::SymlinkRejected(path.to_path_buf())
+                    } else {
+                        SearchError::CorruptIndex(msg)
+                    }
                 }
-            }
-        })?;
+                other => SearchError::CorruptIndex(other.to_string()),
+            })?
+            .ok_or_else(|| SearchError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "compact index file not found",
+                ),
+            })?;
         let doc: PersistedCompactIndex = serde_json::from_slice(&bytes)
             .map_err(|err| SearchError::CorruptIndex(err.to_string()))?;
         if doc.schema_version != INDEX_SCHEMA_VERSION {
@@ -976,7 +1008,7 @@ impl FileIndex {
     /// Loads the persisted index filtering against `policy`, or quarantines a corrupt file
     /// and rebuilds atomically. Propagates permission errors explicitly.
     pub fn load_or_recover(path: &Path, policy: &SearchPolicy) -> Result<(Self, bool)> {
-        if path.exists() {
+        if std::fs::symlink_metadata(path).is_ok() {
             match Self::load(path) {
                 Ok(mut loaded) => {
                     let drop_keys: Vec<Vec<u8>> = loaded
@@ -1000,7 +1032,11 @@ impl FileIndex {
                     loaded.compact();
                     return Ok((loaded, false));
                 }
-                Err(err @ SearchError::PermissionDenied { .. }) => return Err(err),
+                Err(
+                    err @ (SearchError::PermissionDenied { .. } | SearchError::SymlinkRejected(_)),
+                ) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     quarantine_file(path)?;
                     tracing::warn!(
@@ -1356,7 +1392,25 @@ fn watcher_loop(
                 while Instant::now() < coalesce_until {
                     match rx.recv_timeout(Duration::from_millis(10)) {
                         Ok(Ok(more)) => batch.push(more),
-                        _ => break,
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "inotify watcher error during coalesce; triggering rescan");
+                            if let Err(rerr) =
+                                perform_rescan(&index, &fulltext, &health, &policy, &index_file)
+                            {
+                                if let Ok(mut h) = health.write() {
+                                    h.record_error(
+                                        format!("rescan after watcher error failed: {rerr}"),
+                                        true,
+                                    );
+                                }
+                            } else {
+                                dirty = false;
+                                last_flush = Instant::now();
+                            }
+                            batch.clear();
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -1459,6 +1513,23 @@ fn watcher_loop(
             if current != last_mounts {
                 last_mounts = current;
                 policy.network_mounts = last_mounts.network_mounts.clone();
+                // Unwatch any removed, excluded, network-disallowed, or offline roots.
+                let to_unwatch: Vec<PathBuf> = watched_roots
+                    .iter()
+                    .filter(|r| {
+                        !policy.authorized_roots.contains(*r)
+                            || !r.exists()
+                            || policy.is_excluded(r)
+                            || policy.is_disallowed_network_mount(r)
+                    })
+                    .cloned()
+                    .collect();
+                for root in to_unwatch {
+                    if let Err(err) = watcher.unwatch(&root) {
+                        tracing::warn!(root = %root.display(), error = %err, "failed to unwatch offline/removed root");
+                    }
+                    watched_roots.remove(&root);
+                }
                 // Register inotify watch on any previously offline root that just came online.
                 for root in &policy.authorized_roots {
                     if root.exists()
@@ -1791,6 +1862,24 @@ mod tests {
 
         svc.stop();
         assert!(idx_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn writer_lock_rejects_symlink_target() {
+        let base = temp_root("lock-sym");
+        let victim = base.join("victim.dat");
+        assert!(std::fs::write(&victim, b"untouched").is_ok());
+        let lock_path = base.join("index.writer.lock");
+        assert!(std::os::unix::fs::symlink(&victim, &lock_path).is_ok());
+
+        let res = IndexWriterLock::acquire(&lock_path);
+        assert!(matches!(res, Err(SearchError::SymlinkRejected(_))));
+        assert_eq!(
+            std::fs::read(&victim).ok().as_deref(),
+            Some(&b"untouched"[..])
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

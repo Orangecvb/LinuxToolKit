@@ -6,7 +6,7 @@ use ltk_fonts::{
     exec::{executable_exists, run_bounded},
     gnome::{
         apply_for_profile_with_undo, canonical_weight, restore_for_profile, FontResize,
-        GnomeFontSlot, GnomeFontUndo, ANTIALIASING_VALUES, HINTING_VALUES,
+        GnomeFontSlot, GnomeFontUndo, ANTIALIASING_VALUES, HINTING_VALUES, RGBA_ORDER_VALUES,
     },
     gnome_watch::GnomeFontWatch,
     profile::FontProfile,
@@ -167,9 +167,11 @@ fn refresh_catalog(responses: &mpsc::Sender<Response>) -> bool {
     })
 }
 
-fn font_notice(message: String, cache_refreshed: bool) -> String {
+fn font_notice(message: String, cache_refreshed: bool, cache_error: Option<&str>) -> String {
     if cache_refreshed {
         message
+    } else if let Some(err) = cache_error {
+        format!("{message}（字体缓存未刷新：{err}）")
     } else {
         format!("{message}（字体缓存未刷新）")
     }
@@ -189,6 +191,9 @@ fn settings_worker(
     while let Ok(request) = requests.recv() {
         let response = match request {
             Request::Enable => Response::Write((|| {
+                let _lock =
+                    SingleInstanceLock::acquire(paths.runtime_dir.join("font-advanced.lock"))
+                        .map_err(message)?;
                 let mut cfg = store.load().map_err(message)?.config;
                 cfg.fonts.enabled = true;
                 cfg.modules
@@ -243,6 +248,7 @@ fn settings_worker(
                             font_notice(
                                 format!("已导入 {}", result.font.file),
                                 result.cache_refreshed,
+                                result.cache_error.as_deref(),
                             )
                         }
                     })
@@ -264,6 +270,7 @@ fn settings_worker(
                         font_notice(
                             format!("已卸载 {}", result.removed.file),
                             result.cache_refreshed,
+                            result.cache_error.as_deref(),
                         )
                     })
                     .map_err(message);
@@ -284,7 +291,13 @@ fn settings_worker(
                         if paths.portable {
                             "已保存到便携目录。".into()
                         } else if edit.width.is_some() && !updated.cache_refreshed {
-                            "已保存高级设置。字体缓存未刷新，可能需要重启应用。".into()
+                            if let Some(err) = &updated.cache_error {
+                                format!(
+                                    "已保存高级设置。字体缓存未刷新（{err}），可能需要重启应用。"
+                                )
+                            } else {
+                                "已保存高级设置。字体缓存未刷新，可能需要重启应用。".into()
+                            }
                         } else {
                             "已保存高级设置，可能需要重启应用。".into()
                         }
@@ -385,26 +398,48 @@ fn show_baseline(ui: &FontSettings, editor: &mut Editor) {
     ui.set_text_scale(settings.text_scaling_percent.into());
     ui.set_antialias(choice_index(ANTIALIASING_VALUES, &settings.antialiasing));
     ui.set_hinting(choice_index(HINTING_VALUES, &settings.hinting));
+    ui.set_rgba_order(choice_index(RGBA_ORDER_VALUES, &settings.rgba_order));
     ui.set_face_index(-1);
     ui.set_dirty(false);
     editor.font_changed = false;
     editor.slant.clone_from(&face.slant);
 }
 
+const SEARCH_LIMIT: usize = 120;
+
+fn format_face_label(face: &FontFace, query: &str) -> String {
+    let needle = query.trim().to_lowercase();
+    let matched_alias = (!needle.is_empty())
+        .then(|| {
+            face.families.iter().find(|alias| {
+                !alias.eq_ignore_ascii_case(&face.family) && alias.to_lowercase().contains(&needle)
+            })
+        })
+        .flatten();
+    let family_label = match matched_alias {
+        Some(alias) => format!("{alias} ({})", face.family),
+        None => face.family.clone(),
+    };
+    if face.is_collection {
+        format!("{family_label} · {} · #{}", face.style, face.index)
+    } else {
+        format!("{family_label} · {}", face.style)
+    }
+}
+
 fn show_search(ui: &FontSettings, editor: &mut Editor) {
-    editor.visible_faces = editor.catalog.search(ui.get_query().as_str(), 120);
+    let query = ui.get_query();
+    let mut matches = editor.catalog.search(query.as_str(), SEARCH_LIMIT + 1);
+    let truncated = matches.len() > SEARCH_LIMIT;
+    matches.truncate(SEARCH_LIMIT);
+    editor.visible_faces = matches;
     let labels: Vec<slint::SharedString> = editor
         .visible_faces
         .iter()
-        .map(|face| {
-            if face.is_collection {
-                format!("{} · {} · #{}", face.family, face.style, face.index).into()
-            } else {
-                format!("{} · {}", face.family, face.style).into()
-            }
-        })
+        .map(|face| format_face_label(face, query.as_str()).into())
         .collect();
     ui.set_faces(ModelRc::from(labels.as_slice()));
+    ui.set_faces_truncated(truncated);
     ui.set_face_index(-1);
 }
 
@@ -447,6 +482,11 @@ fn make_patch(ui: &FontSettings, editor: &Editor) -> Result<GnomeSettingsPatch, 
     if let Some(&choice) = HINTING_VALUES.get(ui.get_hinting() as usize) {
         if choice != baseline.hinting {
             patch.hinting = Some(choice.into());
+        }
+    }
+    if let Some(&choice) = RGBA_ORDER_VALUES.get(ui.get_rgba_order() as usize) {
+        if choice != baseline.rgba_order {
+            patch.rgba_order = Some(choice.into());
         }
     }
     Ok(patch)

@@ -29,7 +29,7 @@ pub const POLKIT_RULE_MARKER: &str = "Managed by LinuxToolKit ltk-nearby-helper"
 /// Root-owned directories from which a passwordless-whitelisted helper may be executed.
 pub const TRUSTED_HELPER_ROOTS: &[&str] = &["/usr/bin"];
 /// Maximum accepted polkit rule size.
-const MAX_RULE_BYTES: u64 = 64 * 1024;
+pub const MAX_RULE_BYTES: u64 = 64 * 1024;
 
 /// Returns whether `uid`/`mode` describe a root-owned entry that is not group/world writable.
 pub fn is_safe_root_entry(uid: u32, mode: u32) -> bool {
@@ -395,8 +395,8 @@ pub fn remove_rule_file(rule_path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Reads at most `max_bytes` from a regular file using an exclusive open.
-fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+/// Reads at most `max_bytes` from a regular file using an exclusive `O_NOFOLLOW` open.
+pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
@@ -408,9 +408,15 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     }
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect opened {}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
     let mut data = Vec::new();
     Read::by_ref(&mut file)
         .take(max_bytes + 1)

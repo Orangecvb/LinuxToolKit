@@ -2,11 +2,14 @@
 
 use crate::error::{AutomationError, Result};
 use crate::workflow::{ExecutionJournal, WorkflowDefinition};
+use ltk_core::safe_fs::read_file_bounded_nofollow;
 use ltk_core::{write_atomic_private, AppPaths};
 use std::path::{Path, PathBuf};
 
 /// Maximum workflow JSON file size (1 MiB).
 const MAX_WORKFLOW_BYTES: usize = 1024 * 1024;
+/// Maximum execution journal JSON file size (16 MiB).
+const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default XDG directory locations for automation and todos.
 #[derive(Debug, Clone)]
@@ -85,17 +88,8 @@ impl WorkflowStore {
     /// Loads a workflow by ID.
     pub fn load(&self, id: &str) -> Result<WorkflowDefinition> {
         let path = self.path_for(id)?;
-        if !path.exists() {
-            return Err(AutomationError::NotFound(format!(
-                "workflow '{id}' not found"
-            )));
-        }
-        let bytes = std::fs::read(&path)?;
-        if bytes.len() > MAX_WORKFLOW_BYTES {
-            return Err(AutomationError::Validation(
-                "workflow file exceeds 1 MiB limit".into(),
-            ));
-        }
+        let bytes = read_file_bounded_nofollow(&path, MAX_WORKFLOW_BYTES as u64)?
+            .ok_or_else(|| AutomationError::NotFound(format!("workflow '{id}' not found")))?;
         let wf: WorkflowDefinition = serde_json::from_slice(&bytes)
             .map_err(|err| AutomationError::Serialization(err.to_string()))?;
         let _ = wf.validate()?;
@@ -170,12 +164,10 @@ impl JournalStore {
     /// Loads a run journal by ID.
     pub fn load(&self, run_id: &str) -> Result<ExecutionJournal> {
         let path = self.path_for(run_id)?;
-        if !path.exists() {
-            return Err(AutomationError::NotFound(format!(
-                "run journal '{run_id}' not found"
-            )));
-        }
-        let bytes = std::fs::read(&path)?;
+        let bytes =
+            read_file_bounded_nofollow(&path, MAX_JOURNAL_BYTES as u64)?.ok_or_else(|| {
+                AutomationError::NotFound(format!("run journal '{run_id}' not found"))
+            })?;
         serde_json::from_slice(&bytes)
             .map_err(|err| AutomationError::Serialization(err.to_string()))
     }

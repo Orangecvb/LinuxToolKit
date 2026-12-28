@@ -384,7 +384,19 @@ impl ClipboardHistory {
         let mut accepted = Vec::new();
         let mut imported_bytes = 0usize;
         for mut item in items {
-            if item.is_sensitive && !allow_sensitive {
+            let detected_sensitive = match &item.payload {
+                ClipboardPayload::Text { text, mime } => {
+                    PrivacyGuard::is_password_mime_hint(mime)
+                        || PrivacyGuard::looks_sensitive_text(text)
+                }
+                ClipboardPayload::Image { mime, .. } => PrivacyGuard::is_password_mime_hint(mime),
+                ClipboardPayload::FileRefs { paths, uris } => paths
+                    .iter()
+                    .chain(uris.iter())
+                    .any(|p| crate::privacy::is_sensitive_path(p)),
+            };
+            item.is_sensitive = item.is_sensitive || detected_sensitive;
+            if item.is_sensitive && (!allow_sensitive || !policy.store_sensitive) {
                 continue;
             }
             if matches!(item.payload, ClipboardPayload::Image { .. }) {
@@ -732,5 +744,122 @@ fn item_matches_query(item: &ClipboardItem, needle: &str, regex: Option<&Regex>)
         ClipboardPayload::FileRefs { paths, uris } => {
             paths.iter().chain(uris.iter()).any(|p| matches(p))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_recomputes_sensitivity_instead_of_trusting_flag() {
+        let now = 1_700_000_000u64;
+        let policy_no_sensitive = ClipboardPolicy {
+            store_sensitive: false,
+            ..ClipboardPolicy::default()
+        };
+        let secret_text = "password=super_secret_token_123456";
+        assert!(PrivacyGuard::looks_sensitive_text(secret_text));
+
+        let payload_secret = ClipboardPayload::Text {
+            text: secret_text.to_string(),
+            mime: "text/plain".to_string(),
+        };
+        let forged_secret = ClipboardItem {
+            id: 1,
+            kind: ClipboardKind::Text,
+            digest: payload_secret.content_digest(),
+            payload: payload_secret,
+            source_app: None,
+            created_at: now,
+            updated_at: now,
+            use_count: 1,
+            favorite: false,
+            deleted_at: None,
+            is_sensitive: false,
+            label: None,
+            preview: "innocent".to_string(),
+        };
+
+        let payload_mime = ClipboardPayload::Text {
+            text: "plain value".to_string(),
+            mime: "x-kde-passwordManagerHint".to_string(),
+        };
+        let forged_mime = ClipboardItem {
+            id: 2,
+            kind: ClipboardKind::Text,
+            digest: payload_mime.content_digest(),
+            payload: payload_mime,
+            source_app: None,
+            created_at: now,
+            updated_at: now,
+            use_count: 1,
+            favorite: false,
+            deleted_at: None,
+            is_sensitive: false,
+            label: None,
+            preview: "plain value".to_string(),
+        };
+
+        let payload_file = ClipboardPayload::FileRefs {
+            paths: vec!["/home/user/.ssh/id_ed25519".to_string()],
+            uris: vec![],
+        };
+        let forged_file = ClipboardItem {
+            id: 3,
+            kind: ClipboardKind::FileRefs,
+            digest: payload_file.content_digest(),
+            payload: payload_file,
+            source_app: None,
+            created_at: now,
+            updated_at: now,
+            use_count: 1,
+            favorite: false,
+            deleted_at: None,
+            is_sensitive: false,
+            label: None,
+            preview: "key".to_string(),
+        };
+
+        let payload_ok = ClipboardPayload::Text {
+            text: "hello world".to_string(),
+            mime: "text/plain".to_string(),
+        };
+        let normal_item = ClipboardItem {
+            id: 4,
+            kind: ClipboardKind::Text,
+            digest: payload_ok.content_digest(),
+            payload: payload_ok,
+            source_app: None,
+            created_at: now,
+            updated_at: now,
+            use_count: 1,
+            favorite: false,
+            deleted_at: None,
+            is_sensitive: false,
+            label: None,
+            preview: "hello world".to_string(),
+        };
+
+        let mut hist = ClipboardHistory::new();
+        let imported = hist.import_items(
+            vec![forged_secret.clone(), forged_mime, forged_file, normal_item],
+            &policy_no_sensitive,
+            true,
+            now,
+        );
+        assert!(matches!(imported, Ok(1)));
+        assert_eq!(hist.items.len(), 1);
+        assert!(hist.items[0].preview.contains("hello world"));
+
+        // Even when store_sensitive is true, forged is_sensitive: false must be corrected to true.
+        let policy_allow = ClipboardPolicy {
+            store_sensitive: true,
+            ..ClipboardPolicy::default()
+        };
+        let mut hist2 = ClipboardHistory::new();
+        let imported2 = hist2.import_items(vec![forged_secret], &policy_allow, true, now);
+        assert!(matches!(imported2, Ok(1)));
+        assert!(hist2.items[0].is_sensitive);
     }
 }

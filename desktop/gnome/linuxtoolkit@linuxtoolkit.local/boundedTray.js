@@ -199,12 +199,12 @@ export class BoundedTray {
             if (entry.label_type === 'separator') {
                 menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             } else if (Array.isArray(entry.children) && entry.children.length) {
-                const submenu = new PopupMenu.PopupSubMenuMenuItem(entry.label.slice(0, 256));
+                const submenu = new PopupMenu.PopupSubMenuMenuItem(String(entry.label ?? '').slice(0, 256));
                 this._renderEntries(submenu.menu, entry.children, key, depth + 1, budget);
                 menu.addMenuItem(submenu);
                 submenu.setSensitive(entry.enabled);
             } else if (Number.isInteger(entry.id)) {
-                const row = menu.addAction(entry.label.slice(0, 256), () =>
+                const row = menu.addAction(String(entry.label ?? '').slice(0, 256), () =>
                     this._action(key, 'menu-click', [0, 0], entry.id).catch(() =>
                         Main.notifyError('LinuxToolKit tray', 'This menu item is no longer available.')));
                 if (entry.toggle_state === 1)

@@ -14,8 +14,8 @@ use slint::{
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -806,16 +806,41 @@ pub(crate) fn run(client: ClipboardClient, no_tray: bool) -> Result<(), String> 
         .ok()
         .and_then(|path| match UnixListener::bind(&path) {
             Ok(listener) => {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                if let Err(err) =
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                {
+                    eprintln!(
+                        "warning: failed to restrict panel socket permissions at {}: {err}",
+                        path.display()
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
                 Some((path, listener))
             }
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                 if UnixStream::connect(&path).is_ok() {
                     return None;
                 }
-                let _ = std::fs::remove_file(&path);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_socket() => {
+                        if std::fs::remove_file(&path).is_err() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
                 let listener = UnixListener::bind(&path).ok()?;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                if let Err(err) =
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                {
+                    eprintln!(
+                        "warning: failed to restrict panel socket permissions at {}: {err}",
+                        path.display()
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
                 Some((path, listener))
             }
             Err(_) => None,
@@ -824,8 +849,19 @@ pub(crate) fn run(client: ClipboardClient, no_tray: bool) -> Result<(), String> 
         let tx = cmd_tx.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .is_err()
+                {
+                    continue;
+                }
                 let mut line = String::new();
-                let _ = BufReader::new(stream).read_line(&mut line);
+                if BufReader::new(stream.take(256))
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
                 let (command, quit) = match line.trim() {
                     "toggle" => (Some(PanelCommand::Toggle), false),
                     "show" => (Some(PanelCommand::Show), false),

@@ -231,16 +231,10 @@ impl GtkCssManager {
         let mut written: Vec<CssWritePlan> = Vec::new();
         for (path, original, updated, expected) in &plans {
             if let Err(err) = verify_unchanged(path, *expected) {
-                for (done_path, before, _) in written.into_iter().rev() {
-                    let _ = restore_css_target(&done_path, before.as_deref());
-                }
-                return Err(err);
+                return Err(rollback_css_writes(written, err));
             }
             if let Err(err) = write_css_target(path, original.as_deref(), updated.as_deref()) {
-                for (done_path, before, _) in written.into_iter().rev() {
-                    let _ = restore_css_target(&done_path, before.as_deref());
-                }
-                return Err(err);
+                return Err(rollback_css_writes(written, err));
             }
             written.push((path.clone(), original.clone(), updated.clone()));
         }
@@ -263,7 +257,14 @@ impl GtkCssManager {
 
     /// Returns the GTK CSS portion of the advanced status.
     pub fn status(&self) -> Result<GtkCssStatus> {
-        let mut conflict = false;
+        Ok(self.inspect()?.0)
+    }
+
+    /// Inspects both GTK stylesheets and also reports whether any conflict is structural
+    /// (malformed/duplicated markers, unparseable/out-of-range values) rather than just
+    /// divergent well-formed managed spacings between GTK3 and GTK4.
+    pub(crate) fn inspect(&self) -> Result<(GtkCssStatus, bool)> {
+        let mut structural_conflict = false;
         let mut gtk4_legacy_selector = false;
         let mut spacing = [None; 2];
         for (index, path) in self.targets().into_iter().enumerate() {
@@ -275,7 +276,7 @@ impl GtkCssManager {
                         Ok(Some((start, end))) => {
                             spacing[index] = parse_managed_css_tenths(&content);
                             if spacing[index].is_none() {
-                                conflict = true;
+                                structural_conflict = true;
                             }
                             if index == 1 {
                                 gtk4_legacy_selector = text[start..end]
@@ -283,18 +284,19 @@ impl GtkCssManager {
                                     .any(|line| line.trim_start().starts_with("textview text {"));
                             }
                         }
-                        Ok(None) | Err(_) => conflict = true,
+                        Ok(None) | Err(_) => structural_conflict = true,
                     }
                 }
             }
         }
-        Ok(GtkCssStatus {
+        let status = GtkCssStatus {
             letter_spacing_tenths_px: spacing.into_iter().flatten().next().unwrap_or(0),
             gtk3_present: self.gtk3_path().exists(),
             gtk4_present: self.gtk4_path().exists(),
             gtk4_legacy_selector,
-            conflict: conflict || spacing[0] != spacing[1],
-        })
+            conflict: structural_conflict || spacing[0] != spacing[1],
+        };
+        Ok((status, structural_conflict))
     }
 }
 
@@ -427,7 +429,11 @@ fn parse_managed_css_tenths(content: &[u8]) -> Option<u16> {
     if !px.is_finite() || px < 0.0 {
         return None;
     }
-    Some(((px * 10.0).round() as u16).min(MAX_LETTER_SPACING_TENTHS))
+    let tenths = (px * 10.0).round();
+    if !(0.0..=f64::from(MAX_LETTER_SPACING_TENTHS)).contains(&tenths) {
+        return None;
+    }
+    Some(tenths as u16)
 }
 
 fn read_optional_regular(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -533,6 +539,20 @@ fn write_css_target(path: &Path, original: Option<&[u8]>, updated: Option<&[u8]>
                 path.display()
             ))),
         },
+    }
+}
+
+fn rollback_css_writes(written: Vec<CssWritePlan>, error: FontError) -> FontError {
+    let mut rollback_errors = Vec::new();
+    for (done_path, before, _) in written.into_iter().rev() {
+        if let Err(err) = restore_css_target(&done_path, before.as_deref()) {
+            rollback_errors.push(err.to_string());
+        }
+    }
+    if rollback_errors.is_empty() {
+        error
+    } else {
+        FontError::Conflict(format!("{error}; rollback: {}", rollback_errors.join("; ")))
     }
 }
 
@@ -684,8 +704,11 @@ fn parse_width_config(content: &[u8]) -> Option<u8> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let percent = (scale * 100.0).round() as i64;
-    Some(percent.clamp(MIN_WIDTH_PERCENT as i64, 100) as u8)
+    let percent = (scale * 100.0).round();
+    if !(f64::from(MIN_WIDTH_PERCENT)..=100.0).contains(&percent) {
+        return None;
+    }
+    Some(percent as u8)
 }
 
 /// Resets both managed advanced font mechanisms without touching user content.
@@ -919,6 +942,36 @@ mod tests {
         assert!(width.apply(49).is_err());
         assert!(width.apply(101).is_err());
         assert!(css.apply_letter_spacing(0).is_ok());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn flags_out_of_range_css_and_width_as_conflicts() {
+        let home = temp_home("oor");
+        let css = GtkCssManager::new(home.clone());
+        let gtk3_dir = home.join("gtk-3.0");
+        assert!(fs::create_dir_all(&gtk3_dir).is_ok());
+        assert!(fs::write(
+            css.gtk3_path(),
+            format!(
+                "{GTK_BLOCK_START}\ntextview text {{ letter-spacing: 5px; }}\n{GTK_BLOCK_END}\n"
+            )
+        )
+        .is_ok());
+        assert!(css.status().is_ok_and(|s| s.conflict));
+        assert!(css
+            .inspect()
+            .is_ok_and(|(s, structural)| s.conflict && structural));
+
+        let width = FontconfigWidthManager::new(home.clone());
+        assert!(fs::create_dir_all(width.path().parent().unwrap_or(&home)).is_ok());
+        for bad_scale in ["0.250", "1.500"] {
+            let xml = format!(
+                "<!-- {FONTCONFIG_WIDTH_MARKER} -->\n<fontconfig><match><edit name=\"matrix\"><matrix><double>{bad_scale}</double></matrix></edit></match></fontconfig>"
+            );
+            assert!(fs::write(width.path(), xml).is_ok());
+            assert!(width.status().is_ok_and(|s| s.conflict));
+        }
         let _ = fs::remove_dir_all(&home);
     }
 }

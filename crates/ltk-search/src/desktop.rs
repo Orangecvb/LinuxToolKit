@@ -1,11 +1,28 @@
 //! XDG `.desktop` entry parser, command registry, bookmark store, and consent-gated launcher.
 
 use crate::error::{Result, SearchError};
-use ltk_core::write_atomic_private;
+use ltk_core::safe_fs::read_file_bounded_nofollow;
+use ltk_core::{write_atomic_private, CoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const MAX_STORE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn load_store_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_file_bounded_nofollow(path, MAX_STORE_FILE_BYTES).map_err(|err| match err {
+        CoreError::Io { path, source } => SearchError::Io { path, source },
+        CoreError::InvalidPath(msg) => {
+            if msg.contains("symlink") {
+                SearchError::SymlinkRejected(path.to_path_buf())
+            } else {
+                SearchError::CorruptIndex(msg)
+            }
+        }
+        other => SearchError::CorruptIndex(other.to_string()),
+    })
+}
 
 /// Parsed freedesktop `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,13 +95,9 @@ pub struct CommandStore {
 impl CommandStore {
     /// Loads commands from `path` (returns empty store if missing).
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(bytes) = load_store_bytes(path)? else {
             return Ok(Self::default());
-        }
-        let bytes = std::fs::read(path).map_err(|source| SearchError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        };
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -116,13 +129,9 @@ pub struct BookmarkStore {
 impl BookmarkStore {
     /// Loads bookmarks from `path` (returns empty store if missing).
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(bytes) = load_store_bytes(path)? else {
             return Ok(Self::default());
-        }
-        let bytes = std::fs::read(path).map_err(|source| SearchError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        };
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -309,16 +318,88 @@ pub fn search_desktop_entries<'a>(
         .collect()
 }
 
+fn parse_desktop_exec_args(exec: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = exec.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    let Some(esc) = chars.next() else {
+                        return Err(SearchError::InvalidQuery(
+                            "unterminated escape in desktop Exec line".into(),
+                        ));
+                    };
+                    match esc {
+                        '"' | '`' | '$' | '\\' => cur.push(esc),
+                        other => {
+                            cur.push('\\');
+                            cur.push(other);
+                        }
+                    }
+                }
+                other => cur.push(other),
+            },
+            Some(_) => {}
+            None => match ch {
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    in_token = true;
+                    let Some(esc) = chars.next() else {
+                        return Err(SearchError::InvalidQuery(
+                            "unterminated escape in desktop Exec line".into(),
+                        ));
+                    };
+                    cur.push(esc);
+                }
+                other => {
+                    in_token = true;
+                    cur.push(other);
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(SearchError::InvalidQuery(
+            "unclosed quote in desktop Exec line".into(),
+        ));
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
 /// Launches a desktop entry directly (no shell) only when `confirmed` is `true`.
 pub fn launch_desktop_entry(entry: &DesktopEntry, confirmed: bool) -> Result<u32> {
     if entry.requires_confirmation && !confirmed {
         return Err(SearchError::ConfirmationRequired(entry.name.clone()));
     }
-    let mut parts = entry.exec.split_whitespace();
-    let Some(program) = parts.next() else {
+    let parts = parse_desktop_exec_args(&entry.exec)?;
+    let Some((program, args)) = parts.split_first() else {
         return Err(SearchError::ConfirmationRequired("empty exec line".into()));
     };
-    let args: Vec<&str> = parts.collect();
     let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -477,5 +558,20 @@ Keywords=folder;manager;explore;
         assert_eq!(list[0].exec, "arke --custom");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_quoted_desktop_exec_arguments() {
+        let parsed =
+            parse_desktop_exec_args(r#""/opt/My App/runner" --name="a b" 'c d' "e\"f\\g""#);
+        assert!(parsed.is_ok());
+        if let Ok(args) = parsed {
+            assert_eq!(
+                args,
+                vec!["/opt/My App/runner", "--name=a b", "c d", r#"e"f\g"#,]
+            );
+        }
+        assert!(parse_desktop_exec_args(r#""/opt/My App/unclosed"#).is_err());
+        assert!(parse_desktop_exec_args(r#"app trailing\"#).is_err());
     }
 }

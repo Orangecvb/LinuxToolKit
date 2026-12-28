@@ -429,11 +429,12 @@ pub async fn run_stdio_server_ipc(
     run_stdio_backend(ServerBackend::DaemonIpc { socket_path }, apps, policy).await
 }
 
-async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, msg: &str) {
+async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, msg: &str) -> std::io::Result<()> {
     let mut out = stdout.lock().await;
-    let _ = out.write_all(msg.as_bytes()).await;
-    let _ = out.write_all(b"\n").await;
-    let _ = out.flush().await;
+    out.write_all(msg.as_bytes()).await?;
+    out.write_all(b"\n").await?;
+    out.flush().await?;
+    Ok(())
 }
 
 async fn run_stdio_backend(
@@ -449,9 +450,13 @@ async fn run_stdio_backend(
     let mut join_set = tokio::task::JoinSet::new();
 
     let backend_arc = Arc::new(backend);
+    let pipe_broken = Arc::new(AtomicBool::new(false));
     let mut line_buf = Vec::with_capacity(4096);
 
     loop {
+        if pipe_broken.load(Ordering::Acquire) {
+            break;
+        }
         line_buf.clear();
         let n = read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES + 1).await?;
         if n == 0 {
@@ -463,7 +468,12 @@ async fn run_stdio_backend(
                 -32600,
                 &format!("request line exceeds {MAX_MCP_LINE_BYTES} bytes"),
             );
-            write_line(&stdout, &err).await;
+            if let Err(io_err) = write_line(&stdout, &err).await {
+                if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(io_err);
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&line_buf).trim().to_string();
@@ -502,7 +512,12 @@ async fn run_stdio_backend(
         // Check malformed JSON directly on the loop thread so no permit is wasted.
         if parsed_opt.is_none() {
             let err = jsonrpc_error(Value::Null, -32700, "parse error: malformed JSON");
-            write_line(&stdout, &err).await;
+            if let Err(io_err) = write_line(&stdout, &err).await {
+                if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(io_err);
+            }
             continue;
         }
 
@@ -514,7 +529,12 @@ async fn run_stdio_backend(
             if map.contains_key(k) {
                 let err = jsonrpc_error(resp_id, -32600, "duplicate in-flight request id");
                 drop(map);
-                write_line(&stdout, &err).await;
+                if let Err(io_err) = write_line(&stdout, &err).await {
+                    if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(io_err);
+                }
                 continue;
             }
             // Acquire permit before storing inflight entry so rejected calls never leak keys.
@@ -523,7 +543,12 @@ async fn run_stdio_backend(
                 Err(_) => {
                     let err = jsonrpc_error(resp_id, -32004, "too many concurrent requests");
                     drop(map);
-                    write_line(&stdout, &err).await;
+                    if let Err(io_err) = write_line(&stdout, &err).await {
+                        if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(io_err);
+                    }
                     continue;
                 }
             };
@@ -545,6 +570,7 @@ async fn run_stdio_backend(
             let pol_ref = Arc::clone(&policy);
             let out_ref = Arc::clone(&stdout);
             let inflight_ref = Arc::clone(&inflight);
+            let broken_ref = Arc::clone(&pipe_broken);
             let k_owned = k.clone();
             let id_owned = resp_id.clone();
             let parsed_val = parsed_opt.unwrap_or(Value::Null);
@@ -624,7 +650,9 @@ async fn run_stdio_backend(
                                 Err(_) => Some(jsonrpc_error(id_task, -32603, "internal task failure")),
                             };
                             if let Some(m) = msg {
-                                write_line(&out_task, &m).await;
+                                if write_line(&out_task, &m).await.is_err() {
+                                    broken_ref.store(true, Ordering::Release);
+                                }
                             }
                         }
                     }
@@ -636,7 +664,9 @@ async fn run_stdio_backend(
                                 -32001,
                                 &format!("request timed out after {timeout_ms}ms"),
                             );
-                            write_line(&out_task, &msg).await;
+                            if write_line(&out_task, &msg).await.is_err() {
+                                broken_ref.store(true, Ordering::Release);
+                            }
                         }
                         // Await task exit in background (permit remains held until thread returns).
                         let _ = handle_fused.await;
@@ -646,7 +676,12 @@ async fn run_stdio_backend(
         } else {
             // `id: null` with invalid JSON-RPC envelope (e.g. missing jsonrpc: "2.0").
             let err = jsonrpc_error(Value::Null, -32600, "invalid request: missing non-null id");
-            write_line(&stdout, &err).await;
+            if let Err(io_err) = write_line(&stdout, &err).await {
+                if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(io_err);
+            }
         }
     }
 
@@ -737,7 +772,13 @@ async fn handle_ipc_request(
                     offset,
                     limit,
                 };
-                let res = send_request(socket_path, cmd, timeout_ms).await;
+                let mut cancel_wait = cancel.clone();
+                let res = tokio::select! {
+                    r = send_request(socket_path, cmd, timeout_ms) => r,
+                    _ = cancel_wait.cancelled() => {
+                        return Some(jsonrpc_error(id, -32800, "request cancelled"));
+                    }
+                };
                 if cancel.is_cancelled() {
                     return Some(jsonrpc_error(id, -32800, "request cancelled"));
                 }

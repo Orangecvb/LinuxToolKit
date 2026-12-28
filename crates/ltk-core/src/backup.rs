@@ -123,6 +123,29 @@ fn is_allowed_backup_entry(root: BackupRoot, rel: &str) -> bool {
     )
 }
 
+fn ensure_no_symlink_ancestors(path: &Path) -> Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidPath(format!(
+                        "refusing symlink path component: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => return Err(CoreError::Io { path: cur, source }),
+        }
+    }
+    Ok(())
+}
+
 fn ensure_no_symlink_under(base: &Path, rel: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(base) {
         if meta.file_type().is_symlink() {
@@ -463,15 +486,28 @@ pub fn restore_backup(
         })();
 
         if let Err(err) = step_res {
+            let mut rollback_errs = Vec::new();
             for (path, prev_opt) in rollback_items.into_iter().rev() {
-                match prev_opt {
-                    Some(prev) => {
-                        let _ = write_atomic_private_file(&path, &prev);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&path);
-                    }
+                let rb = match prev_opt {
+                    Some(prev) => write_atomic_private_file(&path, &prev),
+                    None => match fs::remove_file(&path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(source) => Err(CoreError::Io {
+                            path: path.clone(),
+                            source,
+                        }),
+                    },
+                };
+                if let Err(rb_err) = rb {
+                    rollback_errs.push(format!("{}: {rb_err}", path.display()));
                 }
+            }
+            if !rollback_errs.is_empty() {
+                return Err(CoreError::InvalidPath(format!(
+                    "restore failed ({err}); rollback errors: {}",
+                    rollback_errs.join("; ")
+                )));
             }
             return Err(err);
         }
@@ -575,6 +611,7 @@ pub fn execute_data_removal(
                 dir.display()
             )));
         }
+        ensure_no_symlink_ancestors(dir)?;
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {

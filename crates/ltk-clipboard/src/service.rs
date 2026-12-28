@@ -381,14 +381,11 @@ impl ClipboardService {
                     let msg = format!("encrypted store load failed, quarantining: {err}");
                     tracing::warn!(error = %msg);
                     if store_path.exists() {
-                        if let Ok(q) = quarantine_corrupt_file(&store_path) {
-                            last_error = Some(format!(
-                                "{msg} (quarantined at {})",
-                                q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
-                            ));
-                        } else {
-                            last_error = Some(msg);
-                        }
+                        let q = quarantine_corrupt_file(&store_path)?;
+                        last_error = Some(format!(
+                            "{msg} (quarantined at {})",
+                            q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
+                        ));
                     } else {
                         last_error = Some(msg);
                     }
@@ -408,14 +405,11 @@ impl ClipboardService {
                     let msg = format!("plaintext store load failed, quarantining: {err}");
                     tracing::warn!(error = %msg);
                     if store_path.exists() {
-                        if let Ok(q) = quarantine_corrupt_file(&store_path) {
-                            last_error = Some(format!(
-                                "{msg} (quarantined at {})",
-                                q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
-                            ));
-                        } else {
-                            last_error = Some(msg);
-                        }
+                        let q = quarantine_corrupt_file(&store_path)?;
+                        last_error = Some(format!(
+                            "{msg} (quarantined at {})",
+                            q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
+                        ));
                     } else {
                         last_error = Some(msg);
                     }
@@ -431,9 +425,14 @@ impl ClipboardService {
                     let msg = format!("corrupt store JSON, quarantining: {err}");
                     tracing::warn!(error = %msg);
                     if store_path.exists() {
-                        let _ = quarantine_corrupt_file(&store_path);
+                        let q = quarantine_corrupt_file(&store_path)?;
+                        last_error = Some(format!(
+                            "{msg} (quarantined at {})",
+                            q.file_name().and_then(|n| n.to_str()).unwrap_or("corrupt")
+                        ));
+                    } else {
+                        last_error = Some(msg);
                     }
-                    last_error = Some(msg);
                     PersistedState::default()
                 }
             },

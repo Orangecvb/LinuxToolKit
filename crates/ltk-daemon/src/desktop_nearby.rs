@@ -229,10 +229,22 @@ impl NearbyDesktop {
         let controller = self.clone();
         let handle = tokio::spawn(async move {
             let vendors = enabled_vendor_set(&cfg.supported_vendors);
-            let result = tokio::select! {
-                biased;
-                _ = token.cancelled() => Err(ltk_nearby::NearbyError::Cancelled),
-                result = scan_mta_peers(Duration::from_secs(8), &vendors, true) => result,
+            let mut policy_disabled = false;
+            let mut policy_check = tokio::time::interval(Duration::from_secs(1));
+            let scan_fut = scan_mta_peers(Duration::from_secs(8), &vendors, true);
+            let mut scan_fut = std::pin::pin!(scan_fut);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break Err(ltk_nearby::NearbyError::Cancelled),
+                    result = &mut scan_fut => break result,
+                    _ = policy_check.tick() => {
+                        if !config(&controller.paths.config_file()).is_ok_and(|cfg| cfg.enabled) {
+                            policy_disabled = true;
+                            break Err(ltk_nearby::NearbyError::Cancelled);
+                        }
+                    }
+                }
             };
             let mut state = controller.state.lock().await;
             match result {
@@ -241,9 +253,16 @@ impl NearbyDesktop {
                     state.devices = peers;
                     state.scan_at = Some(Instant::now());
                 }
+                Err(ltk_nearby::NearbyError::Cancelled) if policy_disabled => {
+                    state.result = Some((
+                        "cancelled",
+                        "Scan cancelled because Nearby sharing was disabled in settings.".into(),
+                    ));
+                }
                 Err(ltk_nearby::NearbyError::Cancelled) => {}
-                Err(_) => {
-                    state.result = Some(("failed", "Could not scan for nearby phones.".into()))
+                Err(ref err) => {
+                    tracing::warn!("desktop nearby scan failed: {err}");
+                    state.result = Some(("failed", classify_scan_error(err).into()));
                 }
             }
             state.job = None;
@@ -306,6 +325,7 @@ impl NearbyDesktop {
         let controller = self.clone();
         let policy_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
+            let (phase_tx, mut phase_rx) = tokio::sync::watch::channel(1u8);
             let task = async {
                 let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
                 let current = tokio::task::spawn_blocking(move || {
@@ -321,13 +341,16 @@ impl NearbyDesktop {
                 }
                 let keep_network = cfg.desktop_keep_network;
                 let mut on_event = |event: serde_json::Value| {
-                    let phase =
+                    let next =
                         if event["event"] == "p2p_ap_ready" || event["event"] == "p2p_go_ready" {
                             2
                         } else {
                             3
                         };
-                    task_phase.store(phase, Ordering::Relaxed);
+                    let prev = task_phase.swap(next, Ordering::Relaxed);
+                    if prev != next {
+                        let _ = phase_tx.send(next);
+                    }
                 };
                 let request = SendRequest {
                     peer: &peer.peer_id,
@@ -354,13 +377,23 @@ impl NearbyDesktop {
             };
             let mut task = std::pin::pin!(task);
             let mut policy_check = tokio::time::interval(Duration::from_secs(1));
+            let mut policy_disabled = false;
+            let mut phase_open = true;
             let result = loop {
                 tokio::select! {
                     result = &mut task => break result,
+                    changed = phase_rx.changed(), if phase_open => {
+                        if changed.is_ok() {
+                            controller.publish(&signal).await;
+                        } else {
+                            phase_open = false;
+                        }
+                    }
                     _ = policy_check.tick() => {
                         if !config(&controller.paths.config_file()).is_ok_and(|cfg|
                             cfg.enabled && desktop_send_allowed(&cfg)
                         ) {
+                            policy_disabled = true;
                             policy_cancel.cancel();
                             break task.await;
                         }
@@ -372,12 +405,7 @@ impl NearbyDesktop {
             }
             let outcome = match result {
                 Ok(()) => ("sent", "The phone confirmed receipt."),
-                Err(ref err) if err.contains("run `ltk-daemon nearby recover`") => (
-                    "failed",
-                    "Network cleanup needs attention. Run ltk-daemon nearby recover.",
-                ),
-                Err(_) if token.is_cancelled() => ("cancelled", "Transfer cancelled."),
-                Err(_) => ("failed", "The phone transfer failed or was declined."),
+                Err(ref err) => classify_send_error(err, token.is_cancelled(), policy_disabled),
             };
             if outcome.0 == "sent" {
                 tracing::info!("desktop nearby send completed");
@@ -431,6 +459,121 @@ impl NearbyDesktop {
             let _ = job.handle.await;
         }
     }
+}
+
+fn classify_scan_error(err: &ltk_nearby::NearbyError) -> &'static str {
+    match err {
+        ltk_nearby::NearbyError::Unavailable(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("permission") || lower.contains("denied") || lower.contains("auth") {
+                "Bluetooth permission denied or unavailable."
+            } else {
+                "Bluetooth is unavailable or turned off."
+            }
+        }
+        ltk_nearby::NearbyError::Timeout(_) => "Scanning for nearby phones timed out.",
+        ltk_nearby::NearbyError::Security(_) => "Bluetooth scan was rejected by system policy.",
+        _ => "Could not scan for nearby phones.",
+    }
+}
+
+fn classify_send_error(
+    err: &str,
+    user_cancelled: bool,
+    policy_disabled: bool,
+) -> (&'static str, &'static str) {
+    if err.contains("run `ltk-daemon nearby recover`") {
+        return (
+            "failed",
+            "Network cleanup needs attention. Run ltk-daemon nearby recover.",
+        );
+    }
+    if policy_disabled {
+        return (
+            "cancelled",
+            "Transfer cancelled because Nearby sharing was disabled in settings.",
+        );
+    }
+    if user_cancelled {
+        return ("cancelled", "Transfer cancelled.");
+    }
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("request dismissed")
+        || lower.contains("authorization cancelled")
+        || lower.contains("pkexec") && (lower.contains("dismissed") || lower.contains("126"))
+        || lower.contains("not authorized")
+    {
+        return ("failed", "Administrator authorization was cancelled.");
+    }
+    if lower.contains("ltk-nearby-helper")
+        && (lower.contains("not found")
+            || lower.contains("no such file")
+            || lower.contains("missing")
+            || lower.contains("untrusted"))
+    {
+        return (
+            "failed",
+            "Keep-network helper is missing or not installed in a trusted system path.",
+        );
+    }
+    if lower.contains("polkit") || lower.contains("pkexec") {
+        return (
+            "failed",
+            "Polkit authorization failed. Check your system polkit configuration.",
+        );
+    }
+    if lower.contains("--hotspot-band 2.4")
+        || lower.contains("2.4 ghz") && lower.contains("keep-network")
+        || lower.contains("5 ghz") && lower.contains("keep-network")
+    {
+        return (
+            "failed",
+            "Keep-network mode currently supports 2.4 GHz only. Retry with 2.4 GHz.",
+        );
+    }
+    if lower.contains("bluetooth")
+        || lower.contains("bluez")
+        || lower.contains("rfkill")
+        || lower.contains("adapter")
+        || lower.contains("powered")
+    {
+        return ("failed", "Bluetooth is unavailable or turned off.");
+    }
+    if lower.contains("file selection has changed")
+        || lower.contains("changed while")
+        || lower.contains("source file changed")
+    {
+        return (
+            "failed",
+            "A selected file changed before sending. Select the files again.",
+        );
+    }
+    if lower.contains("disk space")
+        || lower.contains("no space")
+        || lower.contains("quota")
+        || lower.contains("exceeds maximum")
+        || lower.contains("too large")
+    {
+        return (
+            "failed",
+            "Transfer rejected because of insufficient disk space or size limit.",
+        );
+    }
+    if lower.contains("busy")
+        || lower.contains("unreachable")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("gatt")
+        || lower.contains("declined")
+        || lower.contains("refuse")
+        || lower.contains("connect")
+    {
+        return (
+            "failed",
+            "The phone was busy, unreachable, or declined the transfer.",
+        );
+    }
+    ("failed", "The phone transfer failed or was declined.")
 }
 
 fn selection(uris: Vec<String>) -> fdo::Result<Vec<PathBuf>> {
@@ -523,5 +666,52 @@ mod tests {
         cfg.allow_legacy_compat_mode = false;
         cfg.desktop_keep_network = true;
         assert!(desktop_send_allowed(&cfg));
+    }
+
+    #[test]
+    fn classifies_send_errors_and_policy_cancellation() {
+        assert_eq!(classify_send_error("cancelled", true, true).0, "cancelled");
+        assert!(classify_send_error("cancelled", true, true)
+            .1
+            .contains("disabled"));
+        assert_eq!(
+            classify_send_error("cancelled", true, false),
+            ("cancelled", "Transfer cancelled.")
+        );
+        assert!(
+            classify_send_error("pkexec exited with 126: Request dismissed", false, false)
+                .1
+                .contains("Administrator authorization")
+        );
+        assert!(
+            classify_send_error("ltk-nearby-helper not found", false, false)
+                .1
+                .contains("helper is missing")
+        );
+        assert!(
+            classify_send_error("Bluetooth StartDiscovery failed", false, false)
+                .1
+                .contains("Bluetooth")
+        );
+        assert!(
+            classify_send_error("file selection has changed", false, false)
+                .1
+                .contains("changed")
+        );
+        assert!(
+            classify_send_error("insufficient free disk space", false, false)
+                .1
+                .contains("disk space")
+        );
+        assert!(
+            classify_send_error("--keep-network currently supports 2.4 GHz", false, false)
+                .1
+                .contains("2.4 GHz")
+        );
+        assert!(
+            classify_send_error("run `ltk-daemon nearby recover`", false, false)
+                .1
+                .contains("recover")
+        );
     }
 }

@@ -48,8 +48,8 @@ cargo build --release --workspace
 ```
 
 字体设置窗口可通过 `cargo run -p ltk-fonts --features desktop-gui --bin ltk-font-settings` 启动。
-构建 Debian 包前请执行 `cargo build --release --workspace --features ltk-fonts/desktop-gui`。
-该图形构建使用 Slint 1.19，需要 Rust 1.95 或更高版本。审计该构建的依赖时也传入 `--features ltk-fonts/desktop-gui`。
+构建 Debian 包前请执行 `cargo build --release --workspace --offline --features ltk-fonts/desktop-gui`（如需打包或审计全部图形特性，也可同时启用 `ltk-clipboard/desktop-gui`、`ltk-image/desktop-gui`、`ltk-ui/desktop-gui`）。
+默认工作区 MSRV 为 Rust 1.95；启用 `ltk-fonts/desktop-gui` 时因传递依赖 `parlance 0.1.2` 需要 Rust 1.96 或更高版本。审计依赖时也传入相应 `--features`。
 
 ### 守护进程与探测
 
