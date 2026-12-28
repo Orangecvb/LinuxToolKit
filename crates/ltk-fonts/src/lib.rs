@@ -15,8 +15,10 @@ pub mod catalog;
 pub mod error;
 pub mod exec;
 pub mod gnome;
+pub mod gnome_watch;
 pub mod import;
 pub mod module;
+pub mod profile;
 
 pub use advanced::{
     combined_status, refresh_fontconfig_cache, reset_advanced, xdg_config_home, AdvancedStatus,
@@ -66,6 +68,7 @@ pub fn preview(family: &str, size_pt: f64) -> Result<FontPreview> {
         size_pt,
         weight: None,
         slant: None,
+        stretch: None,
     };
     let description = selection_to_description(&selection)?;
     let sanitized_en: String = PREVIEW_TEXT_EN.chars().take(MAX_PREVIEW_CHARS).collect();

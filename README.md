@@ -47,6 +47,10 @@ cargo clippy --workspace --all-targets
 cargo build --release --workspace
 ```
 
+字体设置窗口可通过 `cargo run -p ltk-fonts --features desktop-gui --bin ltk-font-settings` 启动。
+构建 Debian 包前请执行 `cargo build --release --workspace --features ltk-fonts/desktop-gui`。
+该图形构建使用 Slint 1.19，需要 Rust 1.95 或更高版本。审计该构建的依赖时也传入 `--features ltk-fonts/desktop-gui`。
+
 ### 守护进程与探测
 
 ```bash

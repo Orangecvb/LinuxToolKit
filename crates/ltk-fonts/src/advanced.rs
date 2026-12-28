@@ -35,6 +35,9 @@ pub struct GtkCssStatus {
     pub gtk3_present: bool,
     /// Whether the GTK 4 stylesheet exists.
     pub gtk4_present: bool,
+    /// Whether GTK4 still uses the managed selector from older releases.
+    #[serde(default)]
+    pub gtk4_legacy_selector: bool,
     /// Whether a stylesheet contains malformed/duplicated managed markers.
     pub conflict: bool,
 }
@@ -188,6 +191,19 @@ impl GtkCssManager {
 
     /// Applies (or clears when `tenths == 0`) managed letter spacing in both GTK stylesheets.
     pub fn apply_letter_spacing(&self, tenths: u16) -> Result<GtkCssStatus> {
+        self.write_letter_spacing(tenths, "textview")
+    }
+
+    pub(crate) fn restore_letter_spacing(&self, status: &GtkCssStatus) -> Result<GtkCssStatus> {
+        let gtk4_selector = if status.gtk4_legacy_selector {
+            "textview text"
+        } else {
+            "textview"
+        };
+        self.write_letter_spacing(status.letter_spacing_tenths_px, gtk4_selector)
+    }
+
+    fn write_letter_spacing(&self, tenths: u16, gtk4_selector: &str) -> Result<GtkCssStatus> {
         if tenths > MAX_LETTER_SPACING_TENTHS {
             return Err(FontError::Invalid(format!(
                 "letter spacing {}.{}px exceeds maximum {}px",
@@ -196,9 +212,13 @@ impl GtkCssManager {
                 MAX_LETTER_SPACING_TENTHS / 10
             )));
         }
-        let block = render_css_block(tenths);
         let mut plans: Vec<CssApplyPlan> = Vec::new();
-        for path in self.targets() {
+        for (path, selector) in self
+            .targets()
+            .into_iter()
+            .zip(["textview text", gtk4_selector])
+        {
+            let block = render_css_block(tenths, selector);
             let expected = fingerprint(&path)?;
             let original = read_optional_regular(&path)?;
             let backup = read_optional_regular(&backup_path(&path))?;
@@ -244,15 +264,23 @@ impl GtkCssManager {
     /// Returns the GTK CSS portion of the advanced status.
     pub fn status(&self) -> Result<GtkCssStatus> {
         let mut conflict = false;
-        for path in self.targets() {
+        let mut gtk4_legacy_selector = false;
+        let mut spacing = [None; 2];
+        for (index, path) in self.targets().into_iter().enumerate() {
             if let Some(content) = read_optional_regular(&path)? {
                 let text = String::from_utf8_lossy(&content);
                 let has_any_marker = text.contains(GTK_BLOCK_START) || text.contains(GTK_BLOCK_END);
                 if has_any_marker {
                     match find_block(&text) {
-                        Ok(Some(_)) => {
-                            if parse_managed_css_tenths(&content).is_none() {
+                        Ok(Some((start, end))) => {
+                            spacing[index] = parse_managed_css_tenths(&content);
+                            if spacing[index].is_none() {
                                 conflict = true;
+                            }
+                            if index == 1 {
+                                gtk4_legacy_selector = text[start..end]
+                                    .lines()
+                                    .any(|line| line.trim_start().starts_with("textview text {"));
                             }
                         }
                         Ok(None) | Err(_) => conflict = true,
@@ -261,10 +289,11 @@ impl GtkCssManager {
             }
         }
         Ok(GtkCssStatus {
-            letter_spacing_tenths_px: self.read_letter_spacing_tenths()?,
+            letter_spacing_tenths_px: spacing.into_iter().flatten().next().unwrap_or(0),
             gtk3_present: self.gtk3_path().exists(),
             gtk4_present: self.gtk4_path().exists(),
-            conflict,
+            gtk4_legacy_selector,
+            conflict: conflict || spacing[0] != spacing[1],
         })
     }
 }
@@ -277,12 +306,12 @@ fn format_px(tenths: u16) -> String {
     }
 }
 
-fn render_css_block(tenths: u16) -> Option<String> {
+fn render_css_block(tenths: u16, selector: &str) -> Option<String> {
     if tenths == 0 {
         return None;
     }
     Some(format!(
-        "{GTK_BLOCK_START}\n/* GtkTextView-based widgets only; GtkLabel does not honour CSS letter-spacing. */\ntextview text {{ letter-spacing: {}px; }}\n{GTK_BLOCK_END}",
+        "{GTK_BLOCK_START}\n/* Applies to GtkTextView. */\n{selector} {{ letter-spacing: {}px; }}\n{GTK_BLOCK_END}",
         format_px(tenths)
     ))
 }
@@ -312,7 +341,8 @@ fn find_block(content: &str) -> Result<Option<(usize, usize)>> {
                     "managed GTK CSS block end marker appears before start marker".into(),
                 ));
             }
-            Ok(Some((start, end_line + GTK_BLOCK_END.len())))
+            let line_len = content[end_line..].split('\n').next().map_or(0, str::len);
+            Ok(Some((start, end_line + line_len)))
         }
         _ => Err(FontError::Conflict(
             "managed GTK CSS block markers are duplicated or incomplete".into(),
@@ -755,6 +785,14 @@ mod tests {
         assert!(backup.is_file());
         assert_eq!(fs::read_to_string(&backup).unwrap_or_default(), user_css);
         assert!(manager.gtk4_path().is_file());
+        let gtk4 = fs::read_to_string(manager.gtk4_path()).unwrap_or_default();
+        assert!(content.contains("textview text { letter-spacing: 0.5px; }"));
+        assert!(gtk4.contains("textview { letter-spacing: 0.5px; }"));
+        let old_gtk4 = gtk4.replace("textview {", "textview text {");
+        assert!(fs::write(manager.gtk4_path(), old_gtk4).is_ok());
+        assert!(manager
+            .status()
+            .is_ok_and(|status| status.gtk4_legacy_selector));
 
         // Re-applying replaces the mark, never duplicates it.
         if let Err(e) = manager.apply_letter_spacing(10) {
@@ -764,6 +802,9 @@ mod tests {
         assert_eq!(content.matches(GTK_BLOCK_START).count(), 1);
         assert!(content.contains("letter-spacing: 1px"));
         assert_eq!(manager.read_letter_spacing_tenths().ok(), Some(10));
+        assert!(manager
+            .status()
+            .is_ok_and(|status| !status.gtk4_legacy_selector));
 
         // Clearing removes only the managed block and restores the absence of gtk4.css.
         if let Err(e) = manager.apply_letter_spacing(0) {
@@ -778,6 +819,28 @@ mod tests {
         );
         assert!(!manager.gtk4_path().exists());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gtk_status_detects_divergent_blocks_and_indented_markers_clear_cleanly() {
+        let home = temp_home("divergent-css");
+        let manager = GtkCssManager::new(home.clone());
+        let installed = manager.apply_letter_spacing(5);
+        assert!(installed.is_ok_and(|status| !status.conflict));
+        let gtk4 = manager.gtk4_path();
+        let managed = fs::read_to_string(&gtk4).unwrap_or_default();
+        let user_css = "label { color: red; }\n";
+        let changed = format!(
+            "{}{user_css}",
+            managed
+                .replace("0.5px", "2px")
+                .replace(GTK_BLOCK_END, &format!("  {GTK_BLOCK_END}  "))
+        );
+        assert!(fs::write(&gtk4, changed).is_ok());
+        assert!(manager.status().is_ok_and(|status| status.conflict));
+        assert!(manager.apply_letter_spacing(0).is_ok());
+        assert_eq!(fs::read_to_string(&gtk4).unwrap_or_default(), user_css);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

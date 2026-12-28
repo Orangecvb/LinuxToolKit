@@ -40,7 +40,18 @@ pub fn run_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<CommandOutput, String> {
+    run_with_env(program, args, timeout, max_bytes, &[])
+}
+
+pub(crate) fn run_with_env(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<CommandOutput, String> {
     let mut child = Command::new(program)
+        .envs(env.iter().copied())
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

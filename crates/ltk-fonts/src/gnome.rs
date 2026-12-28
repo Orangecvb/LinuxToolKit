@@ -36,7 +36,7 @@ pub trait GnomeSettingsBackend {
 pub struct SystemGsettings;
 
 impl SystemGsettings {
-    fn program() -> &'static str {
+    pub(crate) fn program() -> &'static str {
         if executable_exists(GSETTINGS_PATH) {
             GSETTINGS_PATH
         } else {
@@ -159,6 +159,60 @@ pub struct FontSelection {
     pub weight: Option<String>,
     /// Optional slant keyword (`Italic` or `Oblique`).
     pub slant: Option<String>,
+    /// Optional Pango stretch keyword, such as `Condensed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<String>,
+}
+
+/// Which GSettings font description to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GnomeFontSlot {
+    /// Interface font.
+    Interface,
+    /// Document font.
+    Document,
+    /// Monospace font.
+    Monospace,
+    /// Window titlebar font.
+    Titlebar,
+}
+
+impl GnomeFontSlot {
+    const ALL: [Self; 4] = [
+        Self::Interface,
+        Self::Document,
+        Self::Monospace,
+        Self::Titlebar,
+    ];
+
+    fn setting(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Interface => (INTERFACE_SCHEMA, "font-name"),
+            Self::Document => (INTERFACE_SCHEMA, "document-font-name"),
+            Self::Monospace => (INTERFACE_SCHEMA, "monospace-font-name"),
+            Self::Titlebar => (WM_SCHEMA, "titlebar-font"),
+        }
+    }
+
+    /// Borrows this slot's font description from the desktop snapshot.
+    pub fn spec(self, settings: &GnomeFontSettings) -> &FontSpec {
+        match self {
+            Self::Interface => &settings.interface,
+            Self::Document => &settings.document,
+            Self::Monospace => &settings.monospace,
+            Self::Titlebar => &settings.titlebar,
+        }
+    }
+}
+
+/// A font size change in the existing description's unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FontResize {
+    /// Font slot to resize.
+    pub slot: GnomeFontSlot,
+    /// Size in points for a relative font, or pixels for an absolute font.
+    pub size: f64,
 }
 
 /// Snapshot of all GNOME font-related settings.
@@ -174,6 +228,8 @@ pub struct GnomeFontSettings {
     pub titlebar: FontSpec,
     /// Text scaling factor as a percentage (`105` = 1.05).
     pub text_scaling_percent: u16,
+    #[serde(skip)]
+    text_scaling_factor: Option<f64>,
     /// Font antialiasing mode.
     pub antialiasing: String,
     /// Font hinting level.
@@ -193,6 +249,9 @@ pub struct GnomeSettingsPatch {
     pub monospace: Option<FontSelection>,
     /// Window titlebar font selection.
     pub titlebar: Option<FontSelection>,
+    /// Changes only the size of an existing font description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<FontResize>,
     /// Text scaling percentage (`50..=300`).
     pub text_scaling_percent: Option<u16>,
     /// Antialiasing enum value.
@@ -210,10 +269,20 @@ impl GnomeSettingsPatch {
             && self.document.is_none()
             && self.monospace.is_none()
             && self.titlebar.is_none()
+            && self.resize.is_none()
             && self.text_scaling_percent.is_none()
             && self.antialiasing.is_none()
             && self.hinting.is_none()
             && self.rgba_order.is_none()
+    }
+
+    fn selection(&self, slot: GnomeFontSlot) -> Option<&FontSelection> {
+        match slot {
+            GnomeFontSlot::Interface => self.interface.as_ref(),
+            GnomeFontSlot::Document => self.document.as_ref(),
+            GnomeFontSlot::Monospace => self.monospace.as_ref(),
+            GnomeFontSlot::Titlebar => self.titlebar.as_ref(),
+        }
     }
 }
 
@@ -311,6 +380,15 @@ pub fn validate_selection(selection: &FontSelection) -> Result<FontSelection> {
     normalized.size_pt = (selection.size_pt * 10.0).round() / 10.0;
     normalized.weight = weight;
     normalized.slant = slant;
+    normalized.stretch = selection
+        .stretch
+        .as_deref()
+        .map(|raw| {
+            canonical_stretch(raw)
+                .map(str::to_owned)
+                .ok_or_else(|| FontError::Invalid(format!("unsupported stretch {raw:?}")))
+        })
+        .transpose()?;
     Ok(normalized)
 }
 
@@ -324,7 +402,7 @@ pub fn selection_to_description(selection: &FontSelection) -> Result<String> {
         size_is_absolute: false,
         weight: normalized.weight,
         slant: normalized.slant,
-        stretch: None,
+        stretch: normalized.stretch,
     };
     Ok(spec.to_description())
 }
@@ -333,25 +411,15 @@ pub fn selection_to_description(selection: &FontSelection) -> Result<String> {
 /// `Cantarell Semi-Bold 12`, `Noto Sans 12px`, `Cantarell Condensed 11`).
 pub fn parse_font_description(raw: &str) -> FontSpec {
     let trimmed = raw.trim();
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let (description, _) = split_variations(trimmed);
+    let tokens: Vec<&str> = description.split_whitespace().collect();
     let mut end = tokens.len();
     let mut size_pt = None;
     let mut size_is_absolute = false;
-    if let Some(last) = tokens.last() {
-        let (numeric, absolute) = if let Some(value) = last.strip_suffix("px") {
-            (value, true)
-        } else if let Some(value) = last.strip_suffix("pt") {
-            (value, false)
-        } else {
-            (*last, false)
-        };
-        if let Ok(size) = numeric.parse::<f64>() {
-            if size.is_finite() && size > 0.0 {
-                size_pt = Some(size);
-                size_is_absolute = absolute;
-                end -= 1;
-            }
-        }
+    if let Some((size, absolute)) = tokens.last().and_then(|token| parse_size_token(token)) {
+        size_pt = Some(size);
+        size_is_absolute = absolute;
+        end -= 1;
     }
     let mut weight: Option<String> = None;
     let mut slant: Option<String> = None;
@@ -396,6 +464,69 @@ pub fn parse_font_description(raw: &str) -> FontSpec {
         slant,
         stretch,
     }
+}
+
+fn split_variations(description: &str) -> (&str, &str) {
+    if let Some(token) = description.split_whitespace().next_back() {
+        if token.starts_with('@') && token.contains('=') {
+            if let Some(prefix) = description.strip_suffix(token) {
+                return (prefix, token);
+            }
+        }
+    }
+    (description, "")
+}
+
+fn parse_size_token(token: &str) -> Option<(f64, bool)> {
+    let (numeric, absolute) = if let Some(value) = token.strip_suffix("px") {
+        (value, true)
+    } else {
+        (token.strip_suffix("pt").unwrap_or(token), false)
+    };
+    let size = numeric.parse::<f64>().ok()?;
+    (size.is_finite() && size > 0.).then_some((size, absolute))
+}
+
+fn resize_description(description: &str, new_size: f64) -> Result<String> {
+    let (body, variations) = split_variations(description.trim_end());
+    let core = body.trim_end();
+    let trailing = &body[core.len()..];
+    let token = core.split_whitespace().next_back();
+    let size_token = token.filter(|token| parse_size_token(token).is_some());
+    let absolute = size_token.is_some_and(|token| token.ends_with("px"));
+    let points = if absolute { new_size * 0.75 } else { new_size };
+    if !(4. ..=72.).contains(&points) {
+        return Err(FontError::Invalid(if absolute {
+            "font size is outside the equivalent of 4..=72 pt (approximately 5.333..=96 px)".into()
+        } else {
+            "font size is outside 4..=72 pt".into()
+        }));
+    }
+    if size_token
+        .and_then(parse_size_token)
+        .is_some_and(|(size, _)| size == new_size)
+    {
+        return Ok(description.to_owned());
+    }
+    let mut updated = String::new();
+    if let Some(prefix) = size_token.and_then(|token| core.strip_suffix(token)) {
+        updated.push_str(prefix);
+    } else {
+        updated.push_str(core);
+        updated.push(' ');
+    }
+    if updated.trim().is_empty() {
+        return Err(FontError::Invalid(
+            "font description is missing its family".into(),
+        ));
+    }
+    updated.push_str(&new_size.to_string());
+    if absolute {
+        updated.push_str("px");
+    }
+    updated.push_str(trailing);
+    updated.push_str(variations);
+    Ok(updated)
 }
 
 /// Parses a GVariant string literal such as `'Ubuntu 12'`.
@@ -469,6 +600,7 @@ pub fn read_settings_with(backend: &dyn GnomeSettingsBackend) -> Result<GnomeFon
         monospace: parse_font_description(&monospace),
         titlebar: parse_font_description(&titlebar),
         text_scaling_percent,
+        text_scaling_factor: Some(scaling),
         antialiasing,
         hinting,
         rgba_order,
@@ -488,25 +620,15 @@ fn plan_writes(patch: &GnomeSettingsPatch) -> Result<Vec<(&'static str, &'static
         ));
     }
     let mut writes: Vec<(&'static str, &'static str, String)> = Vec::new();
-    for (slot, key) in [
-        (&patch.interface, "font-name"),
-        (&patch.document, "document-font-name"),
-        (&patch.monospace, "monospace-font-name"),
-    ] {
-        if let Some(selection) = slot {
+    for slot in GnomeFontSlot::ALL {
+        if let Some(selection) = patch.selection(slot) {
+            let (schema, key) = slot.setting();
             writes.push((
-                INTERFACE_SCHEMA,
+                schema,
                 key,
                 encode_gvariant_string(&selection_to_description(selection)?),
             ));
         }
-    }
-    if let Some(selection) = &patch.titlebar {
-        writes.push((
-            WM_SCHEMA,
-            "titlebar-font",
-            encode_gvariant_string(&selection_to_description(selection)?),
-        ));
     }
     if let Some(percent) = patch.text_scaling_percent {
         if !(50..=300).contains(&percent) {
@@ -556,56 +678,274 @@ fn plan_writes(patch: &GnomeSettingsPatch) -> Result<Vec<(&'static str, &'static
     Ok(writes)
 }
 
+#[derive(Debug, Clone)]
+struct SettingChange {
+    schema: &'static str,
+    key: &'static str,
+    before: String,
+    after: String,
+}
+
+/// In-memory undo record for settings changed by one successful font apply.
+#[derive(Debug, Clone)]
+pub struct GnomeFontUndo(Vec<SettingChange>);
+
+impl GnomeFontUndo {
+    /// True when the requested values already matched the desktop.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Applies `patch` to GNOME settings using `backend`, verifying every written key.
 ///
-/// Nothing is written unless the whole patch validates. If any write or verification fails, all
-/// keys written so far are restored to their previous values (best effort).
+/// Nothing is written unless the whole patch validates. On failure, rollback
+/// restores keys whose current value still matches this operation's write.
 pub fn apply_settings_with(
     backend: &dyn GnomeSettingsBackend,
     patch: &GnomeSettingsPatch,
 ) -> Result<GnomeFontSettings> {
-    let writes = plan_writes(patch)?;
-    let previous: Vec<(String, String)> = writes
-        .iter()
-        .map(|(schema, key, _)| Ok((schema.to_string(), backend.get(schema, key)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let mut written = 0usize;
-    let result = (|| -> Result<()> {
-        for (schema, key, value) in &writes {
-            backend.set(schema, key, value)?;
+    apply_with_undo(backend, patch, None).map(|(settings, _)| settings)
+}
+
+fn apply_with_undo(
+    backend: &dyn GnomeSettingsBackend,
+    patch: &GnomeSettingsPatch,
+    baseline: Option<&GnomeFontSettings>,
+) -> Result<(GnomeFontSettings, GnomeFontUndo)> {
+    let mut changes = Vec::new();
+    for (schema, key, after) in plan_writes(patch)? {
+        let before = backend.get(schema, key)?;
+        if let Some(baseline) = baseline {
+            check_baseline(schema, key, &before, baseline)?;
+        }
+        if !same_setting(key, &before, &after) {
+            changes.push(SettingChange {
+                schema,
+                key,
+                before,
+                after,
+            });
+        }
+    }
+    if let Some(resize) = &patch.resize {
+        if patch.selection(resize.slot).is_some() {
+            return Err(FontError::Invalid(
+                "font replacement and resize target the same slot".into(),
+            ));
+        }
+        let (schema, key) = resize.slot.setting();
+        let before = backend.get(schema, key)?;
+        let current = parse_gvariant_string(&before)?;
+        if let Some(baseline) = baseline {
+            check_baseline(schema, key, &before, baseline)?;
+        }
+        let after = encode_gvariant_string(&resize_description(&current, resize.size)?);
+        if !same_setting(key, &before, &after) {
+            changes.push(SettingChange {
+                schema,
+                key,
+                before,
+                after,
+            });
+        }
+    }
+    let settings = commit_changes(backend, &changes)?;
+    Ok((settings, GnomeFontUndo(changes)))
+}
+
+fn check_baseline(
+    schema: &str,
+    key: &str,
+    current: &str,
+    baseline: &GnomeFontSettings,
+) -> Result<()> {
+    let matches = if let Some(slot) = GnomeFontSlot::ALL
+        .into_iter()
+        .find(|slot| slot.setting() == (schema, key))
+    {
+        parse_gvariant_string(current)?.trim() == slot.spec(baseline).raw
+    } else {
+        match key {
+            "text-scaling-factor" => current.trim().parse::<f64>().is_ok_and(|current| {
+                baseline.text_scaling_factor.map_or_else(
+                    || (current * 100.).round() == f64::from(baseline.text_scaling_percent),
+                    |expected| current == expected,
+                )
+            }),
+            "font-antialiasing" => parse_gvariant_string(current)? == baseline.antialiasing,
+            "font-hinting" => parse_gvariant_string(current)? == baseline.hinting,
+            "font-rgba-order" => parse_gvariant_string(current)? == baseline.rgba_order,
+            _ => {
+                return Err(FontError::Invalid(format!(
+                    "unknown font setting {schema} {key}"
+                )))
+            }
+        }
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(FontError::Conflict(format!(
+            "{schema} {key} changed while you were editing"
+        )))
+    }
+}
+
+fn restore_with(
+    backend: &dyn GnomeSettingsBackend,
+    undo: &GnomeFontUndo,
+) -> Result<GnomeFontSettings> {
+    let mut reverse = undo.0.clone();
+    for change in &mut reverse {
+        std::mem::swap(&mut change.before, &mut change.after);
+    }
+    commit_changes(backend, &reverse)
+}
+
+fn check_current(backend: &dyn GnomeSettingsBackend, change: &SettingChange) -> Result<()> {
+    let SettingChange {
+        schema,
+        key,
+        before,
+        ..
+    } = change;
+    if !same_setting(key, &backend.get(schema, key)?, before) {
+        return Err(FontError::Conflict(format!(
+            "{schema} {key} changed outside this operation"
+        )));
+    }
+    Ok(())
+}
+
+fn commit_changes(
+    backend: &dyn GnomeSettingsBackend,
+    changes: &[SettingChange],
+) -> Result<GnomeFontSettings> {
+    // Check the whole batch before changing even one key.
+    for change in changes {
+        check_current(backend, change)?;
+    }
+    let mut written = 0;
+    let result = (|| {
+        for change in changes {
+            check_current(backend, change)?;
+            backend.set(change.schema, change.key, &change.after)?;
             written += 1;
         }
-        for (index, (schema, key, value)) in writes.iter().enumerate() {
-            let actual = backend.get(schema, key)?;
-            let matches = if *key == "text-scaling-factor" {
-                match (actual.trim().parse::<f64>(), value.trim().parse::<f64>()) {
-                    (Ok(left), Ok(right)) => (left - right).abs() < 0.0001,
-                    _ => false,
-                }
-            } else {
-                actual.trim() == value.trim()
-            };
-            if !matches {
-                return Err(FontError::Tool(format!(
-                    "{schema} {key} did not retain the requested value (write {index})"
+        for change in changes {
+            let actual = backend.get(change.schema, change.key)?;
+            if !same_setting(change.key, &actual, &change.after) {
+                return Err(FontError::Conflict(format!(
+                    "{} {} changed during the write",
+                    change.schema, change.key
                 )));
             }
         }
-        Ok(())
+        read_settings_with(backend)
     })();
-    if let Err(err) = result {
-        for (index, (schema, key, _)) in writes.iter().enumerate().take(written) {
-            let old = &previous[index].1;
-            let _ = backend.set(schema, key, old);
+    if result.is_err() {
+        for change in changes[..written].iter().rev() {
+            if backend
+                .get(change.schema, change.key)
+                .is_ok_and(|actual| same_setting(change.key, &actual, &change.after))
+            {
+                let _ = backend.set(change.schema, change.key, &change.before);
+            }
         }
-        return Err(err);
     }
-    read_settings_with(backend)
+    result
+}
+
+fn same_setting(key: &str, left: &str, right: &str) -> bool {
+    let (left, right) = (left.trim(), right.trim());
+    if left == right {
+        return true;
+    }
+    key == "text-scaling-factor"
+        && matches!((left.parse::<f64>(), right.parse::<f64>()),
+            (Ok(left), Ok(right)) if left == right)
 }
 
 /// Applies `patch` to the live GNOME desktop session (explicit user action only).
 pub fn apply_settings(patch: &GnomeSettingsPatch) -> Result<GnomeFontSettings> {
     apply_settings_with(&SystemGsettings, patch)
+}
+
+/// Applies a validated patch from LinuxToolKit settings to the current desktop.
+///
+/// Portable profiles cannot change desktop GSettings. If a baseline is supplied,
+/// reject changes to fields that have been edited outside LinuxToolKit.
+pub fn apply_for_profile(
+    paths: &ltk_core::AppPaths,
+    config_file: &std::path::Path,
+    patch: &GnomeSettingsPatch,
+    baseline: Option<&GnomeFontSettings>,
+) -> Result<GnomeFontSettings> {
+    apply_for_profile_with_undo(paths, config_file, patch, baseline).map(|(settings, _)| settings)
+}
+
+/// Applies a profile patch and returns an undo record containing only changed keys.
+pub fn apply_for_profile_with_undo(
+    paths: &ltk_core::AppPaths,
+    config_file: &std::path::Path,
+    patch: &GnomeSettingsPatch,
+    baseline: Option<&GnomeFontSettings>,
+) -> Result<(GnomeFontSettings, GnomeFontUndo)> {
+    require_system_writes(paths, config_file)?;
+    let selections = [
+        &patch.interface,
+        &patch.document,
+        &patch.monospace,
+        &patch.titlebar,
+    ];
+    if selections.iter().any(|font| font.is_some()) {
+        let catalog = crate::FontCatalog::scan()?;
+        for selection in selections.into_iter().flatten() {
+            if !catalog.faces.iter().any(|face| {
+                face.family.eq_ignore_ascii_case(selection.family.trim())
+                    || face
+                        .families
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(selection.family.trim()))
+            }) {
+                return Err(FontError::Invalid(format!(
+                    "font family {:?} is not installed",
+                    selection.family
+                )));
+            }
+        }
+    }
+    apply_with_undo(&SystemGsettings, patch, baseline)
+}
+
+/// Restores only the recorded keys if they still match the values LinuxToolKit wrote.
+///
+/// The original GVariant values are used so units, styles and fractional scaling
+/// survive exactly. Unrelated changes made by other applications are preserved.
+pub fn restore_for_profile(
+    paths: &ltk_core::AppPaths,
+    config_file: &std::path::Path,
+    undo: &GnomeFontUndo,
+) -> Result<GnomeFontSettings> {
+    require_system_writes(paths, config_file)?;
+    restore_with(&SystemGsettings, undo)
+}
+
+fn require_system_writes(paths: &ltk_core::AppPaths, config_file: &std::path::Path) -> Result<()> {
+    if paths.portable {
+        return Err(FontError::Invalid(
+            "system GSettings writes are unavailable in portable mode".into(),
+        ));
+    }
+    let config = ltk_core::ConfigStore::new(config_file)
+        .load()
+        .map_err(|error| FontError::Io(error.to_string()))?
+        .config;
+    if !config.fonts.enabled {
+        return Err(FontError::Disabled);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -687,10 +1027,11 @@ mod tests {
             size_pt: 12.0,
             weight: Some("SemiBold".into()),
             slant: None,
+            stretch: Some("condensed".into()),
         };
         assert_eq!(
             selection_to_description(&selection).ok().as_deref(),
-            Some("Noto Sans CJK SC Semi-Bold 12")
+            Some("Noto Sans CJK SC Semi-Bold Condensed 12")
         );
         let spec = parse_font_description("Cantarell Semi-Bold 12");
         assert_eq!(spec.family, "Cantarell");
@@ -729,6 +1070,19 @@ mod tests {
     }
 
     #[test]
+    fn portable_apply_stops_before_loading_settings_or_calling_gsettings() {
+        let paths = ltk_core::AppPaths::from_root("/nonexistent/linuxtoolkit-portable");
+        let patch = GnomeSettingsPatch {
+            text_scaling_percent: Some(125),
+            ..GnomeSettingsPatch::default()
+        };
+        assert!(matches!(
+            apply_for_profile(&paths, &paths.config_file(), &patch, None),
+            Err(FontError::Invalid(error)) if error.contains("portable mode")
+        ));
+    }
+
+    #[test]
     fn applies_only_requested_keys_after_validation() {
         let backend = MemoryGsettings::gnome_default();
         let patch = GnomeSettingsPatch {
@@ -737,6 +1091,7 @@ mod tests {
                 size_pt: 11.0,
                 weight: None,
                 slant: None,
+                stretch: None,
             }),
             text_scaling_percent: Some(120),
             ..GnomeSettingsPatch::default()
@@ -761,6 +1116,7 @@ mod tests {
                 size_pt: 12.0,
                 weight: None,
                 slant: None,
+                stretch: None,
             }),
             text_scaling_percent: Some(999),
             ..GnomeSettingsPatch::default()
@@ -773,6 +1129,162 @@ mod tests {
             ..GnomeSettingsPatch::default()
         };
         assert!(apply_settings_with(&backend, &bad_enum).is_err());
+    }
+
+    #[test]
+    fn undo_restores_exact_units_and_leaves_unrelated_changes() {
+        let backend = MemoryGsettings::gnome_default();
+        ok(backend.set(INTERFACE_SCHEMA, "font-name", "'Cantarell Condensed 12px'"));
+        ok(backend.set(INTERFACE_SCHEMA, "text-scaling-factor", "1.0375"));
+        let patch = GnomeSettingsPatch {
+            interface: Some(FontSelection {
+                family: "Noto Sans".into(),
+                size_pt: 12.0,
+                weight: Some("Bold".into()),
+                slant: None,
+                stretch: None,
+            }),
+            text_scaling_percent: Some(120),
+            ..GnomeSettingsPatch::default()
+        };
+        let (_, undo) = ok(apply_with_undo(&backend, &patch, None));
+        ok(backend.set(INTERFACE_SCHEMA, "document-font-name", "'Noto Serif 13'"));
+        ok(restore_with(&backend, &undo));
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "font-name")),
+            "'Cantarell Condensed 12px'"
+        );
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "text-scaling-factor")),
+            "1.0375"
+        );
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "document-font-name")),
+            "'Noto Serif 13'"
+        );
+    }
+
+    #[test]
+    fn undo_refuses_the_whole_batch_after_an_external_edit() {
+        let backend = MemoryGsettings::gnome_default();
+        let (_, undo) = ok(apply_with_undo(
+            &backend,
+            &GnomeSettingsPatch {
+                text_scaling_percent: Some(130),
+                hinting: Some("full".into()),
+                ..GnomeSettingsPatch::default()
+            },
+            None,
+        ));
+        ok(backend.set(INTERFACE_SCHEMA, "font-hinting", "'medium'"));
+        assert!(matches!(
+            restore_with(&backend, &undo),
+            Err(FontError::Conflict(_))
+        ));
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "text-scaling-factor")),
+            "1.3"
+        );
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "font-hinting")),
+            "'medium'"
+        );
+    }
+
+    #[test]
+    fn apply_checks_exact_scaling_before_starting_a_batch() {
+        let backend = MemoryGsettings::gnome_default();
+        ok(backend.set(INTERFACE_SCHEMA, "text-scaling-factor", "1.0375"));
+        let baseline = ok(read_settings_with(&backend));
+        ok(backend.set(INTERFACE_SCHEMA, "text-scaling-factor", "1.039"));
+        assert_eq!(
+            ok(read_settings_with(&backend)).text_scaling_percent,
+            baseline.text_scaling_percent
+        );
+        let patch = GnomeSettingsPatch {
+            text_scaling_percent: Some(125),
+            hinting: Some("full".into()),
+            ..GnomeSettingsPatch::default()
+        };
+        assert!(matches!(
+            apply_with_undo(&backend, &patch, Some(&baseline)),
+            Err(FontError::Conflict(_))
+        ));
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "text-scaling-factor")),
+            "1.039"
+        );
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "font-hinting")),
+            "'slight'"
+        );
+    }
+
+    #[test]
+    fn resizing_preserves_style_and_units_in_all_four_slots() {
+        for slot in GnomeFontSlot::ALL {
+            let backend = MemoryGsettings::gnome_default();
+            let (schema, key) = slot.setting();
+            let original = "'Noto Sans  Condensed Bold Italic 12px @wght=650'";
+            ok(backend.set(schema, key, original));
+            let baseline = ok(read_settings_with(&backend));
+            let (result, undo) = ok(apply_with_undo(
+                &backend,
+                &GnomeSettingsPatch {
+                    resize: Some(FontResize { slot, size: 16.5 }),
+                    ..GnomeSettingsPatch::default()
+                },
+                Some(&baseline),
+            ));
+            assert_eq!(
+                ok(backend.get(schema, key)),
+                "'Noto Sans  Condensed Bold Italic 16.5px @wght=650'"
+            );
+            assert_eq!(slot.spec(&result).family, "Noto Sans");
+            assert_eq!(slot.spec(&result).size_pt, Some(16.5));
+            assert!(slot.spec(&result).size_is_absolute);
+            assert!(GnomeFontSlot::ALL
+                .into_iter()
+                .filter(|other| *other != slot)
+                .all(|other| other.spec(&result) == other.spec(&baseline)));
+            ok(restore_with(&backend, &undo));
+            assert_eq!(ok(backend.get(schema, key)), original);
+        }
+    }
+
+    #[test]
+    fn relative_resize_rejects_an_invalid_size_or_external_font_change() {
+        let backend = MemoryGsettings::gnome_default();
+        let baseline = ok(read_settings_with(&backend));
+        let mut patch = GnomeSettingsPatch {
+            resize: Some(FontResize {
+                slot: GnomeFontSlot::Interface,
+                size: 13.,
+            }),
+            ..GnomeSettingsPatch::default()
+        };
+        ok(backend.set(INTERFACE_SCHEMA, "font-name", "'Noto Sans Bold 12'"));
+        assert!(matches!(
+            apply_with_undo(&backend, &patch, Some(&baseline)),
+            Err(FontError::Conflict(_))
+        ));
+        ok(apply_with_undo(&backend, &patch, None));
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "font-name")),
+            "'Noto Sans Bold 13'"
+        );
+        patch.resize = Some(FontResize {
+            slot: GnomeFontSlot::Interface,
+            size: 90.,
+        });
+        assert!(matches!(
+            apply_with_undo(&backend, &patch, None),
+            Err(FontError::Invalid(_))
+        ));
+        assert_eq!(
+            ok(backend.get(INTERFACE_SCHEMA, "font-name")),
+            "'Noto Sans Bold 13'"
+        );
     }
 
     struct FailingGsettings {
@@ -821,6 +1333,7 @@ mod tests {
                 size_pt: 11.0,
                 weight: None,
                 slant: None,
+                stretch: None,
             }),
             text_scaling_percent: Some(120),
             ..GnomeSettingsPatch::default()

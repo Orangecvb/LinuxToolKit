@@ -1,0 +1,869 @@
+//! On-demand LinuxToolKit font settings window.
+use clap::Parser;
+use ltk_core::{AppPaths, ConfigStore, CoreError, SingleInstanceLock};
+use ltk_fonts::{
+    catalog::{slant_name, stretch_name, weight_name},
+    exec::{executable_exists, run_bounded},
+    gnome::{
+        apply_for_profile_with_undo, canonical_weight, restore_for_profile, FontResize,
+        GnomeFontSlot, GnomeFontUndo, ANTIALIASING_VALUES, HINTING_VALUES,
+    },
+    gnome_watch::GnomeFontWatch,
+    profile::FontProfile,
+    read_settings, AdvancedStatus, FontCatalog, FontFace, FontSelection, GnomeFontSettings,
+    GnomeSettingsPatch, ImportedFont, FONTS_MODULE_ID, PREVIEW_TEXT_EN, PREVIEW_TEXT_ZH,
+};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform, WindowAdapter};
+use slint::{ComponentHandle, Image, ModelRc, PhysicalSize, Rgba8Pixel, SharedPixelBuffer, Timer};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod bindings {
+    #![allow(missing_docs)]
+    slint::slint! {
+        #[edition = "1.19"]
+        import { FontSettings, PreviewSample } from "font_settings.slint";
+        export { FontSettings, PreviewSample }
+    }
+}
+use bindings::{FontSettings, PreviewSample};
+
+#[derive(Parser)]
+struct Options {
+    #[arg(long)]
+    portable: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Preview {
+    family: String,
+    size: f32,
+    weight: i32,
+    italic: bool,
+    spacing: f32,
+}
+
+struct PreviewPlatform;
+
+impl Platform for PreviewPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+struct PreviewWorker {
+    requests: SyncSender<Preview>,
+    frames: Receiver<Result<Pixels, String>>,
+}
+
+impl PreviewWorker {
+    fn start() -> std::io::Result<Self> {
+        let (requests, rx) = mpsc::sync_channel(1);
+        let (tx, frames) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("font-preview".into())
+            .spawn(move || preview_worker(rx, tx))?;
+        Ok(Self { requests, frames })
+    }
+}
+
+fn preview_worker(requests: Receiver<Preview>, frames: SyncSender<Result<Pixels, String>>) {
+    let run = || -> Result<(), String> {
+        slint::platform::set_platform(Box::new(PreviewPlatform)).map_err(|e| e.to_string())?;
+        let sample = PreviewSample::new().map_err(|e| e.to_string())?;
+        sample.window().set_size(PhysicalSize::new(600, 144));
+        sample.set_english(PREVIEW_TEXT_EN.into());
+        sample.set_chinese(PREVIEW_TEXT_ZH.into());
+        sample.show().map_err(|e| e.to_string())?;
+        while let Ok(request) = requests.recv() {
+            sample.set_family(request.family.into());
+            sample.set_size(request.size);
+            sample.set_weight(request.weight);
+            sample.set_italic(request.italic);
+            sample.set_spacing(request.spacing);
+            let frame = sample.window().take_snapshot().map_err(|e| e.to_string());
+            if frames.send(frame).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = run() {
+        let _ = frames.send(Err(error));
+    }
+}
+
+enum Request {
+    Reload,
+    Watch,
+    Enable,
+    Apply(Box<(GnomeSettingsPatch, GnomeFontSettings)>),
+    Undo(GnomeFontUndo),
+    PickFont,
+    Import(PathBuf),
+    Remove(String),
+    Advanced(Box<AdvancedEdit>),
+}
+
+enum Response {
+    Catalog(FontCatalog),
+    State(Result<(Option<Box<GnomeFontSettings>>, bool), String>, bool),
+    Write(Result<(), String>),
+    Applied(Result<(Box<GnomeFontSettings>, GnomeFontUndo), String>),
+    Restored(Result<Box<GnomeFontSettings>, String>),
+    Imported(Result<Vec<ImportedFont>, String>),
+    Advanced(Result<Box<AdvancedStatus>, String>),
+    LocalWrite(Result<String, String>),
+    Picked(Result<Option<String>, String>),
+}
+
+struct AdvancedEdit {
+    spacing: Option<u16>,
+    width: Option<u8>,
+    baseline: AdvancedStatus,
+}
+
+const ZENITY: &str = "/usr/bin/zenity";
+
+fn pick_font() -> Result<Option<String>, String> {
+    let output = run_bounded(
+        ZENITY,
+        &[
+            "--file-selection",
+            "--title=选择字体文件",
+            "--file-filter=字体文件 | *.[Tt][Tt][Ff] *.[Oo][Tt][Ff] *.[Tt][Tt][Cc] *.[Oo][Tt][Cc]",
+            "--timeout=120",
+        ],
+        Duration::from_secs(125),
+        8192,
+    )?;
+    if !output.success {
+        return if output.stderr.trim().is_empty() {
+            Ok(None)
+        } else {
+            Err(format!(
+                "文件选择器不可用，请填写字体文件的绝对路径。{}",
+                output.stderr.trim()
+            ))
+        };
+    }
+    let path = output.stdout.strip_suffix('\n').unwrap_or(&output.stdout);
+    if !Path::new(path).is_absolute() {
+        return Err("文件选择器没有返回本地文件路径。".into());
+    }
+    Ok(Some(path.into()))
+}
+
+fn refresh_catalog(responses: &mpsc::Sender<Response>) -> bool {
+    FontCatalog::scan().map_or(true, |catalog| {
+        responses.send(Response::Catalog(catalog)).is_ok()
+    })
+}
+
+fn font_notice(message: String, cache_refreshed: bool) -> String {
+    if cache_refreshed {
+        message
+    } else {
+        format!("{message}（字体缓存未刷新）")
+    }
+}
+
+fn settings_worker(
+    paths: AppPaths,
+    requests: Receiver<Request>,
+    responses: mpsc::Sender<Response>,
+) {
+    let config_path = paths.config_file();
+    let store = ConfigStore::new(&config_path);
+    let profile = FontProfile::new(&paths, &config_path);
+    if !refresh_catalog(&responses) {
+        return;
+    }
+    while let Ok(request) = requests.recv() {
+        let response = match request {
+            Request::Enable => Response::Write((|| {
+                let mut cfg = store.load().map_err(message)?.config;
+                cfg.fonts.enabled = true;
+                cfg.modules
+                    .entry(FONTS_MODULE_ID.into())
+                    .or_default()
+                    .enabled = true;
+                store.save(&cfg).map_err(message)
+            })()),
+            Request::Apply(edit) => {
+                let (patch, baseline) = *edit;
+                Response::Applied(
+                    apply_for_profile_with_undo(&paths, &config_path, &patch, Some(&baseline))
+                        .map(|(settings, undo)| (Box::new(settings), undo))
+                        .map_err(message),
+                )
+            }
+            Request::Undo(undo) => Response::Restored(
+                restore_for_profile(&paths, &config_path, &undo)
+                    .map(Box::new)
+                    .map_err(message),
+            ),
+            Request::Reload | Request::Watch => {
+                let reload = matches!(request, Request::Reload);
+                if reload
+                    && (responses
+                        .send(Response::Imported(profile.imported().map_err(message)))
+                        .is_err()
+                        || responses
+                            .send(Response::Advanced(
+                                profile.advanced_status().map(Box::new).map_err(message),
+                            ))
+                            .is_err())
+                {
+                    return;
+                }
+                Response::State(
+                    profile
+                        .settings()
+                        .map(|cfg| (read_settings().ok().map(Box::new), cfg.enabled))
+                        .map_err(message),
+                    reload,
+                )
+            }
+            Request::PickFont => Response::Picked(pick_font()),
+            Request::Import(path) => {
+                let result = profile
+                    .import(&path)
+                    .map(|result| {
+                        if let Some(name) = result.duplicate_of {
+                            format!("该字体已导入：{name}")
+                        } else {
+                            font_notice(
+                                format!("已导入 {}", result.font.file),
+                                result.cache_refreshed,
+                            )
+                        }
+                    })
+                    .map_err(message);
+                if result.is_ok()
+                    && (!refresh_catalog(&responses)
+                        || responses
+                            .send(Response::Imported(profile.imported().map_err(message)))
+                            .is_err())
+                {
+                    return;
+                }
+                Response::LocalWrite(result)
+            }
+            Request::Remove(hash) => {
+                let result = profile
+                    .remove(&hash)
+                    .map(|result| {
+                        font_notice(
+                            format!("已卸载 {}", result.removed.file),
+                            result.cache_refreshed,
+                        )
+                    })
+                    .map_err(message);
+                if result.is_ok()
+                    && (!refresh_catalog(&responses)
+                        || responses
+                            .send(Response::Imported(profile.imported().map_err(message)))
+                            .is_err())
+                {
+                    return;
+                }
+                Response::LocalWrite(result)
+            }
+            Request::Advanced(edit) => {
+                let result = profile
+                    .apply_advanced(edit.spacing, edit.width, Some(&edit.baseline))
+                    .map(|updated| {
+                        if paths.portable {
+                            "已保存到便携目录。".into()
+                        } else if edit.width.is_some() && !updated.cache_refreshed {
+                            "已保存高级设置。字体缓存未刷新，可能需要重启应用。".into()
+                        } else {
+                            "已保存高级设置，可能需要重启应用。".into()
+                        }
+                    })
+                    .map_err(message);
+                if result.is_ok()
+                    && responses
+                        .send(Response::Advanced(
+                            profile.advanced_status().map(Box::new).map_err(message),
+                        ))
+                        .is_err()
+                {
+                    return;
+                }
+                Response::LocalWrite(result)
+            }
+        };
+        if responses.send(response).is_err() {
+            break;
+        }
+    }
+}
+
+fn message(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[derive(Default)]
+struct Editor {
+    catalog: FontCatalog,
+    visible_faces: Vec<FontFace>,
+    baseline: Option<GnomeFontSettings>,
+    undo: Option<GnomeFontUndo>,
+    last_preview: Option<Preview>,
+    font_changed: bool,
+    slant: Option<String>,
+    imported: Vec<ImportedFont>,
+    advanced: Option<AdvancedStatus>,
+}
+
+fn font_slot(index: i32) -> GnomeFontSlot {
+    match index {
+        1 => GnomeFontSlot::Document,
+        2 => GnomeFontSlot::Monospace,
+        3 => GnomeFontSlot::Titlebar,
+        _ => GnomeFontSlot::Interface,
+    }
+}
+
+const WEIGHTS: &[(&str, i32)] = &[
+    ("Thin", 100),
+    ("Ultra-Light", 200),
+    ("Light", 300),
+    ("Semi-Light", 350),
+    ("Book", 380),
+    ("Regular", 400),
+    ("Medium", 500),
+    ("Semi-Bold", 600),
+    ("Bold", 700),
+    ("Ultra-Bold", 800),
+    ("Heavy", 900),
+    ("Ultra-Heavy", 950),
+];
+
+fn weight_number(name: Option<&str>) -> i32 {
+    let name = name.and_then(canonical_weight);
+    WEIGHTS
+        .iter()
+        .find(|(keyword, _)| Some(*keyword) == name)
+        .map_or(400, |(_, number)| *number)
+}
+
+fn weight_keyword(value: i32) -> Option<String> {
+    WEIGHTS
+        .iter()
+        .find(|(_, number)| *number == value && value != 400)
+        .map(|(name, _)| (*name).to_owned())
+}
+
+fn choice_index(choices: &[&str], value: &str) -> i32 {
+    choices
+        .iter()
+        .position(|choice| *choice == value)
+        .map_or(-1, |n| n as i32)
+}
+
+fn show_baseline(ui: &FontSettings, editor: &mut Editor) {
+    let Some(settings) = editor.baseline.as_ref() else {
+        return;
+    };
+    let face = font_slot(ui.get_slot()).spec(settings);
+    ui.set_family(face.family.as_str().into());
+    ui.set_size_text(face.size_pt.unwrap_or(12.).to_string().into());
+    ui.set_size_in_px(face.size_is_absolute);
+    ui.set_weight(weight_number(face.weight.as_deref()));
+    ui.set_italic(face.slant.is_some());
+    ui.set_face_stretch(face.stretch.as_deref().unwrap_or_default().into());
+    ui.set_text_scale(settings.text_scaling_percent.into());
+    ui.set_antialias(choice_index(ANTIALIASING_VALUES, &settings.antialiasing));
+    ui.set_hinting(choice_index(HINTING_VALUES, &settings.hinting));
+    ui.set_face_index(-1);
+    ui.set_dirty(false);
+    editor.font_changed = false;
+    editor.slant.clone_from(&face.slant);
+}
+
+fn show_search(ui: &FontSettings, editor: &mut Editor) {
+    editor.visible_faces = editor.catalog.search(ui.get_query().as_str(), 120);
+    let labels: Vec<slint::SharedString> = editor
+        .visible_faces
+        .iter()
+        .map(|face| {
+            if face.is_collection {
+                format!("{} · {} · #{}", face.family, face.style, face.index).into()
+            } else {
+                format!("{} · {}", face.family, face.style).into()
+            }
+        })
+        .collect();
+    ui.set_faces(ModelRc::from(labels.as_slice()));
+    ui.set_face_index(-1);
+}
+
+fn make_patch(ui: &FontSettings, editor: &Editor) -> Result<GnomeSettingsPatch, String> {
+    let baseline = editor
+        .baseline
+        .as_ref()
+        .ok_or("无法读取 GNOME 字体设置。")?;
+    let slot = font_slot(ui.get_slot());
+    let previous = slot.spec(baseline);
+    let size: f64 = ui.get_size_text().parse().map_err(|_| "请输入有效字号。")?;
+    let mut patch = GnomeSettingsPatch::default();
+    if editor.font_changed {
+        let font = FontSelection {
+            family: ui.get_family().to_string(),
+            size_pt: size,
+            weight: weight_keyword(ui.get_weight()),
+            slant: editor.slant.clone(),
+            stretch: (!ui.get_face_stretch().is_empty()).then(|| ui.get_face_stretch().to_string()),
+        };
+        ltk_fonts::validate_selection(&font).map_err(message)?;
+        match slot {
+            GnomeFontSlot::Interface => patch.interface = Some(font),
+            GnomeFontSlot::Document => patch.document = Some(font),
+            GnomeFontSlot::Monospace => patch.monospace = Some(font),
+            GnomeFontSlot::Titlebar => patch.titlebar = Some(font),
+        }
+    } else if previous.size_pt.unwrap_or(12.) != size {
+        patch.resize = Some(FontResize { slot, size });
+    }
+    let scale = ui.get_text_scale() as u16;
+    if scale != baseline.text_scaling_percent {
+        patch.text_scaling_percent = Some(scale);
+    }
+    if let Some(&choice) = ANTIALIASING_VALUES.get(ui.get_antialias() as usize) {
+        if choice != baseline.antialiasing {
+            patch.antialiasing = Some(choice.into());
+        }
+    }
+    if let Some(&choice) = HINTING_VALUES.get(ui.get_hinting() as usize) {
+        if choice != baseline.hinting {
+            patch.hinting = Some(choice.into());
+        }
+    }
+    Ok(patch)
+}
+
+fn attach_editor(ui: &FontSettings, state: &Rc<RefCell<Editor>>, tx: &SyncSender<Request>) {
+    let editor = state.clone();
+    let window = ui.as_weak();
+    ui.on_find(move || {
+        if let Some(ui) = window.upgrade() {
+            show_search(&ui, &mut editor.borrow_mut());
+        }
+    });
+
+    let editor = state.clone();
+    let window = ui.as_weak();
+    ui.on_choose(move |index| {
+        let Some(ui) = window.upgrade() else { return };
+        let mut state = editor.borrow_mut();
+        let Some(face) = state.visible_faces.get(index as usize).cloned() else {
+            return;
+        };
+        if ui.get_size_in_px() {
+            if let Ok(pixels) = ui.get_size_text().parse::<f64>() {
+                ui.set_size_text((pixels * 0.75).to_string().into());
+            }
+            ui.set_size_in_px(false);
+        }
+        ui.set_family(face.family.as_str().into());
+        ui.set_weight(weight_number(Some(weight_name(face.weight))));
+        state.slant = slant_name(face.slant).map(str::to_owned);
+        ui.set_italic(state.slant.is_some());
+        ui.set_face_stretch(stretch_name(face.width).unwrap_or_default().into());
+        state.font_changed = true;
+        ui.set_dirty(true);
+    });
+
+    let editor = state.clone();
+    let window = ui.as_weak();
+    ui.on_select_slot(move || {
+        if let Some(ui) = window.upgrade() {
+            show_baseline(&ui, &mut editor.borrow_mut());
+        }
+    });
+    let window = ui.as_weak();
+    ui.on_changed(move || {
+        if let Some(ui) = window.upgrade() {
+            ui.set_dirty(true);
+        }
+    });
+
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_reload(move || {
+        if let Some(ui) = window.upgrade() {
+            send(&ui, &requests, Request::Reload);
+        }
+    });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_enable_fonts(move || {
+        if let Some(ui) = window.upgrade() {
+            send(&ui, &requests, Request::Enable);
+        }
+    });
+
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    let editor = state.clone();
+    ui.on_apply(move || {
+        let Some(ui) = window.upgrade() else { return };
+        let editor = editor.borrow();
+        let Some(baseline) = editor.baseline.clone() else {
+            return;
+        };
+        match make_patch(&ui, &editor) {
+            Ok(patch) if patch.is_empty() => ui.set_dirty(false),
+            Ok(patch) => send(&ui, &requests, Request::Apply(Box::new((patch, baseline)))),
+            Err(error) => ui.set_status(error.into()),
+        }
+    });
+
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    let editor = state.clone();
+    ui.on_undo(move || {
+        let Some(ui) = window.upgrade() else { return };
+        if let Some(undo) = editor.borrow().undo.clone() {
+            send(&ui, &requests, Request::Undo(undo));
+        }
+    });
+
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_pick_font(move || {
+        if let Some(ui) = window.upgrade() {
+            send(&ui, &requests, Request::PickFont);
+        }
+    });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_import_font(move || {
+        let Some(ui) = window.upgrade() else { return };
+        let path = PathBuf::from(ui.get_import_path().as_str());
+        if path.is_absolute() {
+            send(&ui, &requests, Request::Import(path));
+        } else {
+            ui.set_status("请输入字体文件的绝对路径。".into());
+        }
+    });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    let editor = state.clone();
+    ui.on_remove_font(move |index| {
+        let Some(ui) = window.upgrade() else { return };
+        if let Some(font) = editor.borrow().imported.get(index as usize) {
+            send(&ui, &requests, Request::Remove(font.sha256.clone()));
+        }
+    });
+
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    let editor = state.clone();
+    ui.on_save_advanced(move || {
+        if let Some(ui) = window.upgrade() {
+            save_advanced(&ui, &requests, &editor.borrow(), false);
+        }
+    });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    let editor = state.clone();
+    ui.on_reset_advanced(move || {
+        if let Some(ui) = window.upgrade() {
+            save_advanced(&ui, &requests, &editor.borrow(), true);
+        }
+    });
+}
+
+fn advanced_values(ui: &FontSettings) -> (u16, u8) {
+    (
+        (ui.get_spacing() * 10.).round() as u16,
+        ui.get_width_percent().round() as u8,
+    )
+}
+
+fn save_advanced(ui: &FontSettings, requests: &SyncSender<Request>, editor: &Editor, reset: bool) {
+    let Some(baseline) = &editor.advanced else {
+        return;
+    };
+    let (spacing, width) = if reset { (0, 100) } else { advanced_values(ui) };
+    let spacing = (spacing != baseline.gtk.letter_spacing_tenths_px
+        || baseline.gtk.gtk4_legacy_selector)
+        .then_some(spacing);
+    let width = (width != baseline.fontconfig.width_percent).then_some(width);
+    if spacing.is_none() && width.is_none() {
+        ui.set_spacing(baseline.gtk.letter_spacing_tenths_px as f32 / 10.);
+        ui.set_width_percent(baseline.fontconfig.width_percent as f32);
+        return;
+    }
+    send(
+        ui,
+        requests,
+        Request::Advanced(Box::new(AdvancedEdit {
+            spacing,
+            width,
+            baseline: baseline.clone(),
+        })),
+    );
+}
+
+fn send(ui: &FontSettings, requests: &SyncSender<Request>, request: Request) {
+    if requests.try_send(request).is_ok() {
+        ui.set_busy(true);
+    } else {
+        ui.set_status("字体后端正忙，请稍后重试。".into());
+    }
+}
+
+fn update_state(
+    ui: &FontSettings,
+    editor: &mut Editor,
+    response: Response,
+    requests: &SyncSender<Request>,
+) {
+    match response {
+        Response::Catalog(catalog) => {
+            editor.catalog = catalog;
+            show_search(ui, editor);
+        }
+        Response::State(Ok((settings, enabled)), reload) => {
+            ui.set_enabled(enabled);
+            ui.set_ready(settings.is_some());
+            let Some(settings) = settings else {
+                if reload {
+                    ui.set_status("当前无法读取 GNOME 系统字体，导入与高级设置仍可用。".into());
+                    ui.set_busy(false);
+                }
+                return;
+            };
+            if reload || !ui.get_dirty() {
+                if reload || editor.baseline.as_ref() != Some(settings.as_ref()) {
+                    editor.baseline = Some(*settings);
+                    show_baseline(ui, editor);
+                }
+                if reload {
+                    let status = if ui.get_portable() {
+                        "便携模式 · GNOME 系统设置只读，导入与高级设置写入便携目录。"
+                    } else {
+                        "字体与高级设置分别保存。"
+                    };
+                    ui.set_status(status.into());
+                }
+            } else if editor.baseline.as_ref() != Some(settings.as_ref()) {
+                ui.set_status(
+                    "GNOME 字体设置在编辑期间已变化。应用时会检查冲突，也可以重新读取。".into(),
+                );
+            }
+            if reload {
+                ui.set_busy(false);
+            }
+        }
+        Response::State(Err(error), true)
+        | Response::Write(Err(error))
+        | Response::Applied(Err(error))
+        | Response::Restored(Err(error)) => {
+            ui.set_status(error.into());
+            ui.set_busy(false);
+        }
+        Response::State(Err(_), false) => {}
+        Response::Write(Ok(())) => {
+            send(ui, requests, Request::Reload);
+        }
+        Response::Applied(Ok((settings, undo))) => {
+            editor.baseline = Some(*settings);
+            show_baseline(ui, editor);
+            if !undo.is_empty() {
+                editor.undo = Some(undo);
+            }
+            ui.set_can_undo(editor.undo.is_some());
+            ui.set_busy(false);
+            ui.set_status("系统字体设置已应用。".into());
+        }
+        Response::Restored(Ok(settings)) => {
+            editor.baseline = Some(*settings);
+            editor.undo = None;
+            ui.set_can_undo(false);
+            show_baseline(ui, editor);
+            ui.set_busy(false);
+            ui.set_status("已撤销本次应用的系统字体设置。".into());
+        }
+        Response::Imported(Ok(fonts)) => {
+            let labels: Vec<slint::SharedString> =
+                fonts.iter().map(|font| font.file.as_str().into()).collect();
+            ui.set_imported_fonts(ModelRc::from(labels.as_slice()));
+            ui.set_imported_index(-1);
+            ui.set_confirm_remove(false);
+            editor.imported = fonts;
+        }
+        Response::Advanced(Ok(status)) => {
+            let conflict = status.gtk.conflict || status.fontconfig.conflict;
+            ui.set_advanced_ready(!conflict);
+            ui.set_advanced_error(if conflict {
+                "高级字体配置存在冲突。".into()
+            } else if status.gtk.gtk4_legacy_selector {
+                "重新保存字距可更新 GTK4 文本框规则。".into()
+            } else {
+                "".into()
+            });
+            ui.set_spacing(status.gtk.letter_spacing_tenths_px as f32 / 10.);
+            ui.set_width_percent(status.fontconfig.width_percent as f32);
+            editor.advanced = Some(*status);
+        }
+        Response::Imported(Err(error)) => {
+            editor.imported.clear();
+            ui.set_imported_fonts(ModelRc::default());
+            ui.set_imported_index(-1);
+            ui.set_confirm_remove(false);
+            ui.set_status(error.into());
+        }
+        Response::Advanced(Err(error)) => {
+            editor.advanced = None;
+            ui.set_advanced_ready(false);
+            ui.set_advanced_error(error.into());
+        }
+        Response::LocalWrite(result) => {
+            ui.set_busy(false);
+            ui.set_status(result.unwrap_or_else(|error| error).into());
+        }
+        Response::Picked(result) => {
+            ui.set_busy(false);
+            match result {
+                Ok(Some(path)) => ui.set_import_path(path.into()),
+                Ok(None) => {}
+                Err(error) => ui.set_status(error.into()),
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(Options::parse().portable.as_deref())
+}
+
+fn run(portable: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = AppPaths::resolve_with_portable(portable)?;
+    let _lock = match SingleInstanceLock::acquire(paths.runtime_dir.join("font-settings.lock")) {
+        Ok(lock) => lock,
+        Err(CoreError::AlreadyRunning { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    slint::BackendSelector::new().select()?;
+    slint::set_xdg_app_id("org.linuxtoolkit.FontSettings")?;
+    let ui = FontSettings::new()?;
+    ui.set_portable(paths.portable);
+    ui.set_file_picker(executable_exists(ZENITY));
+    let (requests, backend_rx) = mpsc::sync_channel(1);
+    let (backend_tx, responses) = mpsc::channel();
+    thread::Builder::new()
+        .name("font-settings".into())
+        .spawn(move || settings_worker(paths, backend_rx, backend_tx))?;
+    let mut preview_worker = PreviewWorker::start()?;
+
+    let editor = Rc::new(RefCell::new(Editor::default()));
+    attach_editor(&ui, &editor, &requests);
+    let monitor = GnomeFontWatch::start().ok();
+    send(&ui, &requests, Request::Reload);
+    let window = ui.as_weak();
+    let timer = Timer::default();
+    let mut last_watch = Instant::now();
+    // Recheck once after subscription startup to cover a change while the children connect.
+    let mut startup_check = Some(last_watch + Duration::from_secs(1));
+    let mut watching = false;
+    let mut pending_watch = false;
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(40),
+        move || {
+            let Some(ui) = window.upgrade() else { return };
+            let mut editor = editor.borrow_mut();
+            while let Ok(response) = responses.try_recv() {
+                if matches!(response, Response::State(_, false)) {
+                    watching = false;
+                }
+                if let Response::Catalog(catalog) = &response {
+                    if !editor.catalog.faces.is_empty() && editor.catalog != *catalog {
+                        match PreviewWorker::start() {
+                            Ok(worker) => {
+                                preview_worker = worker;
+                                editor.last_preview = None;
+                            }
+                            Err(error) => {
+                                ui.set_status(format!("无法刷新字体预览：{error}").into())
+                            }
+                        }
+                    }
+                }
+                update_state(&ui, &mut editor, response, &requests);
+            }
+            pending_watch |= monitor.as_ref().is_some_and(GnomeFontWatch::take_changed);
+            if startup_check.is_some_and(|deadline| Instant::now() >= deadline) {
+                startup_check = None;
+                pending_watch = true;
+            }
+            if !monitor.as_ref().is_some_and(GnomeFontWatch::is_running)
+                && last_watch.elapsed() >= Duration::from_secs(2)
+            {
+                pending_watch = true;
+            }
+            if !ui.get_busy()
+                && !watching
+                && pending_watch
+                && requests.try_send(Request::Watch).is_ok()
+            {
+                pending_watch = false;
+                watching = true;
+                last_watch = Instant::now();
+            }
+            for frame in preview_worker.frames.try_iter() {
+                match frame {
+                    Ok(frame) => ui.set_preview(Image::from_rgba8(frame)),
+                    Err(error) => ui.set_status(format!("字体预览无法渲染：{error}").into()),
+                }
+            }
+            ui.set_preview_ratio(ui.get_width_percent() / 100.);
+            if let Some(advanced) = &editor.advanced {
+                ui.set_advanced_dirty(
+                    advanced.gtk.gtk4_legacy_selector
+                        || advanced_values(&ui)
+                            != (
+                                advanced.gtk.letter_spacing_tenths_px,
+                                advanced.fontconfig.width_percent,
+                            ),
+                );
+            }
+            if let Ok(size) = ui.get_size_text().parse::<f32>() {
+                let points = if ui.get_size_in_px() {
+                    size * 0.75
+                } else {
+                    size
+                };
+                if (4. ..=72.).contains(&points) {
+                    let request = Preview {
+                        family: ui.get_family().to_string(),
+                        size: (points * 96. / 72. * ui.get_text_scale() as f32 / 100.).min(70.),
+                        weight: ui.get_weight(),
+                        italic: ui.get_italic(),
+                        spacing: ui.get_spacing(),
+                    };
+                    if editor.last_preview.as_ref() != Some(&request)
+                        && preview_worker.requests.try_send(request.clone()).is_ok()
+                    {
+                        editor.last_preview = Some(request);
+                    }
+                }
+            }
+        },
+    );
+    ui.run()?;
+    Ok(())
+}

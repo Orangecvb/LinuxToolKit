@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { Button, ComboBox, LineEdit, Palette, Slider, SpinBox } from "std-widgets.slint";
+
+export component PreviewSample inherits Window {
+    width: 600px;
+    height: 144px;
+    background: white;
+    in property <string> family;
+    in property <string> english;
+    in property <string> chinese;
+    in property <length> size: 16px;
+    in property <int> weight: 400;
+    in property <bool> italic;
+    in property <length> spacing;
+    Text {
+        x: 12px; y: 0px; height: 72px;
+        text: root.english; color: #17201e;
+        font-family: root.family; font-size: root.size; font-weight: root.weight;
+        font-italic: root.italic; letter-spacing: root.spacing;
+    }
+    Text {
+        x: 12px; y: 72px; height: 72px;
+        text: root.chinese; color: #17201e;
+        font-family: root.family; font-size: root.size; font-weight: root.weight;
+        font-italic: root.italic; letter-spacing: root.spacing;
+    }
+}
+
+export component FontSettings inherits Window {
+    title: "LinuxToolKit · 字体设置";
+    preferred-width: 760px;
+    preferred-height: 720px;
+    min-width: 620px;
+    min-height: 690px;
+    background: Palette.background;
+    in-out property <int> slot;
+    in-out property <string> query;
+    in property <[string]> faces;
+    in-out property <int> face-index: -1;
+    in-out property <string> family;
+    in-out property <string> size-text: "12";
+    in property <bool> size-in-px;
+    in-out property <int> weight: 400;
+    in-out property <bool> italic;
+    in property <string> face-stretch;
+    in-out property <int> text-scale: 100;
+    in-out property <int> antialias;
+    in-out property <int> hinting;
+    in-out property <float> width-percent: 100;
+    in-out property <float> spacing;
+    in property <bool> advanced-ready;
+    in property <bool> advanced-dirty;
+    in property <string> advanced-error;
+    in property <[string]> imported-fonts;
+    in-out property <int> imported-index: -1;
+    in-out property <string> import-path;
+    in-out property <bool> confirm-remove;
+    in property <bool> file-picker;
+    in property <image> preview;
+    in property <float> preview-ratio: 1;
+    in property <bool> busy;
+    in property <bool> portable;
+    in property <bool> enabled;
+    in property <bool> ready;
+    in property <bool> dirty;
+    in property <bool> can-undo;
+    in property <string> status: "正在读取字体设置…";
+    callback find();
+    callback choose(int);
+    callback select-slot();
+    callback changed();
+    callback apply();
+    callback undo();
+    callback reload();
+    callback enable-fonts();
+    callback pick-font();
+    callback import-font();
+    callback remove-font(int);
+    callback save-advanced();
+    callback reset-advanced();
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text { text: "字体设置"; color: Palette.foreground; font-size: 26px; font-weight: 700; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            ComboBox {
+                width: 160px;
+                enabled: !root.busy && !root.dirty;
+                model: ["界面字体", "文档字体", "等宽字体", "窗口标题字体"];
+                current-index <=> root.slot;
+                selected => { root.select-slot(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            LineEdit {
+                text <=> root.query;
+                placeholder-text: "按中文名、英文名或样式查找";
+                edited => { root.find(); }
+            }
+            ComboBox {
+                width: 300px;
+                enabled: !root.busy && root.faces.length > 0;
+                model: root.faces;
+                current-index <=> root.face-index;
+                selected => { root.choose(self.current-index); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.face-stretch == "" ? root.family : root.family + " · " + root.face-stretch;
+                color: Palette.foreground;
+                horizontal-stretch: 1;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text { text: root.size-in-px ? "字号 (px)" : "字号 (pt)"; color: Palette.foreground; vertical-alignment: center; }
+            LineEdit {
+                width: 64px;
+                enabled: !root.busy;
+                text <=> root.size-text;
+                edited => { root.changed(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "缩放 %"; color: Palette.foreground; vertical-alignment: center; }
+            SpinBox {
+                minimum: 50; maximum: 300;
+                value <=> root.text-scale;
+                enabled: !root.busy;
+                edited => { root.changed(); }
+            }
+            ComboBox {
+                model: ["抗锯齿关闭", "灰阶抗锯齿", "子像素抗锯齿"];
+                current-index <=> root.antialias;
+                enabled: !root.busy;
+                selected => { root.changed(); }
+            }
+            ComboBox {
+                model: ["无微调", "轻微微调", "中等微调", "完整微调"];
+                current-index <=> root.hinting;
+                enabled: !root.busy;
+                selected => { root.changed(); }
+            }
+        }
+        Rectangle {
+            height: 164px;
+            background: white;
+            border-radius: 6px;
+            clip: true;
+            Image {
+                x: 8px; y: 10px;
+                width: 600px * root.preview-ratio;
+                height: 144px;
+                image-fit: fill;
+                source: root.preview;
+            }
+        }
+        if root.face-stretch != "": Text {
+            text: "预览按字族、字重和斜体匹配。所选字面的宽度样式会写入系统设置。";
+            color: Palette.foreground;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            Text { text: "预览字宽 " + Math.round(root.width-percent) + "%"; color: Palette.foreground; vertical-alignment: center; }
+            Slider { enabled: !root.busy; minimum: 50; maximum: 100; step: 1; value <=> root.width-percent; }
+            Text { text: "预览字距 " + Math.round(root.spacing * 10) / 10 + " px"; color: Palette.foreground; vertical-alignment: center; }
+            Slider { enabled: !root.busy; minimum: 0; maximum: 4; step: 0.1; value <=> root.spacing; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.advanced-error != "" ? root.advanced-error :
+                      root.portable ? "高级设置保存到便携目录。" : "GTK 字距因控件而异，字宽可能需要重启应用。";
+                color: Palette.foreground;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            Button {
+                text: "恢复默认";
+                enabled: root.enabled && root.advanced-ready && !root.busy;
+                clicked => { root.reset-advanced(); }
+            }
+            Button {
+                text: "保存字距与字宽";
+                enabled: root.enabled && root.advanced-ready && root.advanced-dirty && !root.busy;
+                clicked => { root.save-advanced(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            LineEdit {
+                text <=> root.import-path;
+                enabled: root.enabled && !root.busy;
+                placeholder-text: "字体文件的绝对路径（TTF、OTF、TTC、OTC）";
+            }
+            if root.file-picker: Button {
+                text: "浏览…";
+                enabled: root.enabled && !root.busy;
+                clicked => { root.pick-font(); }
+            }
+            Button {
+                text: "导入字体";
+                enabled: root.enabled && !root.busy && root.import-path != "";
+                clicked => { root.import-font(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "已导入字体"; color: Palette.foreground; vertical-alignment: center; }
+            ComboBox {
+                horizontal-stretch: 1;
+                model: root.imported-fonts;
+                current-index <=> root.imported-index;
+                enabled: !root.busy && root.imported-fonts.length > 0;
+                selected => { root.confirm-remove = false; }
+            }
+            if root.confirm-remove: Button {
+                text: "取消卸载";
+                enabled: !root.busy;
+                clicked => { root.confirm-remove = false; }
+            }
+            Button {
+                text: root.confirm-remove ? "确认卸载" : "卸载…";
+                enabled: root.enabled && !root.busy && root.imported-index >= 0;
+                clicked => {
+                    if root.confirm-remove {
+                        root.confirm-remove = false;
+                        root.remove-font(root.imported-index);
+                    } else {
+                        root.confirm-remove = true;
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Text {
+            text: root.status;
+            color: Palette.foreground;
+            wrap: word-wrap;
+            min-height: 40px;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle { horizontal-stretch: 1; }
+            if !root.enabled: Button {
+                text: "启用字体管理";
+                enabled: !root.busy;
+                clicked => { root.enable-fonts(); }
+            }
+            Button {
+                text: (root.dirty || root.advanced-dirty) ? "放弃草稿" : "重新读取";
+                enabled: !root.busy;
+                clicked => { root.reload(); }
+            }
+            if root.can-undo: Button {
+                text: "撤销上次应用";
+                enabled: root.ready && root.enabled && !root.portable && !root.dirty && !root.busy;
+                clicked => { root.undo(); }
+            }
+            Button {
+                text: "应用字体";
+                primary: true;
+                enabled: root.ready && root.enabled && !root.portable && root.dirty && !root.busy;
+                clicked => { root.apply(); }
+            }
+        }
+    }
+}

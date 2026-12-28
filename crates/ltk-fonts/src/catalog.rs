@@ -55,7 +55,7 @@ pub struct FontFamily {
 }
 
 /// Result of scanning installed system/user fonts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontCatalog {
     /// All scanned faces (bounded by [`MAX_CATALOG_FACES`]).
     pub faces: Vec<FontFace>,
@@ -85,6 +85,21 @@ pub fn slant_name(slant: u32) -> Option<&'static str> {
         100 => Some("Italic"),
         110 => Some("Oblique"),
         _ => Some("Oblique"),
+    }
+}
+
+/// Maps Fontconfig's standard width values to Pango stretch names.
+pub fn stretch_name(width: u32) -> Option<&'static str> {
+    match width {
+        50 => Some("Ultra-Condensed"),
+        63 => Some("Extra-Condensed"),
+        75 => Some("Condensed"),
+        87 => Some("Semi-Condensed"),
+        113 => Some("Semi-Expanded"),
+        125 => Some("Expanded"),
+        150 => Some("Extra-Expanded"),
+        200 => Some("Ultra-Expanded"),
+        _ => None,
     }
 }
 

@@ -21,13 +21,14 @@ fi
 PKG_NAME="linuxtoolkit"
 DEB_NAME="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin; do
+for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin target/release/ltk-font-settings; do
   if [ ! -f "$bin" ] || [ ! -x "$bin" ] || [ -L "$bin" ]; then
-    echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline first)" >&2
+    echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline --features ltk-fonts/desktop-gui first)" >&2
     exit 1
   fi
 done
 for required in LICENSE README.md docs/architecture.md \
+  desktop/org.linuxtoolkit.FontSettings.desktop \
   desktop/polkit/50-linuxtoolkit-nearby-helper.rules \
   desktop/systemd/ltk-nearby-recover.service \
   desktop/systemd/ltk-nearby-recover.timer \
@@ -80,12 +81,15 @@ TMP_SHA="$(mktemp "${OUT_DIR_REAL}/.${PKG_NAME}-sha.XXXXXX")"
 mkdir -p \
   "${STAGE}/DEBIAN" \
   "${STAGE}/usr/bin" \
+  "${STAGE}/usr/share/applications" \
   "${STAGE}/usr/share/doc/${PKG_NAME}" \
   "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" \
   "${STAGE}/usr/share/${PKG_NAME}/polkit" \
   "${STAGE}/usr/lib/systemd/system"
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
+install -m 0755 target/release/ltk-font-settings "${STAGE}/usr/bin/ltk-font-settings"
+install -m 0644 desktop/org.linuxtoolkit.FontSettings.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.FontSettings.desktop"
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
 install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
 install -m 0755 target/release/ltk-nearby-admin "${STAGE}/usr/bin/ltk-nearby-admin"
@@ -109,11 +113,12 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
-Depends: libc6 (>= 2.35), network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd
+Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, network-manager, bluez, pkexec, dnsmasq-base, iproute2, systemd, fontconfig, libglib2.0-bin
+Recommends: gsettings-desktop-schemas, zenity
 Description: Pure-Rust native Linux efficiency toolkit
  Modular Linux-native productivity suite featuring file search, clipboard
  history, screenshot/OCR/translation, media recording, optional GNOME Shell 46
- bridge extension, DAG workflow automation, unified v3 settings, and
+ bridge extension, DAG workflow automation, unified v3 settings, system font settings, and
  cross-vendor MTA nearby sharing core. Optional GNOME extension is staged under
  /usr/share/linuxtoolkit/gnome-extension and never enabled silently.
 PKGCTL

@@ -28,6 +28,8 @@
 
 `ltk-fonts` 为纯 Rust 核心，依赖系统已有的 Fontconfig（`fc-list`/`fc-cache`）与 GNOME GSettings（`gsettings`），无需安装 GNOME Tweaks。模块由 `[fonts] enabled` / `settings module fonts.manager --enabled` 控制；读操作（扫描、预览、状态、watch）始终可用，写操作必须显式启用且只由用户命令触发，后台不写入。
 
+通过应用列表或 LinuxToolKit GNOME 托盘菜单的「字体设置…」打开 Slint 窗口。窗口按需运行，提供四种系统字体、字号、缩放、抗锯齿、微调和中英文预览。字号栏显示当前描述使用的 pt 或 px；只改字号会保留原有家族、字重、斜体、伸缩样式和变量轴设置。应用前会检查正在修改的 GNOME 值是否已被其他应用更改。窗口订阅界面字体和窗口标题字体的 GSettings 变更，监听不可用时回退到定时读取。窗口内可以放弃未应用的草稿，或撤销最近一次系统字体应用。撤销仅恢复该次应用改过、且仍匹配写入值的设置，保留其他修改。字距和字宽可以先预览，再单独保存或恢复默认。导入支持本地路径，也可使用 Zenity 文件选择器。卸载仅针对 LinuxToolKit 的导入清单并要求二次确认。系统字体选择保留 Fontconfig 字面提供的宽度样式。Slint 预览按字族、字重和斜体匹配；TTC/OTC 列表中的面索引供识别，同样式字面由系统匹配。
+
 ```bash
 ltk-daemon settings module fonts.manager --enabled true
 ltk-daemon settings fonts capabilities
@@ -49,9 +51,9 @@ ltk-daemon settings fonts reset-advanced
 - **字体目录扫描**：`fc-list` 输出解析 `file/index/family/style/weight/width/slant/spacing/lang`，保留 TTC/OTC 每个 face 的 index 与英文/本地化家族别名，搜索覆盖中文与英文名称、样式和文件路径。
 - **GNOME 选择**：读写 `org.gnome.desktop.interface` 的 `font-name`、`document-font-name`、`monospace-font-name`、`text-scaling-factor`、`font-antialiasing`、`font-hinting`、`font-rgba-order` 与 `org.gnome.desktop.wm.preferences titlebar-font`；整批校验通过后才逐键写入并回读核对（写入/校验失败会回滚已写键），`fc-list` 扫描失败或未知字体家族会被拒绝；不修改 `org.gnome.desktop.wm.preferences` 以外与字体无关的键。
 - **字体导入**：仅接受普通文件（拒绝符号链接）、`.ttf/.otf/.ttc/.otc`、单文件 `<= 64 MiB`；SHA-256 重复检测；原子复制后登记 `$XDG_DATA_HOME/fonts/linuxtoolkit/.linuxtoolkit-fonts.json`（`0o600`）并仅对该目录执行 `fc-cache -f`；`remove` 只删除清单中记录且在删除前复验 SHA-256/大小仍一致的文件，拒绝外来文件、内容已被替换的同名文件与系统字体；导入/删除通过清单锁串行化并校验 sfnt/TTC 魔数与表目录，拒绝伪造/损坏字体。仓库和安装包不包含任何字体文件（不分发微软雅黑等未授权字体）。
-- **GTK 字间距**：在 `$XDG_CONFIG_HOME/gtk-3.0/gtk.css` 与 `gtk-4.0/gtk.css` 中以 `/* BEGIN/END LinuxToolKit font settings (managed) */` 托管块写入 `textview text { letter-spacing: <n>px; }`。实测 GTK3 `GtkTextView` 生效（0/2/4px 宽度 179→223→267），`GtkLabel` 不响应 CSS letter-spacing，GTK4 CSS 属性可解析但本轮未实测效果；非 GTK 应用不受影响。首次修改前写 `.linuxtoolkit.bak` 保存用户原始 CSS（后续重复应用不覆盖该备份），保留用户原有 CSS 的精确字节（含尾部空白）；读取后写入前校验文件指纹以防覆盖并发外部修改；标记不一致或符号链接文件直接拒绝。
+- **GTK 字间距**：在 `$XDG_CONFIG_HOME/gtk-3.0/gtk.css` 和 `gtk-4.0/gtk.css` 写入托管块。GTK3 使用 `textview text`，GTK4 使用 `textview`，两种规则均针对 `GtkTextView`。Ubuntu 24.04 的 GTK 4.14.5 中，0／2／4 px 的字距使英文样本宽度由 220 增至 264／308 px，中文由 200 增至 218／236 px。同一窗口内的标签宽度保持不变。旧版 GTK4 托管块在下一次明确保存时更新。首次修改保存原始 CSS，更新前核对文件指纹，清除时只移除托管块。
 - **Fontconfig 横向压缩**：在 `$XDG_CONFIG_HOME/fontconfig/conf.d/50-linuxtoolkit-width.conf` 写入带标记的 `<match target="font"><edit name="matrix">` X 轴缩放（50%–100%，默认 100% 即删除托管文件）。已在 Ubuntu 24.04 GTK3/Pango 实测：85% 时英文宽度 159→135 px、中文 170→140 px，高度保持 20/25 px；90% 时 159→145、170→150，高度不变。不使用 `font-stretch` 或仅 `fc-match` 矩阵存在性冒充效果；运行中的应用需重启才加载新 Fontconfig 配置；本模块不修改终端/等宽的字体选择默认值，但 Fontconfig `matrix` 是全局的，会同样作用于匹配到的等宽字体（已在能力矩阵、配置说明与命令输出中注明）；修改前保留首次原始配置备份并在写入前检测并发修改。
-- **便携与隔离**：`--portable <abs_dir>` / `LTK_PORTABLE_DIR` 下字体存储使用便携数据目录的 `fonts/linuxtoolkit`，GTK/Fontconfig 托管配置使用便携数据目录的 `font-xdg-config`，不触碰真实 `~/.config` 或 `~/.local/share`；`XDG_*`/`HOME` 必须是规范化的绝对路径，拒绝相对路径与 `..`。
+- **便携与隔离**：`--portable <abs_dir>` / `LTK_PORTABLE_DIR` 下桌面 GSettings 仅供读取，CLI 与图形页均拒绝系统字体写入。导入字体使用便携数据目录的 `fonts/linuxtoolkit`，GTK/Fontconfig 托管配置使用便携数据目录的 `font-xdg-config`。`XDG_*`/`HOME` 必须是规范化的绝对路径，拒绝相对路径与 `..`。
 - **兼容矩阵**：`settings fonts capabilities` 如实区分 GNOME Shell、GTK3、GTK4、Qt、Electron/Chromium、Arke、KDE/X11 的家族/字间距/宽度能力；未安装或未实测项标记为 untested/unverified，不宣称全平台一致。
 
 ## IPC 帧协议与服务端保护

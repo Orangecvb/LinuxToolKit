@@ -3322,11 +3322,13 @@ name = "ltk-fonts"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clap",
  "ltk-core",
  "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2",
+ "slint",
  "thiserror 2.0.24",
  "tokio",
 ]

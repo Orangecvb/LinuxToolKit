@@ -125,16 +125,14 @@ pub fn probe_capabilities() -> FontCapabilities {
         Some(version) => format!("GNOME Shell {version} honours GSettings interface/titlebar fonts; GTK CSS blocks do not style Shell chrome. Width compression requires a Shell restart/logout."),
         None => "GNOME Shell not detected; GSettings font keys are GNOME-only.".to_string(),
     };
-    let letter_spacing = if gtk3 && gtk4 {
-        "partial: GTK3 GtkTextView honours CSS `textview text { letter-spacing }` (measured); GtkLabel ignores it; GTK4 CSS property accepted but not measured; Pango attribute API works for app-owned text.".to_string()
-    } else if gtk3 {
-        "partial: GTK3 GtkTextView CSS letter-spacing measured; GtkLabel and non-GTK apps unaffected.".to_string()
-    } else {
-        "unavailable: GTK3/4 desktop libraries not detected; no global letter-spacing mechanism."
-            .to_string()
-    };
+    let letter_spacing = match (gtk3, gtk4) {
+        (true, true) => "partial: measured for GtkTextView on GTK3 and GTK4; labels are outside the managed selectors.",
+        (true, false) => "partial: measured for GTK3 GtkTextView.",
+        (false, true) => "partial: measured for GTK4 GtkTextView.",
+        (false, false) => "unavailable: GTK3/4 desktop libraries not detected.",
+    }.to_string();
     let width_compression = if fontconfig && pango {
-        "supported: Fontconfig matrix X scale changes rendered glyph width without changing height (verified on GTK3/Pango Ubuntu 24.04); already-running apps must be restarted. Applies to all Fontconfig-matched fonts including monospace (the selected terminal monospace font name is not changed).".to_string()
+        "supported: Fontconfig matrix X scale changes rendered glyph width without changing height (verified on GTK3 and GTK4/Pango Ubuntu 24.04); already-running apps must be restarted. Applies to all Fontconfig-matched fonts including monospace (the selected terminal monospace font name is not changed).".to_string()
     } else {
         "unavailable: Fontconfig/Pango not detected.".to_string()
     };
@@ -156,9 +154,9 @@ pub fn probe_capabilities() -> FontCapabilities {
         BackendSupport {
             backend: "gtk4".into(),
             font_family: if gsettings_ready { "supported (GSettings via desktop portal/gtk settings)".into() } else { "partial (fontconfig only)".into() },
-            letter_spacing: "unverified: CSS property parses in GTK 4.14; effect not measured in this round".into(),
-            width_compression: "supported via fontconfig (app restart required); not separately measured on GTK4".into(),
-            notes: "Marked unverified rather than claiming parity with GTK3.".into(),
+            letter_spacing: "partial: GtkTextView works with the GTK4 textview selector; labels are outside the managed selector".into(),
+            width_compression: "supported (Fontconfig matrix measured on GTK4/Pango; app restart required)".into(),
+            notes: "GTK 4.14.5: measured 0/2/4px spacing and 100/90/85% matrix width in an isolated Wayland session.".into(),
         },
         BackendSupport {
             backend: "qt".into(),

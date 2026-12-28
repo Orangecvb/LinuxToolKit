@@ -5,7 +5,7 @@
 //! fonts and the user's own fonts outside that directory are never modified.
 
 use crate::error::{FontError, Result};
-use crate::exec::{executable_exists, run_bounded};
+use crate::exec::{executable_exists, run_with_env};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,12 +86,21 @@ pub struct RemoveResult {
 #[derive(Debug, Clone)]
 pub struct FontStore {
     root: PathBuf,
+    cache_home: Option<PathBuf>,
 }
 
 impl FontStore {
     /// Creates a store rooted at an explicit directory (used by tests and portable setups).
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            cache_home: None,
+        }
+    }
+
+    pub(crate) fn with_cache_home(mut self, cache_home: PathBuf) -> Self {
+        self.cache_home = Some(cache_home);
+        self
     }
 
     /// Resolves the per-user Fontconfig-scanned directory (`$XDG_DATA_HOME/fonts/linuxtoolkit`).
@@ -117,9 +126,7 @@ impl FontStore {
                 "XDG_DATA_HOME/HOME must be a normalized absolute path".into(),
             ));
         }
-        Ok(Self {
-            root: base.join("fonts").join("linuxtoolkit"),
-        })
+        Ok(Self::new(base.join("fonts").join("linuxtoolkit")))
     }
 
     /// Returns the store directory.
@@ -469,8 +476,18 @@ impl FontStore {
             .root
             .to_str()
             .ok_or_else(|| FontError::Invalid("font store path is not UTF-8".into()))?;
-        let output = run_bounded(program, &["-f", root], FC_CACHE_TIMEOUT, 256 * 1024)
-            .map_err(FontError::Tool)?;
+        let cache = self
+            .cache_home
+            .as_ref()
+            .map(|home| ("XDG_CACHE_HOME", home.as_os_str()));
+        let output = run_with_env(
+            program,
+            &["-f", root],
+            FC_CACHE_TIMEOUT,
+            256 * 1024,
+            cache.as_slice(),
+        )
+        .map_err(FontError::Tool)?;
         if output.success {
             Ok(())
         } else {
@@ -546,21 +563,24 @@ fn validate_font_container(path: &Path, ext: &str, file_len: u64) -> Result<()> 
             )));
         }
         let offsets_len = u64::from(num_fonts) * 4;
-        if 16u64.saturating_add(offsets_len) > file_len {
+        let header_len = 12 + offsets_len + if version == 0x0002_0000 { 12 } else { 0 };
+        if header_len > file_len {
             return Err(FontError::Invalid(
                 "TTC face offset table exceeds file size".into(),
             ));
         }
         let mut raw = vec![0u8; offsets_len as usize];
-        file.seek(SeekFrom::Start(16))
-            .and_then(|_| file.read_exact(&mut raw))
+        // Offset entries follow the 12-byte prefix. TTC v2's DSIG fields come after them.
+        file.read_exact(&mut raw)
             .map_err(|_| FontError::Invalid("cannot read TTC face offsets".into()))?;
-        let mut offsets = Vec::with_capacity(num_fonts as usize);
         for chunk in raw.chunks_exact(4) {
-            offsets.push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        for offset in offsets {
-            validate_sfnt_at(&mut file, u64::from(offset), file_len)?;
+            let offset = u64::from(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            if offset < header_len {
+                return Err(FontError::Invalid(
+                    "TTC face offset points inside the collection header".into(),
+                ));
+            }
+            validate_sfnt_at(&mut file, offset, file_len)?;
         }
         Ok(())
     } else {
@@ -852,6 +872,33 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 12]);
         bytes.extend_from_slice(&[0u8; 16]);
         bytes
+    }
+
+    #[test]
+    fn reads_ttc_v1_and_v2_offsets_after_the_header_prefix() {
+        let dir = temp_dir("ttc-offsets");
+        let face = minimal_ttf();
+        for (version, dsig_len) in [(0x0001_0000u32, 0u32), (0x0002_0000, 12)] {
+            let first = 20 + dsig_len;
+            let second = first + face.len() as u32;
+            let mut bytes = b"ttcf".to_vec();
+            bytes.extend_from_slice(&version.to_be_bytes());
+            bytes.extend_from_slice(&2u32.to_be_bytes());
+            bytes.extend_from_slice(&first.to_be_bytes());
+            bytes.extend_from_slice(&second.to_be_bytes());
+            bytes.resize(first as usize, 0);
+            bytes.extend_from_slice(&face);
+            bytes.extend_from_slice(&face);
+            let path = dir.join("collection.ttc");
+            assert!(fs::write(&path, &bytes).is_ok());
+            assert!(validate_font_container(&path, "ttc", bytes.len() as u64).is_ok());
+
+            // The validator must check the first offset as well as the second.
+            bytes[12..16].copy_from_slice(&1u32.to_be_bytes());
+            assert!(fs::write(&path, &bytes).is_ok());
+            assert!(validate_font_container(&path, "ttc", bytes.len() as u64).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

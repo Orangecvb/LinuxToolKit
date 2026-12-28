@@ -6,6 +6,7 @@ use ltk_core::{
     restore_backup, validate_accelerator, write_atomic_private, write_atomic_private_file,
     AppPaths, ConfigStore, DataRemovalMode, ModuleConfig, RestoreConflictPolicy,
 };
+use ltk_fonts::profile::FontProfile;
 use ltk_platform::{build_compatibility_report, probe_linux_capabilities};
 use std::path::PathBuf;
 
@@ -452,32 +453,6 @@ pub(crate) fn dispatch(
     }
 }
 
-fn fonts_store_for(paths: &ltk_core::AppPaths) -> Result<ltk_fonts::FontStore, String> {
-    if paths.portable {
-        Ok(ltk_fonts::FontStore::new(
-            paths.data_dir.join("fonts").join("linuxtoolkit"),
-        ))
-    } else {
-        ltk_fonts::FontStore::system().map_err(|e| e.to_string())
-    }
-}
-
-fn fonts_config_home_for(paths: &ltk_core::AppPaths) -> Result<PathBuf, String> {
-    if paths.portable {
-        Ok(paths.data_dir.join("font-xdg-config"))
-    } else {
-        ltk_fonts::xdg_config_home().map_err(|e| e.to_string())
-    }
-}
-
-fn fonts_require_enabled(cfg: &ltk_core::AppConfig) -> Result<(), String> {
-    if cfg.fonts.enabled {
-        Ok(())
-    } else {
-        Err("font module is disabled; enable it with `ltk-daemon settings module fonts.manager --enabled true`".into())
-    }
-}
-
 fn parse_font_slot(slot: &str) -> Result<&'static str, String> {
     match slot.to_ascii_lowercase().as_str() {
         "interface" => Ok("interface"),
@@ -578,10 +553,7 @@ fn dispatch_fonts(
             hinting,
             rgba_order,
         } => {
-            let (_paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
+            let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
             let mut patch = ltk_fonts::GnomeSettingsPatch {
                 text_scaling_percent: text_scale_percent,
                 antialiasing,
@@ -594,27 +566,12 @@ fn dispatch_fonts(
                 let family =
                     family.ok_or_else(|| "--family is required with --slot".to_string())?;
                 let size = size.ok_or_else(|| "--size is required with --slot".to_string())?;
-                // Reject unknown families so typos do not silently fall back to a default font.
-                let catalog = ltk_fonts::FontCatalog::scan().map_err(|e| {
-                    format!("cannot validate font family because Fontconfig scan failed: {e}")
-                })?;
-                let exists = catalog.faces.iter().any(|face| {
-                    face.family.eq_ignore_ascii_case(family.trim())
-                        || face
-                            .families
-                            .iter()
-                            .any(|alias| alias.eq_ignore_ascii_case(family.trim()))
-                });
-                if !exists {
-                    return Err(format!(
-                        "font family {family:?} is not installed; run `settings fonts list --query` first"
-                    ));
-                }
                 let selection = ltk_fonts::FontSelection {
                     family,
                     size_pt: size,
                     weight,
                     slant,
+                    stretch: None,
                 };
                 match slot_name {
                     "interface" => patch.interface = Some(selection),
@@ -626,7 +583,8 @@ fn dispatch_fonts(
             } else if family.is_some() || size.is_some() || weight.is_some() || slant.is_some() {
                 return Err("--family/--size/--weight/--slant require --slot".into());
             }
-            let updated = ltk_fonts::apply_settings(&patch).map_err(|e| e.to_string())?;
+            let updated = ltk_fonts::gnome::apply_for_profile(&paths, &cfg_path, &patch, None)
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -714,11 +672,9 @@ fn dispatch_fonts(
         }
         FontsCommand::Import { path } => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
-            let fonts = fonts_store_for(&paths)?;
-            let result = fonts.import(&path).map_err(|e| e.to_string())?;
+            let result = FontProfile::new(&paths, &cfg_path)
+                .import(&path)
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -726,8 +682,10 @@ fn dispatch_fonts(
             Ok(())
         }
         FontsCommand::Imported => {
-            let (paths, _cfg_path) = resolve_paths(override_config, global_portable)?;
-            let fonts = fonts_store_for(&paths)?;
+            let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
+            let fonts = FontProfile::new(&paths, &cfg_path)
+                .store()
+                .map_err(|e| e.to_string())?;
             let list = fonts.list().map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -742,11 +700,9 @@ fn dispatch_fonts(
         }
         FontsCommand::Remove { selector } => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
-            let fonts = fonts_store_for(&paths)?;
-            let result = fonts.remove(&selector).map_err(|e| e.to_string())?;
+            let result = FontProfile::new(&paths, &cfg_path)
+                .remove(&selector)
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -759,9 +715,6 @@ fn dispatch_fonts(
         }
         FontsCommand::LetterSpacing { px, clear } => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let mut cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
             let tenths = if clear {
                 0u16
             } else {
@@ -771,22 +724,15 @@ fn dispatch_fonts(
                 }
                 (px * 10.0).round() as u16
             };
-            let manager = ltk_fonts::GtkCssManager::new(fonts_config_home_for(&paths)?);
-            let previous = cfg.fonts.letter_spacing_tenths_px;
-            let status = manager
-                .apply_letter_spacing(tenths)
+            let update = FontProfile::new(&paths, &cfg_path)
+                .apply_advanced(Some(tenths), None, None)
                 .map_err(|e| e.to_string())?;
-            cfg.fonts.letter_spacing_tenths_px = tenths;
-            if let Err(err) = store.save(&cfg) {
-                let _ = manager.apply_letter_spacing(previous);
-                return Err(format!("failed to save font config: {err}"));
-            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "applied": true,
-                    "gtk": status,
-                    "note": "GTK text views honour this; GtkLabel and non-GTK apps do not. Restart apps after changing.",
+                    "gtk": update.gtk,
+                    "note": "The managed GTK3 and GTK4 rules target GtkTextView. Reopen apps after changing.",
                 }))
                 .map_err(|e| e.to_string())?
             );
@@ -794,26 +740,17 @@ fn dispatch_fonts(
         }
         FontsCommand::Width { percent } => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let mut cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
-            let manager = ltk_fonts::FontconfigWidthManager::new(fonts_config_home_for(&paths)?);
-            let previous = cfg.fonts.width_percent;
-            let status = manager.apply(percent).map_err(|e| e.to_string())?;
-            let cache_refreshed = ltk_fonts::refresh_fontconfig_cache().is_ok();
-            cfg.fonts.width_percent = percent;
-            if let Err(err) = store.save(&cfg) {
-                let _ = manager.apply(previous);
-                return Err(format!("failed to save font config: {err}"));
-            }
+            let update = FontProfile::new(&paths, &cfg_path)
+                .apply_advanced(None, Some(percent), None)
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "applied": true,
-                    "fontconfig": status,
-                    "cache_refreshed": cache_refreshed,
+                    "fontconfig": update.fontconfig,
+                    "cache_refreshed": update.cache_refreshed,
                     "restart_required": true,
-                    "note": "Fontconfig matrix X scaling verified on GTK3/Pango; restart running apps to apply. Applies to all Fontconfig fonts including monospace.",
+                    "note": "Fontconfig matrix X scaling verified on GTK3 and GTK4/Pango; restart running apps to apply. Applies to all Fontconfig fonts including monospace.",
                 }))
                 .map_err(|e| e.to_string())?
             );
@@ -821,18 +758,15 @@ fn dispatch_fonts(
         }
         FontsCommand::AdvancedStatus => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let cfg = ConfigStore::new(&cfg_path)
-                .load()
-                .map_err(|e| e.to_string())?
-                .config;
-            let home = fonts_config_home_for(&paths)?;
-            let status = ltk_fonts::combined_status(&home).map_err(|e| e.to_string())?;
+            let profile = FontProfile::new(&paths, &cfg_path);
+            let cfg = profile.settings().map_err(|e| e.to_string())?;
+            let status = profile.advanced_status().map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "enabled": cfg.fonts.enabled,
-                    "config_width_percent": cfg.fonts.width_percent,
-                    "config_letter_spacing_tenths_px": cfg.fonts.letter_spacing_tenths_px,
+                    "enabled": cfg.enabled,
+                    "config_width_percent": cfg.width_percent,
+                    "config_letter_spacing_tenths_px": cfg.letter_spacing_tenths_px,
                     "managed": status,
                 }))
                 .map_err(|e| e.to_string())?
@@ -841,21 +775,11 @@ fn dispatch_fonts(
         }
         FontsCommand::ResetAdvanced => {
             let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
-            let store = ConfigStore::new(&cfg_path);
-            let mut cfg = store.load().map_err(|e| e.to_string())?.config;
-            fonts_require_enabled(&cfg)?;
-            let home = fonts_config_home_for(&paths)?;
-            let previous_spacing = cfg.fonts.letter_spacing_tenths_px;
-            let previous_width = cfg.fonts.width_percent;
-            let status = ltk_fonts::reset_advanced(&home).map_err(|e| e.to_string())?;
-            cfg.fonts.letter_spacing_tenths_px = 0;
-            cfg.fonts.width_percent = 100;
-            if let Err(err) = store.save(&cfg) {
-                let _ = ltk_fonts::GtkCssManager::new(home.clone())
-                    .apply_letter_spacing(previous_spacing);
-                let _ = ltk_fonts::FontconfigWidthManager::new(home).apply(previous_width);
-                return Err(format!("failed to save font config: {err}"));
-            }
+            let profile = FontProfile::new(&paths, &cfg_path);
+            profile
+                .apply_advanced(Some(0), Some(100), None)
+                .map_err(|e| e.to_string())?;
+            let status = profile.advanced_status().map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({

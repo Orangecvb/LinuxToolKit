@@ -130,18 +130,18 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--features", action="append", default=[],
+                        help="Cargo feature or comma-separated feature list (repeatable)")
     args = parser.parse_args()
 
+    command = [
+        "cargo", "metadata", "--format-version", "1", "--filter-platform",
+        "x86_64-unknown-linux-gnu", "--offline", "--locked",
+    ]
+    if args.features:
+        command.extend(["--features", ",".join(args.features)])
     meta_raw = subprocess.check_output(
-        [
-            "cargo",
-            "metadata",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            "x86_64-unknown-linux-gnu",
-            "--offline",
-        ],
+        command,
         cwd=args.repo,
         text=True,
     )

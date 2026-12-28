@@ -18,5 +18,27 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
-[lints]
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[features]
+desktop-gui = ["dep:slint", "dep:clap"]
+
+[dependencies.slint]
 workspace = true
+optional = true
+
+[dependencies.clap]
+workspace = true
+optional = true
+
+[[bin]]
+name = "ltk-font-settings"
+path = "src/bin/font_settings.rs"
+required-features = ["desktop-gui"]

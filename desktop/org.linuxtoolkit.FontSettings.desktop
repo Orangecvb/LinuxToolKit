@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxToolKit Font Settings
+Name[zh_CN]=LinuxToolKit 字体设置
+Exec=/usr/bin/ltk-font-settings
+TryExec=/usr/bin/ltk-font-settings
+Icon=preferences-desktop-font
+Terminal=false
+Categories=Settings;DesktopSettings;

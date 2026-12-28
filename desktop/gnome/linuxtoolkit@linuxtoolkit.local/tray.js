@@ -2,6 +2,7 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
@@ -72,6 +73,22 @@ export class TrayLayer {
         this._button.menu.addMenuItem(overflowSection);
         this._manage = new PopupMenu.PopupSubMenuMenuItem('Manage tray icons');
         this._button.menu.addMenuItem(this._manage);
+        const fontSettingsId = 'org.linuxtoolkit.FontSettings.desktop';
+        if (Shell.AppSystem.get_default().lookup_app(fontSettingsId)) {
+            this._button.menu.addAction('字体设置…', () => {
+                if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+                    return;
+                try {
+                    const app = Shell.AppSystem.get_default().lookup_app(fontSettingsId);
+                    if (app)
+                        app.activate();
+                    else
+                        Main.notifyError('LinuxToolKit', '字体设置启动项不可用。');
+                } catch (error) {
+                    Main.notifyError('LinuxToolKit', error.message);
+                }
+            }, 'preferences-desktop-font-symbolic');
+        }
         this._nearby = new PopupMenu.PopupSubMenuMenuItem('Nearby sharing');
         this._nearby.menu.addAction('Off · built-in phone sharing unavailable', null, null).setSensitive(false);
         this._button.menu.addMenuItem(this._nearby);
