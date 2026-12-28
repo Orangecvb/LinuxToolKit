@@ -2,11 +2,11 @@
 //! Unified Slint desktop hub (`ltk-hub`) for LinuxToolKit.
 
 use clap::Parser;
-use ltk_core::{create_backup, AppConfig, AppPaths, ConfigStore};
+use ltk_core::{AppConfig, AppPaths, ConfigStore};
 use ltk_platform::{build_compatibility_report, probe_linux_capabilities, MatrixSupport};
 use ltk_ui::catalog::{
     filter_catalog, is_module_enabled, resolve_allowlisted_binary, set_module_enabled,
-    toolkit_catalog, HubAction, ModuleCategory, ModuleLifecycleTag,
+    toolkit_catalog, ModuleCategory, ModuleLifecycleTag,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -14,12 +14,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+#[path = "hub/backup_ui.rs"]
+mod backup_ui;
 #[path = "hub/clipboard.rs"]
 mod clipboard;
 #[path = "hub/desktop_controls.rs"]
 mod desktop_controls;
 #[path = "hub/fonts.rs"]
 mod fonts;
+#[path = "hub/module_runtime.rs"]
+mod module_runtime;
+#[path = "hub/profile_actions.rs"]
+mod profile_actions;
 #[path = "hub/search.rs"]
 mod search;
 #[path = "hub/search_setup.rs"]
@@ -31,12 +37,12 @@ mod bindings {
     #![allow(missing_docs)]
     slint::slint! {
         #[edition = "1.19"]
-        import { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData } from "hub.slint";
-        export { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData }
+        import { ClipRowData, CompatRowData, HubWindow, ModuleCardData, ModuleRuntimeRowData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData } from "hub.slint";
+        export { ClipRowData, CompatRowData, HubWindow, ModuleCardData, ModuleRuntimeRowData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData }
     }
 }
 use bindings::{
-    ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData,
+    ClipRowData, CompatRowData, HubWindow, ModuleCardData, ModuleRuntimeRowData, RuleRowData, SearchHitData,
     ShortcutRowData, TodoRowData,
 };
 
@@ -52,6 +58,9 @@ impl NativeCommands {
     }
 
     fn run(&self, binary: &'static str, args: &[&str]) -> Result<String, String> {
+        if self.portable.is_some() && !profile_actions::portable_command_allowed(binary, args) {
+            return Err("便携模式：此命令依赖真实桌面会话，未执行。".into());
+        }
         let executable =
             resolve_allowlisted_binary(binary).ok_or_else(|| format!("未找到受信任的 {binary}"))?;
         let mut command = Command::new(executable);
@@ -63,11 +72,8 @@ impl NativeCommands {
                 command.arg("--config").arg(path);
             }
         }
-        let result = command
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| error.to_string())?;
+        command.args(args).stdin(Stdio::null());
+        let result = profile_actions::run_bounded(command)?;
         if result.status.success() {
             String::from_utf8(result.stdout).map_err(|error| error.to_string())
         } else {
@@ -302,62 +308,9 @@ fn probe_diagnostics() -> (String, String, Vec<CompatRowData>) {
 fn check_daemon_status(paths: &AppPaths) -> String {
     let sock = paths.socket_path();
     if !sock.exists() {
-        return "守护进程未运行（按需启动）".to_string();
+        return "当前实例未发现守护进程 socket".to_string();
     }
-    "IPC socket 就绪（守护进程运行中）".to_string()
-}
-
-fn execute_allowlisted_action(
-    action: HubAction,
-    portable: Option<&PathBuf>,
-    config_override: Option<&PathBuf>,
-) -> Result<String, String> {
-    let (bin_name, args) = action.command_spec();
-    let exe = resolve_allowlisted_binary(bin_name)
-        .ok_or_else(|| format!("未找到受信任的 {bin_name} 可执行文件"))?;
-    let mut cmd = Command::new(&exe);
-    if let Some(p) = portable {
-        if matches!(bin_name, "ltk-daemon" | "ltk-font-settings") {
-            cmd.arg("--portable").arg(p);
-        }
-    }
-    if let Some(c) = config_override {
-        if bin_name == "ltk-daemon" {
-            cmd.arg("--config").arg(c);
-        }
-    }
-    cmd.args(args).stdin(Stdio::null());
-    if action.is_gui_launch() {
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("无法启动 {}: {e}", exe.display()))?;
-        return Ok(format!("已启动 {}", bin_name));
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("无法执行 {}: {e}", exe.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = if stdout.trim().is_empty() {
-        stderr.trim().to_string()
-    } else {
-        stdout.trim().to_string()
-    };
-    let capped: String = combined.chars().take(2000).collect();
-    if output.status.success() {
-        Ok(if capped.is_empty() {
-            format!("{} 执行成功", bin_name)
-        } else {
-            capped
-        })
-    } else {
-        Err(if capped.is_empty() {
-            format!("{} 退出码 {:?}", bin_name, output.status.code())
-        } else {
-            capped
-        })
-    }
+    "当前实例 socket 存在；尚未确认响应，请刷新实际运行状态".to_string()
 }
 
 fn main() {
@@ -369,10 +322,14 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    profile_actions::validate_portable_env(cli.portable.as_deref(), std::env::var_os("LTK_PORTABLE_DIR"))?;
     let paths =
         AppPaths::resolve_with_portable(cli.portable.as_deref()).map_err(|e| e.to_string())?;
+    let keys = ["LTK_CONFIG_DIR", "LTK_DATA_DIR", "LTK_CACHE_DIR", "LTK_STATE_DIR", "LTK_RUNTIME_DIR"];
+    profile_actions::validate_profile_dirs(paths.portable, &keys.map(|key| (key, std::env::var_os(key))))?;
+    let portable_root = profile_actions::validated_profile(&paths, cli.config.as_deref())?;
+    let config_path = paths.config_file();
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let config_path = cli.config.clone().unwrap_or_else(|| paths.config_file());
     let store = ConfigStore::new(&config_path);
     let loaded = store.load().map_err(|e| e.to_string())?;
 
@@ -393,7 +350,7 @@ fn run() -> Result<(), String> {
             })
             .collect();
         let payload = serde_json::json!({
-            "portable": cli.portable.is_some(),
+            "portable": paths.portable,
             "session": report.active_session,
             "desktop": report.active_desktop,
             "daemon_status": check_daemon_status(&paths),
@@ -407,7 +364,7 @@ fn run() -> Result<(), String> {
 
     let window = HubWindow::new().map_err(|e| format!("failed to initialize GUI: {e}"))?;
     window.set_active_tab(cli.tab.clamp(0, 8));
-    window.set_portable_mode(cli.portable.is_some());
+    window.set_portable_mode(paths.portable);
     window.set_language_index(lang_to_index(&loaded.config.general.language));
     window.set_theme_index(theme_to_index(&loaded.config.general.theme));
     window.set_log_level_index(log_to_index(&loaded.config.general.log_level));
@@ -430,8 +387,8 @@ fn run() -> Result<(), String> {
     let store_rc = Rc::new(store);
     let paths_rc = Rc::new(paths);
     let commands = NativeCommands {
-        portable: cli.portable.clone(),
-        config: cli.config.clone(),
+        portable: portable_root,
+        config: None,
     };
     desktop_controls::wire(&window, &commands, paths_rc.state_dir.clone());
     fonts::wire(&window, (*paths_rc).clone(), config_path);
@@ -440,6 +397,7 @@ fn run() -> Result<(), String> {
     search_setup::wire(&window, Rc::clone(&store_rc), paths_rc.socket_path(), paths_rc.runtime_dir.clone(), store_rc.path() == paths_rc.config_file(), Rc::clone(&state));
     clipboard::wire(&window, paths_rc.socket_path());
     todo::wire(&window, &commands);
+    module_runtime::wire(&window, paths_rc.socket_path());
     {
         let weak = window.as_weak();
         window.on_tab_changed(move |tab| {
@@ -452,11 +410,17 @@ fn run() -> Result<(), String> {
                 if tab == 7 {
                     win.invoke_auto_refresh();
                 }
+                if tab == 1 {
+                    win.invoke_module_runtime_refresh();
+                }
             }
         });
     }
     if window.get_active_tab() == 7 {
         window.invoke_auto_refresh();
+    }
+    if window.get_active_tab() == 1 {
+        window.invoke_module_runtime_refresh();
     }
 
     // Search & category filter callbacks
@@ -502,7 +466,7 @@ fn run() -> Result<(), String> {
                     win.set_enabled_count(en);
                     win.set_total_count(tot);
                     win.set_status_bar(SharedString::from(format!(
-                        "已保存：{} -> {}",
+                        "已保存启动配置：{} -> {}（实际运行请刷新）",
                         id_str,
                         if enabled { "启用" } else { "停用" }
                     )));
@@ -520,37 +484,8 @@ fn run() -> Result<(), String> {
         });
     }
 
-    // Allowlisted quick launch / module action
-    {
-        let weak = window.as_weak();
-        let portable_arg = cli.portable.clone();
-        let config_arg = cli.config.clone();
-        let run_action = move |id: SharedString| {
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            let Some(entry) = toolkit_catalog().iter().find(|e| e.id == id.as_str()) else {
-                return;
-            };
-            let Some(act) = entry.action else {
-                win.set_status_bar(SharedString::from("此模块暂无独立快捷动作"));
-                return;
-            };
-            match execute_allowlisted_action(act, portable_arg.as_ref(), config_arg.as_ref()) {
-                Ok(msg) => {
-                    win.set_action_output(SharedString::from(msg.as_str()));
-                    win.set_status_bar(SharedString::from(format!("完成：{}", act.label_zh())));
-                }
-                Err(err) => {
-                    win.set_action_output(SharedString::from(err.as_str()));
-                    win.set_status_bar(SharedString::from(format!("执行失败：{}", act.label_zh())));
-                }
-            }
-        };
-        let r2 = run_action.clone();
-        window.on_run_module_action(r2);
-        window.on_quick_launch(run_action);
-    }
+    // One profile for both module cards and home-screen shortcuts.
+    profile_actions::wire(&window, &commands);
 
     // Unified settings save
     {
@@ -579,37 +514,8 @@ fn run() -> Result<(), String> {
         });
     }
 
-    // Backup creation
-    {
-        let weak = window.as_weak();
-        let paths_ref = Rc::clone(&paths_rc);
-        let st = Rc::clone(&state);
-        window.on_create_backup(move || {
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let dest = paths_ref
-                .data_dir
-                .join("backups")
-                .join(format!("linuxtoolkit-backup-{ts_ms}.json"));
-            match create_backup(&paths_ref, &st.borrow(), true, Some(&dest)) {
-                Ok(manifest) => {
-                    win.set_status_bar(SharedString::from(format!(
-                        "备份成功：{} 项 -> {}",
-                        manifest.files.len(),
-                        dest.display()
-                    )));
-                }
-                Err(e) => {
-                    win.set_status_bar(SharedString::from(format!("备份失败：{e}")));
-                }
-            }
-        });
-    }
+    // Profile-scoped backup preview, explicit creation, and integrity verification.
+    backup_ui::wire(&window, (*paths_rc).clone());
 
     // Refresh diagnostics
     {
@@ -624,7 +530,8 @@ fn run() -> Result<(), String> {
             win.set_extension_summary(SharedString::from(ext));
             win.set_daemon_status(SharedString::from(check_daemon_status(&paths_ref)));
             win.set_compat_rows(ModelRc::new(VecModel::from(rows)));
-            win.set_status_bar(SharedString::from("已刷新桌面兼容性与守护状态"));
+            win.set_status_bar(SharedString::from("已刷新桌面兼容性，正在核查本实例守护进程"));
+            win.invoke_module_runtime_refresh();
         });
     }
 

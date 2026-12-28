@@ -15,6 +15,15 @@ export struct ModuleCardData {
     is-maintenance: bool,
 }
 
+export struct ModuleRuntimeRowData {
+    id: string,
+    title: string,
+    state: string,
+    detail: string,
+    can-start: bool,
+    can-stop: bool,
+}
+
 export struct CompatRowData {
     feature: string,
     gnome: string,
@@ -87,6 +96,9 @@ export component HubWindow inherits Window {
     in property <bool> operation-busy;
 
     in property <[ModuleCardData]> modules;
+    in property <[ModuleRuntimeRowData]> module-runtime-rows;
+    in property <string> module-runtime-summary: "未查询守护进程实际运行状态";
+    in property <bool> module-runtime-busy;
     in property <[CompatRowData]> compat-rows;
     in property <[ShortcutRowData]> shortcut-rows;
 
@@ -178,12 +190,19 @@ export component HubWindow inherits Window {
     in-out property <int> language-index: 1;
     in-out property <int> theme-index: 0;
     in-out property <int> log-level-index: 2;
+    in-out property <bool> backup-include-data: false;
+    in-out property <string> backup-verify-name;
+    in property <string> backup-note: "默认只备份本配置的设置；先预览，再明确确认创建。";
+    in property <bool> backup-preview-ready;
+    in property <bool> backup-busy;
 
     // Callbacks
     callback tab-changed(int);
     callback search-changed();
     callback category-changed(int);
     callback toggle-module(string, bool);
+    callback module-runtime-refresh();
+    callback module-runtime-action(string, bool);
     callback run-module-action(string);
     callback quick-launch(string);
 
@@ -223,6 +242,9 @@ export component HubWindow inherits Window {
 
     callback save-settings();
     callback create-backup();
+    callback backup-preview();
+    callback backup-verify();
+    callback backup-invalidate();
     callback refresh-diagnostics();
 
     HorizontalLayout {
@@ -245,7 +267,7 @@ export component HubWindow inherits Window {
                     font-weight: 700;
                 }
                 Text {
-                    text: root.portable-mode ? "便携隔离模式" : "纯 Rust · GPL-3.0";
+                    text: root.portable-mode ? "便携配置模式（非桌面沙箱）" : "纯 Rust · GPL-3.0";
                     color: Palette.foreground;
                     opacity: 0.65;
                     font-size: 11px;
@@ -266,7 +288,7 @@ export component HubWindow inherits Window {
                 Rectangle { vertical-stretch: 1; }
 
                 Text {
-                    text: "已启用 " + root.enabled-count + " / " + root.total-count + " 模块";
+                    text: "启动配置已启用 " + root.enabled-count + " / " + root.total-count + " 模块";
                     color: Palette.foreground;
                     opacity: 0.7;
                     font-size: 11px;
@@ -338,7 +360,7 @@ export component HubWindow inherits Window {
                         Text { text: "命令与状态输出"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
                         ScrollView {
                             Text {
-                                text: root.action-output == "" ? "所有模块共享同一个轻量 Slint 进程，未启用模块零后台占用。" : root.action-output;
+                                text: root.action-output == "" ? "模块启动配置与实际守护进程状态分开显示；请在模块中心刷新运行状态。" : root.action-output;
                                 color: Palette.foreground; font-size: 12px; wrap: word-wrap;
                             }
                         }
@@ -353,6 +375,7 @@ export component HubWindow inherits Window {
                     spacing: 10px;
                     Text { text: "模块中心"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
+                    Button { text: "刷新运行状态"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-refresh(); } }
                     ComboBox {
                         width: 145px;
                         model: ["全部分类", "核心与搜索", "剪贴板与文本", "图像与媒体", "桌面与输入", "字体与外观", "自动化", "设备与互传"];
@@ -370,6 +393,24 @@ export component HubWindow inherits Window {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 8px;
+                        Text { text: "实际运行状态"; color: Palette.foreground; font-size: 14px; font-weight: 600; }
+                        Text { text: root.module-runtime-summary; color: Palette.foreground; opacity: 0.8; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "本实例只允许显式启动核心（不停止），以及启停搜索、剪贴板；不改变下方启动配置。互传及其它模块不会由此自动启动。"; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
+                        for status in root.module-runtime-rows : Rectangle {
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                            VerticalLayout {
+                                padding: 8px; spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: status.title + " (" + status.id + ")"; color: Palette.foreground; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Text { text: status.state; color: Palette.foreground; vertical-alignment: center; }
+                                    if status.can-start: Button { text: "启动"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, true); } }
+                                    if status.can-stop: Button { text: "停止"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, false); } }
+                                }
+                                if status.detail != "": Text { text: status.detail; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
+                            }
+                        }
+                        Text { text: "启动配置（保存后按约定生效，不等于当前正在运行）"; color: Palette.foreground; font-size: 14px; font-weight: 600; }
                         for mod in root.modules : Rectangle {
                             background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
                             VerticalLayout { padding: 10px; spacing: 4px;
@@ -380,7 +421,7 @@ export component HubWindow inherits Window {
                                     Rectangle { horizontal-stretch: 1; }
                                     if mod.toggleable: Switch {
                                         checked: mod.enabled;
-                                        text: mod.enabled ? "已启用" : "已停用";
+                                        text: mod.enabled ? "配置已启用" : "配置已停用";
                                         toggled => { root.toggle-module(mod.id, self.checked); }
                                     }
                                     if !mod.toggleable: Text { text: "常驻核心"; color: Palette.foreground; opacity: 0.7; font-size: 12px; vertical-alignment: center; }
@@ -483,6 +524,7 @@ export component HubWindow inherits Window {
                     Button { text: root.clip-private ? "退出私密" : "私密模式"; enabled: root.clip-private-known && !root.clip-busy; clicked => { root.clip-toggle-private(!root.clip-private); } }
                     Button { text: "刷新"; primary: true; enabled: !root.clip-busy; clicked => { root.clip-refresh(); } }
                 }
+                if root.portable-mode: Text { text: "便携模式隔离历史与配置；你主动复制仍会更改当前系统剪贴板。"; color: Palette.foreground; opacity: 0.72; font-size: 11px; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 8px;
                     LineEdit {
@@ -761,7 +803,6 @@ export component HubWindow inherits Window {
                     Text { text: "统一设置、备份与诊断"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
                     Button { text: "重新探测"; clicked => { root.refresh-diagnostics(); } }
-                    Button { text: "立即备份"; clicked => { root.create-backup(); } }
                     Button { text: "保存设置"; primary: true; clicked => { root.save-settings(); } }
                 }
                 Rectangle {
@@ -777,6 +818,25 @@ export component HubWindow inherits Window {
                             ComboBox { width: 100px; model: ["error", "warn", "info", "debug"]; current-index <=> root.log-level-index; }
                         }
                         Text { text: root.session-summary + "  |  扩展：" + root.extension-summary; color: Palette.foreground; opacity: 0.75; font-size: 11px; wrap: word-wrap; }
+                    }
+                }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Text { text: "备份与完整性校验（不执行恢复）"; color: Palette.foreground; font-size: 14px; font-weight: 600; }
+                        Switch { text: "同时包含本地数据（待办、最多64个工作流、互传历史、命令和书签）"; checked <=> root.backup-include-data; enabled: !root.backup-busy; toggled => { root.backup-invalidate(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "预览备份"; enabled: !root.backup-busy; clicked => { root.backup-preview(); } }
+                            Button { text: "确认创建"; primary: true; enabled: root.backup-preview-ready && !root.backup-busy; clicked => { root.create-backup(); } }
+                            LineEdit { text <=> root.backup-verify-name; enabled: !root.backup-busy; horizontal-stretch: 1; placeholder-text: "当前备份目录中的 .json 文件名"; }
+                            Button { text: "校验备份"; enabled: !root.backup-busy; clicked => { root.backup-verify(); } }
+                        }
+                        ScrollView {
+                            height: 76px;
+                            Text { text: root.backup-note; color: Palette.foreground; font-size: 11px; wrap: word-wrap; }
+                        }
                     }
                 }
                 ScrollView {
