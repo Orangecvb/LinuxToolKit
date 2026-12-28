@@ -32,6 +32,14 @@ const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_RENDERED_LEN: usize = 128 * 1024;
 /// Maximum execution log entries retained per run journal.
 const MAX_JOURNAL_LOGS: usize = 512;
+/// Fixed path to the desktop notification CLI binary (never invoked via a shell).
+const NOTIFY_SEND_BIN: &str = "/usr/bin/notify-send";
+/// Maximum character count allowed for a desktop notification title.
+const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
+/// Maximum character count allowed for a desktop notification body.
+const MAX_NOTIFICATION_BODY_CHARS: usize = 400;
+/// Maximum wall-clock wait time for `/usr/bin/notify-send`.
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Event trigger specification for a workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,12 +621,90 @@ impl ExecutionJournal {
     }
 }
 
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Redacts sensitive values, strips NUL bytes (and title newlines), and truncates
+/// a desktop notification title (max 120 chars) and body (max 400 chars).
+pub fn format_notification_payload(title: &str, body: &str) -> (String, String) {
+    let redacted_title = redact_text(title)
+        .replace('\0', "")
+        .replace(['\r', '\n'], " ");
+    let redacted_body = redact_text(body).replace('\0', "");
+    (
+        truncate_chars(&redacted_title, MAX_NOTIFICATION_TITLE_CHARS),
+        truncate_chars(&redacted_body, MAX_NOTIFICATION_BODY_CHARS),
+    )
+}
+
+/// Sends a desktop notification via `/usr/bin/notify-send` directly without a shell.
+///
+/// Redacts secrets and truncates payloads via [`format_notification_payload`], waits up to
+/// 2 seconds, reaps the child process cleanly, and returns `false` silently when
+/// `/usr/bin/notify-send` is missing, times out, or fails.
+pub fn send_desktop_notification(title: &str, body: &str) -> bool {
+    let (safe_title, safe_body) = format_notification_payload(title, body);
+    let Ok(mut child) = std::process::Command::new(NOTIFY_SEND_BIN)
+        .args(["--app-name=LinuxToolKit", "--", &safe_title, &safe_body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + NOTIFICATION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Runs a workflow from scratch after validating DAG and explicit permissions.
+///
+/// Desktop notifications are disabled by default; call [`run_workflow_with_notifications`]
+/// to opt in to `/usr/bin/notify-send` delivery.
 pub async fn run_workflow(
     workflow: &WorkflowDefinition,
     initial_vars: &BTreeMap<String, String>,
     grant: &PermissionGrant,
     cancel: &CancellationToken,
+) -> Result<ExecutionJournal> {
+    run_workflow_with_notifications(workflow, initial_vars, grant, cancel, false).await
+}
+
+/// Runs a workflow from scratch with opt-in desktop notification delivery via
+/// [`send_desktop_notification`].
+pub async fn run_workflow_with_notifications(
+    workflow: &WorkflowDefinition,
+    initial_vars: &BTreeMap<String, String>,
+    grant: &PermissionGrant,
+    cancel: &CancellationToken,
+    emit_desktop_notifications: bool,
 ) -> Result<ExecutionJournal> {
     let run_id =
         random_hex_id().unwrap_or_else(|_| format!("run-{}", Utc::now().timestamp_millis()));
@@ -638,7 +724,7 @@ pub async fn run_workflow(
         notifications: Vec::new(),
         created_todos: Vec::new(),
     };
-    execute_with_journal(workflow, journal, grant, cancel).await
+    execute_with_journal(workflow, journal, grant, cancel, emit_desktop_notifications).await
 }
 
 /// Resumes a previously failed, cancelled, or timed-out run, skipping nodes
@@ -657,7 +743,7 @@ pub async fn resume_workflow(
     journal.status = RunStatus::Running;
     journal.finished_at = None;
     journal.push_log("resuming workflow execution from saved journal");
-    execute_with_journal(workflow, journal, grant, cancel).await
+    execute_with_journal(workflow, journal, grant, cancel, false).await
 }
 
 async fn execute_with_journal(
@@ -665,6 +751,7 @@ async fn execute_with_journal(
     mut journal: ExecutionJournal,
     grant: &PermissionGrant,
     cancel: &CancellationToken,
+    emit_desktop_notifications: bool,
 ) -> Result<ExecutionJournal> {
     let order = workflow.validate()?;
     let preview = workflow.preview_permissions(grant);
@@ -763,7 +850,15 @@ async fn execute_with_journal(
             }
             let step_res = tokio::time::timeout(
                 remaining,
-                exec_node_action(node, &mut journal, grant, &excluded_dirs, cancel, remaining),
+                exec_node_action(
+                    node,
+                    &mut journal,
+                    grant,
+                    &excluded_dirs,
+                    cancel,
+                    remaining,
+                    emit_desktop_notifications,
+                ),
             )
             .await;
 
@@ -901,6 +996,7 @@ async fn exec_node_action(
     excluded_dirs: &[String],
     cancel: &CancellationToken,
     remaining: Duration,
+    emit_desktop_notifications: bool,
 ) -> Result<String> {
     match &node.action {
         ActionKind::Log { message } => {
@@ -940,6 +1036,14 @@ async fn exec_node_action(
         ActionKind::Notify { title, body } => {
             let t = redact_text(&render_template(title, &journal.variables)?);
             let b = redact_text(&render_template(body, &journal.variables)?);
+            if emit_desktop_notifications {
+                let t_send = t.clone();
+                let b_send = b.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    send_desktop_notification(&t_send, &b_send)
+                })
+                .await;
+            }
             journal.notifications.push(LocalNotification {
                 title: t.clone(),
                 body: b,
@@ -1197,4 +1301,34 @@ fn extract_url_host(url: &str) -> Option<String> {
         host_port.split(':').next()?
     };
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_notification_payload_redacts_and_truncates() {
+        let long_title = format!("Alert\nwith\rlinebreaks\0 {}", "界".repeat(140));
+        let long_body = format!(
+            "token=ghp_abcdefghijklmnopqrstuvwxyz123456\0 password=supersecret {}",
+            "a".repeat(450)
+        );
+        let (title, body) = format_notification_payload(&long_title, &long_body);
+        assert!(!title.contains('\n'));
+        assert!(!title.contains('\r'));
+        assert!(!title.contains('\0'));
+        assert!(!body.contains('\0'));
+        assert!(!body.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!body.contains("supersecret"));
+        assert!(body.contains("[REDACTED]"));
+        assert_eq!(title.chars().count(), MAX_NOTIFICATION_TITLE_CHARS);
+        assert_eq!(body.chars().count(), MAX_NOTIFICATION_BODY_CHARS);
+        assert!(title.ends_with('…'));
+        assert!(body.ends_with('…'));
+
+        let (short_t, short_b) = format_notification_payload("Done", "All tasks succeeded");
+        assert_eq!(short_t, "Done");
+        assert_eq!(short_b, "All tasks succeeded");
+    }
 }

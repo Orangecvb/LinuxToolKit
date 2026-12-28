@@ -19,6 +19,9 @@ pub const MAX_BACKUP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum total size of a serialized backup bundle (16 MiB).
 pub const MAX_BACKUP_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Maximum number of workflow JSON files collected into a backup archive.
+const MAX_BACKUP_WORKFLOW_FILES: usize = 64;
+
 /// Logical root category for a backed-up relative path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +30,8 @@ pub enum BackupRoot {
     Config,
     /// `$XDG_DATA_HOME/linuxtoolkit`
     Data,
+    /// `$XDG_STATE_HOME/linuxtoolkit`
+    State,
 }
 
 /// Single file entry embedded in a backup archive with SHA-256 verification.
@@ -113,14 +118,37 @@ pub struct DataRemovalPlan {
     pub estimated_bytes: u64,
 }
 
+fn is_safe_workflow_rel(rel: &str) -> bool {
+    const PREFIX: &str = "automation/workflows/";
+    if rel.len() > 128 {
+        return false;
+    }
+    let Some(name) = rel.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    !stem.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name.chars().all(|c| !c.is_control())
+}
+
 fn is_allowed_backup_entry(root: BackupRoot, rel: &str) -> bool {
-    matches!(
-        (root, rel),
+    match (root, rel) {
         (BackupRoot::Config, "config.toml")
-            | (BackupRoot::Config, "desktop.json")
-            | (BackupRoot::Data, "automation/todos.json")
-            | (BackupRoot::Data, "nearby/history.json")
-    )
+        | (BackupRoot::Config, "desktop.json")
+        | (BackupRoot::Data, "automation/todos.json")
+        | (BackupRoot::Data, "nearby/history.json")
+        | (BackupRoot::State, "commands.json")
+        | (BackupRoot::State, "bookmarks.json") => true,
+        (BackupRoot::Data, rel) => is_safe_workflow_rel(rel),
+        _ => false,
+    }
 }
 
 fn ensure_no_symlink_ancestors(path: &Path) -> Result<()> {
@@ -226,6 +254,7 @@ fn compute_manifest_digest(files: &[BackupFileEntry]) -> String {
         let root_label = match entry.root {
             BackupRoot::Config => "config",
             BackupRoot::Data => "data",
+            BackupRoot::State => "state",
         };
         material.push_str(root_label);
         material.push(':');
@@ -265,6 +294,64 @@ fn collect_entry(
         sha256,
         content,
     });
+    Ok(())
+}
+
+fn collect_workflow_entries(
+    data_dir: &Path,
+    out: &mut Vec<BackupFileEntry>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let rel_dir = Path::new("automation/workflows");
+    ensure_no_symlink_under(data_dir, rel_dir)?;
+    let workflows_dir = data_dir.join(rel_dir);
+    let meta = match fs::symlink_metadata(&workflows_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: workflows_dir,
+                source,
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing symlink directory: {}",
+            workflows_dir.display()
+        )));
+    }
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&workflows_dir).map_err(|source| CoreError::Io {
+        path: workflows_dir.clone(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: workflows_dir.clone(),
+            source,
+        })?;
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let rel = format!("automation/workflows/{file_name}");
+        if !is_safe_workflow_rel(&rel) {
+            continue;
+        }
+        let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !entry_meta.file_type().is_file() {
+            continue;
+        }
+        names.push(rel);
+    }
+    names.sort();
+    for rel in names.into_iter().take(MAX_BACKUP_WORKFLOW_FILES) {
+        collect_entry(data_dir, BackupRoot::Data, &rel, out, total_bytes)?;
+    }
     Ok(())
 }
 
@@ -308,6 +395,21 @@ pub fn create_backup(
             &mut files,
             &mut total_bytes,
         )?;
+        collect_entry(
+            &paths.state_dir,
+            BackupRoot::State,
+            "commands.json",
+            &mut files,
+            &mut total_bytes,
+        )?;
+        collect_entry(
+            &paths.state_dir,
+            BackupRoot::State,
+            "bookmarks.json",
+            &mut files,
+            &mut total_bytes,
+        )?;
+        collect_workflow_entries(&paths.data_dir, &mut files, &mut total_bytes)?;
     }
 
     files.sort_by(|a, b| (a.root, &a.rel_path).cmp(&(b.root, &b.rel_path)));
@@ -413,6 +515,7 @@ pub fn restore_backup(
         let base = match entry.root {
             BackupRoot::Config => &paths.config_dir,
             BackupRoot::Data => &paths.data_dir,
+            BackupRoot::State => &paths.state_dir,
         };
         let rel = validate_rel_path(&entry.rel_path)?;
         ensure_no_symlink_under(base, &rel)?;
@@ -761,6 +864,107 @@ mod tests {
         assert!(!outside.join("todos.json").exists());
         let _ = fs::remove_dir_all(&outside);
 
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&dst_root);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_restore_state_and_safe_workflows_only() -> Result<()> {
+        let src_root = temp_root("wf-src");
+        let dst_root = temp_root("wf-dst");
+        let src = AppPaths::from_root(&src_root);
+        let dst = AppPaths::from_root(&dst_root);
+        src.ensure_dirs()?;
+        dst.ensure_dirs()?;
+
+        write_atomic_private_file(&src.state_dir.join("commands.json"), b"{\"commands\":{}}")?;
+        write_atomic_private_file(&src.state_dir.join("bookmarks.json"), b"{\"bookmarks\":{}}")?;
+        let wf_dir = src.data_dir.join("automation/workflows");
+        write_atomic_private_file(&wf_dir.join("demo.json"), b"{\"id\":\"demo\"}")?;
+        write_atomic_private_file(&wf_dir.join(".hidden.json"), b"{}")?;
+        write_atomic_private_file(&wf_dir.join("sub/nested.json"), b"{}")?;
+        let secret = src_root.join("secret.json");
+        write_atomic_private_file(&secret, b"{\"secret\":true}")?;
+        assert!(std::os::unix::fs::symlink(&secret, wf_dir.join("linked.json")).is_ok());
+
+        let bundle = src_root.join("bundle.json");
+        let manifest = create_backup(&src, &AppConfig::default(), true, Some(&bundle))?;
+        let keys: Vec<(BackupRoot, &str)> = manifest
+            .files
+            .iter()
+            .map(|e| (e.root, e.rel_path.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (BackupRoot::Data, "automation/workflows/demo.json"),
+                (BackupRoot::State, "bookmarks.json"),
+                (BackupRoot::State, "commands.json"),
+            ]
+        );
+
+        let report = restore_backup(&dst, &bundle, RestoreConflictPolicy::Overwrite)?;
+        assert_eq!(report.restored.len(), 3);
+        assert_eq!(
+            fs::read_to_string(dst.state_dir.join("commands.json"))
+                .ok()
+                .as_deref(),
+            Some("{\"commands\":{}}")
+        );
+        assert_eq!(
+            fs::read_to_string(dst.state_dir.join("bookmarks.json"))
+                .ok()
+                .as_deref(),
+            Some("{\"bookmarks\":{}}")
+        );
+        assert_eq!(
+            fs::read_to_string(dst.data_dir.join("automation/workflows/demo.json"))
+                .ok()
+                .as_deref(),
+            Some("{\"id\":\"demo\"}")
+        );
+
+        for (bad_root, bad_rel) in [
+            (BackupRoot::Data, "automation/workflows/../secret.json"),
+            (BackupRoot::Data, "automation/workflows/sub/a.json"),
+            (BackupRoot::Data, "automation/workflows/.hidden.json"),
+            (BackupRoot::Data, "automation/workflows/.json"),
+            (BackupRoot::State, "automation/runs/run.json"),
+        ] {
+            let bad_entry = BackupFileEntry {
+                root: bad_root,
+                rel_path: bad_rel.into(),
+                sha256: sha256_hex(b"{}"),
+                content: "{}".into(),
+            };
+            let crafted = BackupManifest {
+                format_version: BACKUP_FORMAT_VERSION,
+                config_schema_version: 3,
+                created_at: Utc::now().to_rfc3339(),
+                app_version: "0.1.0".into(),
+                manifest_sha256: compute_manifest_digest(std::slice::from_ref(&bad_entry)),
+                files: vec![bad_entry],
+            };
+            let bytes = serde_json::to_vec(&crafted).unwrap_or_default();
+            assert!(
+                verify_backup_bytes(&bytes).is_err(),
+                "expected reject for {bad_rel}"
+            );
+        }
+
+        // Verify 64-file cap for collected workflow definitions.
+        let cap_root = temp_root("wf-cap");
+        let cap = AppPaths::from_root(&cap_root);
+        cap.ensure_dirs()?;
+        let cap_wf = cap.data_dir.join("automation/workflows");
+        for i in 0..70 {
+            write_atomic_private_file(&cap_wf.join(format!("wf-{i:03}.json")), b"{}")?;
+        }
+        let cap_manifest = create_backup(&cap, &AppConfig::default(), true, None)?;
+        assert_eq!(cap_manifest.files.len(), MAX_BACKUP_WORKFLOW_FILES);
+
+        let _ = fs::remove_dir_all(&cap_root);
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&dst_root);
         Ok(())

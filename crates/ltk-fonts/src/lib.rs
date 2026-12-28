@@ -23,13 +23,14 @@ pub mod profile;
 
 pub use advanced::{
     combined_status, detect_external_matrix_rules, effective_width_percent,
-    inspect_external_matrix_rules, list_takeovers, normalize_width_families,
-    refresh_fontconfig_cache, reset_advanced, restore_external_width_rule,
-    takeover_external_width_rule, xdg_config_home, AdvancedStatus, ExternalMatrixRule,
-    ExternalRuleKind, FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus,
-    RestoreTakeoverResult, TakeoverManifest, TakeoverResult, WidthStatus, FONTCONFIG_WIDTH_FILE,
-    GTK_BLOCK_END, GTK_BLOCK_START, MAX_LETTER_SPACING_TENTHS, MAX_WIDTH_FAMILIES,
-    MAX_WIDTH_FAMILY_CHARS, MIN_WIDTH_PERCENT, TAKEOVER_BACKUP_DIR,
+    inspect_external_matrix_rules, inspect_external_matrix_rules_report, list_takeovers,
+    normalize_width_families, refresh_fontconfig_cache, reset_advanced,
+    restore_external_width_rule, takeover_external_width_rule, xdg_config_home, AdvancedStatus,
+    ExternalMatrixRule, ExternalMatrixScan, ExternalRuleKind, FontconfigWidthManager,
+    FontsWidthScope, GtkCssManager, GtkCssStatus, RestoreTakeoverResult, TakeoverManifest,
+    TakeoverResult, WidthStatus, FONTCONFIG_WIDTH_FILE, GTK_BLOCK_END, GTK_BLOCK_START,
+    MAX_LETTER_SPACING_TENTHS, MAX_WIDTH_FAMILIES, MAX_WIDTH_FAMILY_CHARS, MIN_WIDTH_PERCENT,
+    TAKEOVER_BACKUP_DIR,
 };
 pub use capabilities::{
     gsettings_keys_complete, probe_capabilities, BackendSupport, FontCapabilities,
@@ -37,9 +38,10 @@ pub use capabilities::{
 pub use catalog::{weight_name, FontCatalog, FontFace, FontFamily, MAX_CATALOG_FACES};
 pub use error::{FontError, Result};
 pub use gnome::{
-    apply_settings, apply_settings_with, parse_font_description, read_settings, read_settings_with,
+    apply_for_profile, apply_for_profile_with_undo, apply_settings, apply_settings_with,
+    parse_font_description, read_settings, read_settings_with, restore_for_profile,
     selection_to_description, validate_selection, FontSelection, FontSpec, GnomeFontSettings,
-    GnomeSettingsBackend, GnomeSettingsPatch, SystemGsettings,
+    GnomeFontUndo, GnomeSettingsBackend, GnomeSettingsPatch, SystemGsettings,
 };
 pub use import::{
     FontStore, ImportManifest, ImportResult, ImportedFont, FONT_EXTENSIONS, MAX_FONT_IMPORT_BYTES,

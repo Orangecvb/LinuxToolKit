@@ -411,27 +411,10 @@ fn settings_worker(
                 Response::LocalWrite(result)
             }
             Request::TakeoverExternal { file, sha256 } => {
-                let config_home = if paths.portable {
-                    Ok(paths.data_dir.join("font-xdg-config"))
-                } else {
-                    ltk_fonts::xdg_config_home()
-                };
                 let result = (|| -> Result<String, String> {
-                    if !profile.settings().map_err(message)?.enabled {
-                        return Err(ltk_fonts::FontError::Disabled.to_string());
-                    }
-                    let home = config_home.map_err(message)?;
-                    let taken =
-                        ltk_fonts::takeover_external_width_rule(&home, &file, Some(&sha256))
-                            .map_err(message)?;
-                    let mut full = store.load().map_err(message)?.config;
-                    full.fonts.width_percent = taken.status.width_percent;
-                    full.fonts.width_scope = taken.status.scope;
-                    full.fonts.width_families = taken.status.families.clone();
-                    if let Err(err) = store.save(&full) {
-                        let _ = ltk_fonts::restore_external_width_rule(&home, &file);
-                        return Err(format!("保存配置失败（已恢复原规则）：{err}"));
-                    }
+                    let taken = profile
+                        .takeover_external_width(&file, &sha256, true)
+                        .map_err(message)?;
                     let cache_note = if !paths.portable {
                         match ltk_fonts::refresh_fontconfig_cache() {
                             Ok(()) => "",
@@ -463,20 +446,8 @@ fn settings_worker(
                 Response::LocalWrite(result)
             }
             Request::RestoreExternal { file } => {
-                let config_home = if paths.portable {
-                    Ok(paths.data_dir.join("font-xdg-config"))
-                } else {
-                    ltk_fonts::xdg_config_home()
-                };
                 let result = (|| -> Result<String, String> {
-                    let home = config_home.map_err(message)?;
-                    let restored =
-                        ltk_fonts::restore_external_width_rule(&home, &file).map_err(message)?;
-                    let mut full = store.load().map_err(message)?.config;
-                    full.fonts.width_percent = restored.status.width_percent;
-                    full.fonts.width_scope = restored.status.scope;
-                    full.fonts.width_families = restored.status.families.clone();
-                    store.save(&full).map_err(message)?;
+                    let restored = profile.restore_external_width(&file).map_err(message)?;
                     let cache_note = if !paths.portable {
                         match ltk_fonts::refresh_fontconfig_cache() {
                             Ok(()) => "",

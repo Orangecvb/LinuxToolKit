@@ -925,13 +925,20 @@ pub(crate) async fn dispatch(
             } else if swipe_direction.is_some() {
                 return Err("--swipe-direction requires --swipe-fingers".into());
             } else if let Some(accelerator) = shortcut {
+                if accelerator.eq_ignore_ascii_case("<Super><Shift>F12") {
+                    return Err("cannot override emergency stop shortcut <Super><Shift>F12".into());
+                }
                 Trigger::Shortcut { accelerator }
             } else if let Some(btn) = button {
                 Trigger::Button { button: btn }
             } else {
                 return Err("missing trigger".into());
             };
-            let mut updated = settings;
+            paths.ensure_dirs().map_err(|e| e.to_string())?;
+            let _cfg_lock =
+                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
+                    .map_err(|e| e.to_string())?;
+            let mut updated = load(&config)?;
             updated.rules.push(Rule {
                 trigger,
                 application,
@@ -946,7 +953,11 @@ pub(crate) async fn dispatch(
             );
         }
         Command::RemoveRule { index } => {
-            let mut updated = settings;
+            paths.ensure_dirs().map_err(|e| e.to_string())?;
+            let _cfg_lock =
+                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
+                    .map_err(|e| e.to_string())?;
+            let mut updated = load(&config)?;
             if index >= updated.rules.len() {
                 return Err(format!(
                     "rule index {index} out of range ({} rules)",
@@ -970,7 +981,11 @@ pub(crate) async fn dispatch(
             if icon_size.is_none() && spacing.is_none() && columns.is_none() {
                 return Err("specify at least one of --icon-size, --spacing, --columns".into());
             }
-            let mut updated = settings;
+            paths.ensure_dirs().map_err(|e| e.to_string())?;
+            let _cfg_lock =
+                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
+                    .map_err(|e| e.to_string())?;
+            let mut updated = load(&config)?;
             if let Some(sz) = icon_size {
                 updated.icon_size = sz;
             }

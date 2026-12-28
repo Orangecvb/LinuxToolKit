@@ -599,7 +599,7 @@ impl ClipboardService {
     }
 
     /// Immediately evicts expired sensitive items regardless of `cleanup_interval_secs`.
-    fn expire_sensitive_now(&self) -> Result<()> {
+    pub(crate) fn expire_sensitive_now(&self) -> Result<()> {
         if self.policy.sensitive_ttl_secs == 0 {
             return Ok(());
         }
@@ -618,6 +618,20 @@ impl ClipboardService {
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// Returns seconds until the next stored sensitive item expires (`Some(0)` if already
+    /// expired), or `None` when no sensitive items exist or sensitive TTL is disabled.
+    pub fn next_sensitive_expiry_secs(&self) -> Option<u64> {
+        let guard = self.inner.read().ok()?;
+        guard
+            .history
+            .next_sensitive_expiry_secs(&self.policy, unix_now_secs())
+    }
+
+    /// Returns `true` when capture is suppressed due to pause or private mode.
+    pub(crate) fn is_capture_suppressed(&self) -> bool {
+        self.privacy.is_paused() || self.privacy.is_private_mode()
     }
 
     /// Executes an RPC request and returns a structured RPC response.
@@ -1103,6 +1117,10 @@ impl ClipboardService {
                         "private mode hides clipboard history".to_string(),
                     ));
                 }
+                // `expire_sensitive_now()` has already purged expired sensitive entries
+                // from memory (and persisted the purge) at the start of `handle_request`,
+                // so expired sensitive items can never leak into exported JSON even when
+                // `include_sensitive` is true.
                 let (items, snippets) = {
                     let guard = self
                         .inner
@@ -1349,5 +1367,102 @@ fn error_code(err: &ClipboardError) -> &'static str {
         ClipboardError::Core(_) => "core_error",
         ClipboardError::Ipc(_) => "ipc_error",
         ClipboardError::LockPoisoned(_) => "lock_poisoned",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BackendKind;
+    use ltk_platform::SessionKind;
+
+    fn manual_backend() -> SelectedClipboardBackend {
+        SelectedClipboardBackend::from_probe(ClipboardBackendProbe {
+            backend_kind: BackendKind::ManualOnly,
+            backend_name: "manual-only".to_string(),
+            session_kind: SessionKind::Unknown,
+            desktop: None,
+            has_wlr_data_control: false,
+            has_ext_data_control: false,
+            has_wl_clipboard_tools: false,
+            has_xclip: false,
+            has_xsel: false,
+            has_portal_clipboard: false,
+            can_monitor: false,
+            can_direct_io: false,
+            warning: None,
+        })
+    }
+
+    #[test]
+    fn export_omits_expired_sensitive_items() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create tempdir");
+        };
+        let policy = ClipboardPolicy {
+            store_sensitive: true,
+            sensitive_ttl_secs: 300,
+            encrypted_at_rest: false,
+            cleanup_interval_secs: 0,
+            ..ClipboardPolicy::default()
+        };
+        let Ok(svc) =
+            ClipboardService::open_with_backend(tmp.path(), policy.clone(), manual_backend())
+        else {
+            panic!("failed to open ClipboardService");
+        };
+
+        let now = unix_now_secs();
+        {
+            let Ok(mut guard) = svc.inner.write() else {
+                panic!("inner lock poisoned");
+            };
+            // Insert the fresh non-sensitive item first, then the already-expired sensitive
+            // item so `record()`'s internal `enforce_limits` runs at `now - 400` and keeps
+            // both items in memory until `handle_request(Export)` triggers `expire_sensitive_now()`.
+            assert!(guard
+                .history
+                .record(
+                    ClipboardPayload::Text {
+                        text: "safe exported text".to_string(),
+                        mime: "text/plain".to_string(),
+                    },
+                    None,
+                    false,
+                    &policy,
+                    now,
+                )
+                .is_ok());
+            assert!(guard
+                .history
+                .record(
+                    ClipboardPayload::Text {
+                        text: "password=expired_secret_token_9999".to_string(),
+                        mime: "text/plain".to_string(),
+                    },
+                    None,
+                    true,
+                    &policy,
+                    now.saturating_sub(400),
+                )
+                .is_ok());
+        }
+
+        assert_eq!(svc.next_sensitive_expiry_secs(), Some(0));
+
+        let export_path = tmp.path().join("export.json");
+        let resp = svc.handle_request(ClipboardRpcRequest::Export {
+            output_path: export_path.clone(),
+            include_sensitive: true,
+            include_deleted: true,
+        });
+        assert!(matches!(resp, ClipboardRpcResponse::Count { count: 1, .. }));
+        assert_eq!(svc.next_sensitive_expiry_secs(), None);
+
+        let Ok(raw) = std::fs::read_to_string(&export_path) else {
+            panic!("failed to read exported JSON");
+        };
+        assert!(raw.contains("safe exported text"));
+        assert!(!raw.contains("expired_secret_token_9999"));
     }
 }

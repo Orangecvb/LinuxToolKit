@@ -21,7 +21,8 @@ pub use todo::{
     TodoDocument, TodoDraft, TodoItem, TodoQuery, TodoStatus, TodoStore, TODO_SCHEMA_VERSION,
 };
 pub use workflow::{
-    render_template, resume_workflow, run_workflow, ActionKind, ActionNode, ConditionOp,
-    ExecutionJournal, LocalNotification, NodeRunRecord, RetryPolicy, RunStatus, RunWhen,
-    TriggerSpec, WorkflowDefinition, WORKFLOW_SCHEMA_VERSION,
+    format_notification_payload, render_template, resume_workflow, run_workflow,
+    run_workflow_with_notifications, send_desktop_notification, ActionKind, ActionNode,
+    ConditionOp, ExecutionJournal, LocalNotification, NodeRunRecord, RetryPolicy, RunStatus,
+    RunWhen, TriggerSpec, WorkflowDefinition, WORKFLOW_SCHEMA_VERSION,
 };

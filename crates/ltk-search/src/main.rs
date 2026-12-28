@@ -1,7 +1,7 @@
 //! CLI, XDG launcher, live Tantivy/inotify search, daemon IPC client, and local stdio MCP entry point.
 
 use clap::{Parser, Subcommand};
-use ltk_core::{AppPaths, PrivacyConfig, RedactingMakeWriter};
+use ltk_core::{AppPaths, ConfigStore, PrivacyConfig, RedactingMakeWriter};
 use ltk_ipc::{send_request, Command as IpcCommand, Response as IpcResponse};
 use ltk_search::{
     execute_query_with_fulltext, launch_desktop_entry, open_bookmark, preview_file,
@@ -194,9 +194,30 @@ async fn main() {
     }
 }
 
+fn load_privacy_config() -> Result<PrivacyConfig, String> {
+    let Ok(paths) = AppPaths::resolve() else {
+        tracing::warn!("unable to resolve AppPaths; falling back to default privacy exclusions");
+        return Ok(PrivacyConfig::default());
+    };
+    let config_path = paths.config_file();
+    let report = ConfigStore::new(&config_path).load().map_err(|e| {
+        format!(
+            "failed to load privacy config from {}: {e}",
+            config_path.display()
+        )
+    })?;
+    Ok(report.config.privacy)
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     let daemon_sock = resolve_daemon_socket(&cli);
-    let policy = SearchPolicy::from_roots(cli.roots.clone(), &PrivacyConfig::default());
+    let privacy = match cli.command {
+        Cmd::Index | Cmd::Query { .. } | Cmd::Preview { .. } | Cmd::McpStdio { .. } => {
+            load_privacy_config()?
+        }
+        _ => PrivacyConfig::default(),
+    };
+    let policy = SearchPolicy::from_roots(cli.roots.clone(), &privacy);
 
     match cli.command {
         Cmd::Index => {

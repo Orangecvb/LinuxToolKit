@@ -4,13 +4,15 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use ltk_clipboard::{
-    probe_clipboard_backend, ClipboardKind, ClipboardPolicy, ClipboardRpcRequest,
+    probe_clipboard_backend, watcher, ClipboardKind, ClipboardPolicy, ClipboardRpcRequest,
     ClipboardRpcResponse, ClipboardService, ExpansionContext, HistoryQuery, Snippet, TriggerKind,
 };
 use ltk_core::{AppPaths, ConfigStore, RedactingMakeWriter};
 use ltk_ipc::{send_request, Command as IpcCommand, Response};
 use ltk_platform::{probe_linux_capabilities, CapabilityState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[cfg(feature = "desktop-gui")]
 mod client;
@@ -59,6 +61,18 @@ struct Cli {
 enum Cmd {
     /// Probes live Wayland/X11/Portal clipboard capabilities.
     Probe,
+    /// Runs the event-driven passive Wayland clipboard watcher (`wl-paste --watch`).
+    Watch {
+        /// Minimum interval between consecutive capture triggers, in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        min_interval_ms: u64,
+        /// Maximum captures permitted per 60-second window.
+        #[arg(long, default_value_t = 60)]
+        max_events_per_minute: u32,
+        /// Optional source application identifier attached to captured items.
+        #[arg(long)]
+        source_app: Option<String>,
+    },
     /// Prints clipboard health, encryption, backend, and warning telemetry.
     Health,
     /// Prints configured shortcuts and live global-shortcut capability.
@@ -310,6 +324,22 @@ async fn run(cli: Cli) -> Result<(), String> {
         println!("{text}");
         return Ok(());
     }
+    if let Cmd::Watch {
+        min_interval_ms,
+        max_events_per_minute,
+        source_app,
+    } = cli.command
+    {
+        return run_watch(
+            cli.state_dir,
+            watcher::WatcherConfig {
+                min_interval_ms,
+                max_events_per_minute,
+                source_app,
+            },
+        )
+        .await;
+    }
     if matches!(cli.command, Cmd::Shortcuts) {
         return print_shortcuts();
     }
@@ -443,6 +473,27 @@ fn print_shortcuts() -> Result<(), String> {
     Ok(())
 }
 
+async fn run_watch(
+    state_dir: Option<PathBuf>,
+    config: watcher::WatcherConfig,
+) -> Result<(), String> {
+    let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+    let state_dir = state_dir.unwrap_or_else(|| paths.state_dir.join("clipboard"));
+    let policy = load_policy(&paths)?;
+    let svc = Arc::new(ClipboardService::open(&state_dir, policy).map_err(|e| e.to_string())?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_sig = Arc::clone(&stop);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stop_sig.store(true, Ordering::Release);
+        }
+    });
+    tokio::task::spawn_blocking(move || watcher::run_wl_paste_watch(svc, config, stop))
+        .await
+        .map_err(|e| format!("watcher task join failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
 async fn run_panel(launch: PanelLaunch) -> Result<(), String> {
     #[cfg(feature = "desktop-gui")]
     {
@@ -465,6 +516,7 @@ async fn run_panel(launch: PanelLaunch) -> Result<(), String> {
 fn build_rpc_request(cmd: Cmd, max_item_bytes: usize) -> Result<ClipboardRpcRequest, String> {
     Ok(match cmd {
         Cmd::Probe => ClipboardRpcRequest::Probe,
+        Cmd::Watch { .. } => return Err("watch is handled directly".to_string()),
         Cmd::Health => ClipboardRpcRequest::Health,
         Cmd::Shortcuts => return Err("shortcuts is handled directly".to_string()),
         Cmd::Panel { .. } => return Err("panel is handled directly".to_string()),

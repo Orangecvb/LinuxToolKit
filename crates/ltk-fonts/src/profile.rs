@@ -1,9 +1,11 @@
 //! Profile-scoped font operations shared by the CLI and graphical settings.
 use crate::import::RemoveResult;
 use crate::{
-    combined_status, refresh_fontconfig_cache, xdg_config_home, AdvancedStatus, FontError,
-    FontStore, FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus, ImportResult,
-    ImportedFont, Result, WidthStatus, MAX_LETTER_SPACING_TENTHS, MIN_WIDTH_PERCENT,
+    combined_status, refresh_fontconfig_cache, restore_external_width_rule,
+    takeover_external_width_rule, xdg_config_home, AdvancedStatus, FontError, FontStore,
+    FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus, ImportResult,
+    ImportedFont, RestoreTakeoverResult, Result, TakeoverResult, WidthStatus,
+    MAX_LETTER_SPACING_TENTHS, MIN_WIDTH_PERCENT,
 };
 use ltk_core::{config::FontsConfig, AppPaths, ConfigStore, SingleInstanceLock};
 use std::path::{Path, PathBuf};
@@ -96,9 +98,84 @@ impl<'a> FontProfile<'a> {
         }
     }
 
+    fn acquire_advanced_lock(&self) -> Result<SingleInstanceLock> {
+        SingleInstanceLock::acquire(self.paths.runtime_dir.join("font-advanced.lock")).map_err(
+            |error| match error {
+                ltk_core::CoreError::AlreadyRunning { .. } => FontError::Conflict(
+                    "another advanced font configuration change is already in progress".into(),
+                ),
+                other => FontError::Io(other.to_string()),
+            },
+        )
+    }
+
     /// Reads the current managed settings and detects foreign or damaged files.
     pub fn advanced_status(&self) -> Result<AdvancedStatus> {
         combined_status(&self.config_home()?)
+    }
+
+    /// Transactionally takes over a simple external Fontconfig width rule under `font-advanced.lock`.
+    ///
+    /// Requires explicit user confirmation (`confirmed == true`), checks that the font module is
+    /// enabled, verifies `expected_sha256`, persists the migrated state into `config.toml`, and
+    /// restores the original rule if saving `config.toml` fails.
+    pub fn takeover_external_width(
+        &self,
+        filename: &str,
+        expected_sha256: &str,
+        confirmed: bool,
+    ) -> Result<TakeoverResult> {
+        if !confirmed {
+            return Err(FontError::Invalid(
+                "explicit confirmation is required to take over an external width rule".into(),
+            ));
+        }
+        let _lock = self.acquire_advanced_lock()?;
+        let mut config = self.config.load().map_err(io_error)?.config;
+        if !config.fonts.enabled {
+            return Err(FontError::Disabled);
+        }
+        let home = self.config_home()?;
+        let taken = takeover_external_width_rule(&home, filename, Some(expected_sha256))?;
+        config.fonts.width_percent = taken.status.width_percent;
+        config.fonts.width_scope = taken.status.scope;
+        config.fonts.width_families = taken.status.families.clone();
+        if let Err(err) = self.config.save(&config) {
+            return match restore_external_width_rule(&home, filename) {
+                Ok(_) => Err(io_error(err)),
+                Err(rb_err) => Err(FontError::Conflict(format!("{err}; rollback: {rb_err}"))),
+            };
+        }
+        Ok(taken)
+    }
+
+    /// Restores a previously taken-over external Fontconfig width rule under `font-advanced.lock`
+    /// and synchronizes `config.toml` with the resulting managed width state.
+    pub fn restore_external_width(&self, filename: &str) -> Result<RestoreTakeoverResult> {
+        let _lock = self.acquire_advanced_lock()?;
+        let mut config = self.config.load().map_err(io_error)?.config;
+        let home = self.config_home()?;
+        let restored = restore_external_width_rule(&home, filename)?;
+        config.fonts.width_percent = restored.status.width_percent;
+        config.fonts.width_scope = restored.status.scope;
+        config.fonts.width_families = restored.status.families.clone();
+        self.config.save(&config).map_err(io_error)?;
+        Ok(restored)
+    }
+
+    /// Resets both managed advanced font mechanisms under `font-advanced.lock` and clears the
+    /// recorded advanced fields in `config.toml`.
+    pub fn reset_advanced(&self) -> Result<AdvancedStatus> {
+        let _lock = self.acquire_advanced_lock()?;
+        let mut config = self.config.load().map_err(io_error)?.config;
+        let home = self.config_home()?;
+        let status = crate::advanced::reset_advanced(&home)?;
+        config.fonts.letter_spacing_tenths_px = 0;
+        config.fonts.width_percent = 100;
+        config.fonts.width_scope = FontsWidthScope::Global;
+        config.fonts.width_families = Vec::new();
+        self.config.save(&config).map_err(io_error)?;
+        Ok(status)
     }
 
     /// Applies the requested managed values and records them in the profile.
@@ -155,8 +232,7 @@ impl<'a> FontProfile<'a> {
         } else {
             Vec::new()
         };
-        let _lock = SingleInstanceLock::acquire(self.paths.runtime_dir.join("font-advanced.lock"))
-            .map_err(io_error)?;
+        let _lock = self.acquire_advanced_lock()?;
         let mut config = self.config.load().map_err(io_error)?.config;
         if !config.fonts.enabled {
             return Err(FontError::Disabled);
@@ -393,6 +469,105 @@ mod tests {
         };
         assert_eq!(after.width_percent, 100);
         assert!(after.width_families.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locked_takeover_restore_and_reset_protect_config_and_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "ltk-fonts-takeover-lock-{}-{}",
+            std::process::id(),
+            ltk_core::random_hex_id().unwrap_or_else(|_| "0".into())
+        ));
+        let mut paths = AppPaths::from_root(&root);
+        paths.portable = true;
+        let config_path = paths.config_file();
+        let store = ConfigStore::new(&config_path);
+        let mut cfg = ltk_core::AppConfig::default();
+        cfg.fonts.enabled = true;
+        assert!(store.save(&cfg).is_ok());
+
+        let profile = FontProfile::new(&paths, &config_path);
+        let home = paths.data_dir.join("font-xdg-config");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+        let yahei_xml = r#"<fontconfig><match target="font"><test name="family" compare="eq"><string>Microsoft YaHei</string></test><edit name="matrix" mode="assign"><matrix><double>0.90</double><double>0</double><double>0</double><double>1.00</double></matrix></edit></match></fontconfig>"#;
+        let yahei = conf_dir.join("99-yahei-width.conf");
+        assert!(fs::write(&yahei, yahei_xml).is_ok());
+        let sha = ltk_core::sha256_hex(yahei_xml.as_bytes());
+
+        // Unconfirmed takeover must fail without modifying disk.
+        assert!(matches!(
+            profile.takeover_external_width("99-yahei-width.conf", &sha, false),
+            Err(FontError::Invalid(_))
+        ));
+        assert!(yahei.exists());
+
+        // While font-advanced.lock is held, all three locked operations must fail with Conflict.
+        let held = match SingleInstanceLock::acquire(paths.runtime_dir.join("font-advanced.lock")) {
+            Ok(lock) => lock,
+            Err(e) => panic!("acquire lock: {e}"),
+        };
+        assert!(matches!(
+            profile.takeover_external_width("99-yahei-width.conf", &sha, true),
+            Err(FontError::Conflict(_))
+        ));
+        assert!(matches!(
+            profile.restore_external_width("99-yahei-width.conf"),
+            Err(FontError::Conflict(_))
+        ));
+        assert!(matches!(
+            profile.reset_advanced(),
+            Err(FontError::Conflict(_))
+        ));
+        drop(held);
+
+        // Once lock is released, takeover -> restore -> reset complete cleanly and sync config.
+        let taken = match profile.takeover_external_width("99-yahei-width.conf", &sha, true) {
+            Ok(res) => res,
+            Err(e) => panic!("takeover failed: {e}"),
+        };
+        assert!(!yahei.exists());
+        assert_eq!(taken.status.width_percent, 90);
+        let saved = match profile.settings() {
+            Ok(s) => s,
+            Err(e) => panic!("settings after takeover: {e}"),
+        };
+        assert_eq!(saved.width_percent, 90);
+        assert_eq!(saved.width_scope, FontsWidthScope::Families);
+        assert_eq!(saved.width_families, vec!["Microsoft YaHei".to_string()]);
+
+        let restored = match profile.restore_external_width("99-yahei-width.conf") {
+            Ok(res) => res,
+            Err(e) => panic!("restore failed: {e}"),
+        };
+        assert_eq!(restored.sha256, sha);
+        assert_eq!(fs::read_to_string(&yahei).unwrap_or_default(), yahei_xml);
+        let saved_after_restore = match profile.settings() {
+            Ok(s) => s,
+            Err(e) => panic!("settings after restore: {e}"),
+        };
+        assert_eq!(saved_after_restore.width_percent, 100);
+        assert_eq!(saved_after_restore.width_scope, FontsWidthScope::Global);
+        assert!(saved_after_restore.width_families.is_empty());
+
+        // Apply spacing & width, then reset_advanced under lock.
+        assert!(profile.apply_advanced(Some(4), Some(85), None).is_ok());
+        let reset = match profile.reset_advanced() {
+            Ok(s) => s,
+            Err(e) => panic!("reset_advanced failed: {e}"),
+        };
+        assert_eq!(reset.gtk.letter_spacing_tenths_px, 0);
+        assert_eq!(reset.fontconfig.width_percent, 100);
+        let saved_after_reset = match profile.settings() {
+            Ok(s) => s,
+            Err(e) => panic!("settings after reset_advanced: {e}"),
+        };
+        assert_eq!(saved_after_reset.letter_spacing_tenths_px, 0);
+        assert_eq!(saved_after_reset.width_percent, 100);
+        assert_eq!(saved_after_reset.width_scope, FontsWidthScope::Global);
+        assert!(saved_after_reset.width_families.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

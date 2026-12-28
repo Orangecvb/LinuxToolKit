@@ -596,6 +596,24 @@ impl ClipboardHistory {
         })
     }
 
+    /// Returns seconds until the next stored sensitive item expires (`Some(0)` if already
+    /// expired), or `None` when no sensitive items exist or `policy.sensitive_ttl_secs == 0`.
+    ///
+    /// A background expiry waiter can sleep for this exact deadline with zero polling CPU.
+    pub fn next_sensitive_expiry_secs(&self, policy: &ClipboardPolicy, now: u64) -> Option<u64> {
+        if policy.sensitive_ttl_secs == 0 {
+            return None;
+        }
+        self.items
+            .iter()
+            .filter(|item| item.is_sensitive)
+            .map(|item| {
+                let elapsed = now.saturating_sub(item.updated_at);
+                policy.sensitive_ttl_secs.saturating_sub(elapsed)
+            })
+            .min()
+    }
+
     /// Enforces recycle-bin retention, sensitive-item TTL, active retention, `max_items`, and `max_total_bytes`.
     ///
     /// Favorited items are protected from normal active expiration and capacity eviction,
@@ -927,6 +945,79 @@ mod tests {
         assert_eq!(
             roundtrip.ok().map(|p| p.sensitive_ttl_secs),
             Some(crate::types::DEFAULT_SENSITIVE_TTL_SECS)
+        );
+    }
+
+    #[test]
+    fn next_sensitive_expiry_secs_tracks_earliest_deadline() {
+        let now = 1_700_000_000u64;
+        let policy = ClipboardPolicy {
+            store_sensitive: true,
+            sensitive_ttl_secs: 300,
+            ..ClipboardPolicy::default()
+        };
+        let mut hist = ClipboardHistory::new();
+        assert_eq!(hist.next_sensitive_expiry_secs(&policy, now), None);
+
+        // Non-sensitive items do not schedule sensitive expiry wakeups.
+        assert!(hist
+            .record(
+                ClipboardPayload::Text {
+                    text: "regular note".to_string(),
+                    mime: "text/plain".to_string(),
+                },
+                None,
+                false,
+                &policy,
+                now,
+            )
+            .is_ok());
+        assert_eq!(hist.next_sensitive_expiry_secs(&policy, now), None);
+
+        // First sensitive item at `now`.
+        assert!(hist
+            .record(
+                ClipboardPayload::Text {
+                    text: "password=first_secret_value_1234".to_string(),
+                    mime: "text/plain".to_string(),
+                },
+                None,
+                true,
+                &policy,
+                now,
+            )
+            .is_ok());
+        assert_eq!(hist.next_sensitive_expiry_secs(&policy, now), Some(300));
+        assert_eq!(
+            hist.next_sensitive_expiry_secs(&policy, now + 120),
+            Some(180)
+        );
+        assert_eq!(hist.next_sensitive_expiry_secs(&policy, now + 300), Some(0));
+        assert_eq!(hist.next_sensitive_expiry_secs(&policy, now + 999), Some(0));
+
+        // Disabled TTL returns None.
+        let no_ttl = ClipboardPolicy {
+            sensitive_ttl_secs: 0,
+            ..policy.clone()
+        };
+        assert_eq!(hist.next_sensitive_expiry_secs(&no_ttl, now), None);
+
+        // Adding a newer sensitive item still reports the earliest remaining deadline.
+        assert!(hist
+            .record(
+                ClipboardPayload::Text {
+                    text: "password=second_secret_value_5678".to_string(),
+                    mime: "text/plain".to_string(),
+                },
+                None,
+                true,
+                &policy,
+                now + 100,
+            )
+            .is_ok());
+        assert_eq!(
+            hist.next_sensitive_expiry_secs(&policy, now + 150),
+            Some(150)
         );
     }
 }

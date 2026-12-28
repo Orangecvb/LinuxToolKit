@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { Button, ComboBox, LineEdit, Palette, ScrollView, Switch } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Palette, ScrollView, Slider, Switch } from "std-widgets.slint";
 
 export struct ModuleCardData {
     id: string,
@@ -28,15 +28,47 @@ export struct ShortcutRowData {
     accelerator: string,
 }
 
+export struct ClipRowData {
+    id: int,
+    kind: string,
+    preview: string,
+    meta: string,
+    favorite: bool,
+    sensitive: bool,
+    deleted: bool,
+}
+
+export struct SearchHitData {
+    kind: string,
+    title: string,
+    detail: string,
+}
+
+export struct TodoRowData {
+    id: string,
+    title: string,
+    priority: string,
+    done: bool,
+    due: string,
+}
+
+export struct RuleRowData {
+    index: int,
+    summary: string,
+    action: string,
+}
+
 export component HubWindow inherits Window {
     title: "LinuxToolKit · 原生效率工具箱";
-    preferred-width: 1020px;
-    preferred-height: 700px;
-    min-width: 820px;
-    min-height: 560px;
+    preferred-width: 1120px;
+    preferred-height: 740px;
+    min-width: 880px;
+    min-height: 600px;
     background: Palette.background;
 
-    // Navigation: 0=首页, 1=模块中心, 2=设置与备份, 3=诊断与兼容
+    // Navigation:
+    // 0=首页, 1=模块中心, 2=字体管理, 3=剪贴板, 4=托盘与桌面,
+    // 5=触摸板与手势, 6=搜索与启动, 7=自动化与待办, 8=设置与诊断
     in-out property <int> active-tab: 0;
     in-out property <string> search-query;
     in-out property <int> category-index: 0;
@@ -53,16 +85,109 @@ export component HubWindow inherits Window {
     in property <[CompatRowData]> compat-rows;
     in property <[ShortcutRowData]> shortcut-rows;
 
-    // Unified settings fields
-    in-out property <int> language-index: 1; // 0=auto, 1=zh-CN, 2=en-US
-    in-out property <int> theme-index: 0;    // 0=system, 1=light, 2=dark
-    in-out property <int> log-level-index: 2; // 0=error, 1=warn, 2=info, 3=debug
+    // Tab 2: Fonts
+    in-out property <int> font-slot: 0;
+    in-out property <string> font-query;
+    in-out property <int> font-filter-mode: 0; // 0=全部, 1=中文, 2=等宽
+    in property <[string]> font-families;
+    in-out property <int> font-family-index: -1;
+    in-out property <string> font-size-text: "11";
+    in-out property <int> font-scale: 100;
+    in-out property <int> font-aa: 1;
+    in-out property <int> font-hinting: 2;
+    in-out property <int> font-rgba: 0;
+    in property <bool> font-can-undo;
+    in property <string> font-current-summary: "点击读取加载 GNOME 字体配置";
+    in property <string> font-kde-summary: "只读 KDE 探测待加载";
+    in property <string> font-conflict-summary: "";
 
+    // Tab 3: Clipboard
+    in-out property <string> clip-query;
+    in-out property <bool> clip-regex;
+    in-out property <int> clip-filter: 0; // 0=全部, 1=文本, 2=图片, 3=文件, 4=收藏, 5=回收站
+    in-out property <bool> clip-private;
+    in property <string> clip-status-note: "点击刷新加载本地加密剪贴板历史";
+    in property <[ClipRowData]> clip-rows;
+
+    // Tab 4: Tray & Desktop
+    in-out property <int> tray-icon-size: 16;
+    in-out property <int> tray-spacing: 6;
+    in-out property <int> tray-columns: 5;
+    in property <string> tray-items-summary: "点击刷新查看当前会话 SNI 托盘项";
+    in property <string> tray-desktop-summary: "";
+
+    // Tab 5: Touchpad & Gestures
+    in property <string> tp-devices-summary: "点击刷新探测触摸板设备";
+    in-out property <bool> tp-natural-scroll: true;
+    in-out property <bool> tp-tap-to-click: true;
+    in-out property <bool> tp-tap-and-drag: true;
+    in-out property <bool> tp-dwt: true;
+    in-out property <bool> tp-two-finger: true;
+    in-out property <bool> tp-edge-scroll: false;
+    in-out property <bool> tp-middle-emu: false;
+    in-out property <float> tp-speed: 0.0;
+    in-out property <int> tp-accel-index: 0;
+    in-out property <int> tp-click-index: 0;
+    in property <[RuleRowData]> tp-rules;
+    in-out property <int> new-rule-fingers: 0; // 0=3指, 1=4指
+    in-out property <int> new-rule-dir: 0;     // 0=left, 1=right, 2=up, 3=down
+    in-out property <int> new-rule-action: 0;  // 0=tile_left, 1=tile_right, 2=prev_ws, 3=next_ws
+    in-out property <string> new-rule-app;
+
+    // Tab 6: Search & Launcher
+    in-out property <string> launcher-query;
+    in-out property <int> launcher-scope: 0; // 0=全部(应用/命令/书签/文件), 1=应用, 2=文件(守护), 3=命令, 4=书签
+    in property <[SearchHitData]> search-hits;
+    in property <string> search-summary: "输入关键词检索应用、命令、书签或守护索引文件";
+
+    // Tab 7: Automation & Todos
+    in-out property <string> new-todo-title;
+    in-out property <int> new-todo-priority: 1; // 0=low, 1=medium, 2=high
+    in property <[TodoRowData]> todo-rows;
+    in property <string> workflow-summary: "点击刷新查看本地 DAG 工作流";
+
+    // Tab 8: Settings, Backup & Diagnostics
+    in-out property <int> language-index: 1;
+    in-out property <int> theme-index: 0;
+    in-out property <int> log-level-index: 2;
+
+    // Callbacks
+    callback tab-changed(int);
     callback search-changed();
     callback category-changed(int);
     callback toggle-module(string, bool);
     callback run-module-action(string);
     callback quick-launch(string);
+
+    callback font-load();
+    callback font-find();
+    callback font-apply();
+    callback font-undo();
+    callback font-slot-changed(int);
+
+    callback clip-refresh();
+    callback clip-toggle-private();
+    callback clip-toggle-fav(int);
+    callback clip-delete(int);
+    callback clip-restore(int);
+    callback clip-purge(int);
+    callback clip-clear-nonfav();
+
+    callback tray-load();
+    callback tray-save-layout();
+
+    callback tp-load();
+    callback tp-apply();
+    callback tp-snapshot();
+    callback tp-add-rule();
+    callback tp-remove-rule(int);
+
+    callback launcher-search();
+    callback auto-refresh();
+    callback todo-add();
+    callback todo-toggle(string);
+    callback todo-delete(string);
+
     callback save-settings();
     callback create-backup();
     callback refresh-diagnostics();
@@ -75,11 +200,10 @@ export component HubWindow inherits Window {
         Rectangle {
             width: 196px;
             background: Palette.alternate-background;
-            border-width: 0px;
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 8px;
+                padding: 14px;
+                spacing: 6px;
 
                 Text {
                     text: "LinuxToolKit";
@@ -94,28 +218,17 @@ export component HubWindow inherits Window {
                     font-size: 11px;
                 }
 
-                Rectangle { height: 10px; }
+                Rectangle { height: 6px; }
 
-                Button {
-                    text: "首页";
-                    primary: root.active-tab == 0;
-                    clicked => { root.active-tab = 0; }
-                }
-                Button {
-                    text: "模块中心";
-                    primary: root.active-tab == 1;
-                    clicked => { root.active-tab = 1; }
-                }
-                Button {
-                    text: "设置与备份";
-                    primary: root.active-tab == 2;
-                    clicked => { root.active-tab = 2; }
-                }
-                Button {
-                    text: "诊断与兼容";
-                    primary: root.active-tab == 3;
-                    clicked => { root.active-tab = 3; }
-                }
+                Button { text: "首页"; primary: root.active-tab == 0; clicked => { root.active-tab = 0; root.tab-changed(0); } }
+                Button { text: "模块中心"; primary: root.active-tab == 1; clicked => { root.active-tab = 1; root.tab-changed(1); } }
+                Button { text: "字体管理"; primary: root.active-tab == 2; clicked => { root.active-tab = 2; root.tab-changed(2); } }
+                Button { text: "剪贴板"; primary: root.active-tab == 3; clicked => { root.active-tab = 3; root.tab-changed(3); } }
+                Button { text: "托盘与桌面"; primary: root.active-tab == 4; clicked => { root.active-tab = 4; root.tab-changed(4); } }
+                Button { text: "触摸板与手势"; primary: root.active-tab == 5; clicked => { root.active-tab = 5; root.tab-changed(5); } }
+                Button { text: "搜索与启动"; primary: root.active-tab == 6; clicked => { root.active-tab = 6; root.tab-changed(6); } }
+                Button { text: "自动化与待办"; primary: root.active-tab == 7; clicked => { root.active-tab = 7; root.tab-changed(7); } }
+                Button { text: "设置与诊断"; primary: root.active-tab == 8; clicked => { root.active-tab = 8; root.tab-changed(8); } }
 
                 Rectangle { vertical-stretch: 1; }
 
@@ -123,143 +236,77 @@ export component HubWindow inherits Window {
                     text: "已启用 " + root.enabled-count + " / " + root.total-count + " 模块";
                     color: Palette.foreground;
                     opacity: 0.7;
-                    font-size: 12px;
+                    font-size: 11px;
                 }
                 Text {
-                    text: "MTA 互传：已完成 · 维护中";
+                    text: "MTA 互传：已完成·维护中";
                     color: Palette.foreground;
                     opacity: 0.6;
-                    font-size: 11px;
+                    font-size: 10px;
                 }
             }
         }
 
         // Main content area
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 18px;
+            spacing: 10px;
             horizontal-stretch: 1;
 
             // TAB 0: Home
             if root.active-tab == 0: VerticalLayout {
-                spacing: 14px;
-
-                Text {
-                    text: "工具箱概览";
-                    color: Palette.foreground;
-                    font-size: 24px;
-                    font-weight: 700;
-                }
+                spacing: 12px;
+                Text { text: "工具箱概览"; color: Palette.foreground; font-size: 24px; font-weight: 700; }
 
                 HorizontalLayout {
-                    spacing: 12px;
-
+                    spacing: 10px;
                     Rectangle {
-                        background: Palette.alternate-background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 4px;
+                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 12px; spacing: 4px;
                             Text { text: "运行环境"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                            Text { text: root.session-summary; color: Palette.foreground; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                            Text { text: root.session-summary; color: Palette.foreground; font-size: 13px; font-weight: 600; wrap: word-wrap; }
                         }
                     }
-
                     Rectangle {
-                        background: Palette.alternate-background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 4px;
+                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 12px; spacing: 4px;
                             Text { text: "核心守护状态"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                            Text { text: root.daemon-status; color: Palette.foreground; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                            Text { text: root.daemon-status; color: Palette.foreground; font-size: 13px; font-weight: 600; wrap: word-wrap; }
                         }
                     }
-
                     Rectangle {
-                        background: Palette.alternate-background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 4px;
+                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 12px; spacing: 4px;
                             Text { text: "桌面桥接扩展"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
                             Text { text: root.extension-summary; color: Palette.foreground; font-size: 13px; wrap: word-wrap; }
                         }
                     }
                 }
 
-                Text {
-                    text: "常用入口";
-                    color: Palette.foreground;
-                    font-size: 16px;
-                    font-weight: 700;
-                }
-
+                Text { text: "常用功能直达"; color: Palette.foreground; font-size: 16px; font-weight: 700; }
                 HorizontalLayout {
-                    spacing: 10px;
-                    Button {
-                        text: "打开字体设置";
-                        clicked => { root.quick-launch("fonts.manager"); }
-                    }
-                    Button {
-                        text: "打开剪贴板面板";
-                        clicked => { root.quick-launch("clipboard.manager"); }
-                    }
-                    Button {
-                        text: "查看互传状态";
-                        clicked => { root.quick-launch("nearby.mta"); }
-                    }
-                    Button {
-                        text: "查看托盘项";
-                        clicked => { root.quick-launch("tray.enhanced"); }
-                    }
+                    spacing: 8px;
+                    Button { text: "字体管理"; clicked => { root.active-tab = 2; root.tab-changed(2); } }
+                    Button { text: "剪贴板历史"; clicked => { root.active-tab = 3; root.tab-changed(3); } }
+                    Button { text: "托盘布局"; clicked => { root.active-tab = 4; root.tab-changed(4); } }
+                    Button { text: "触摸板与手势"; clicked => { root.active-tab = 5; root.tab-changed(5); } }
                 }
-
                 HorizontalLayout {
-                    spacing: 10px;
-                    Button {
-                        text: "查看索引健康";
-                        clicked => { root.quick-launch("search.index"); }
-                    }
-                    Button {
-                        text: "查看工作流";
-                        clicked => { root.quick-launch("automation.engine"); }
-                    }
-                    Button {
-                        text: "探测截图权限";
-                        clicked => { root.quick-launch("image.tools"); }
-                    }
-                    Button {
-                        text: "刷新诊断";
-                        clicked => { root.refresh-diagnostics(); }
-                    }
+                    spacing: 8px;
+                    Button { text: "搜索与启动"; clicked => { root.active-tab = 6; root.tab-changed(6); } }
+                    Button { text: "自动化与待办"; clicked => { root.active-tab = 7; root.tab-changed(7); } }
+                    Button { text: "MTA 互传状态"; clicked => { root.quick-launch("nearby.mta"); } }
+                    Button { text: "截图权限探测"; clicked => { root.quick-launch("image.tools"); } }
                 }
 
                 Rectangle {
-                    background: Palette.alternate-background;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Palette.border;
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 6px;
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; vertical-stretch: 1;
+                    VerticalLayout { padding: 12px; spacing: 6px;
                         Text { text: "命令与状态输出"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
                         ScrollView {
                             Text {
-                                text: root.action-output == "" ? "点击上方任意快捷入口查看状态或启动对应图形工具。" : root.action-output;
-                                color: Palette.foreground;
-                                font-size: 12px;
-                                wrap: word-wrap;
+                                text: root.action-output == "" ? "所有模块共享同一个轻量 Slint 进程，未启用模块零后台占用。" : root.action-output;
+                                color: Palette.foreground; font-size: 12px; wrap: word-wrap;
                             }
                         }
                     }
@@ -269,105 +316,47 @@ export component HubWindow inherits Window {
             // TAB 1: Module Catalog
             if root.active-tab == 1: VerticalLayout {
                 spacing: 10px;
-
                 HorizontalLayout {
                     spacing: 10px;
-                    Text {
-                        text: "模块中心";
-                        color: Palette.foreground;
-                        font-size: 24px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+                    Text { text: "模块中心"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
                     ComboBox {
-                        width: 150px;
+                        width: 145px;
                         model: ["全部分类", "核心与搜索", "剪贴板与文本", "图像与媒体", "桌面与输入", "字体与外观", "自动化", "设备与互传"];
                         current-index <=> root.category-index;
                         selected => { root.category-changed(self.current-index); }
                     }
                     LineEdit {
-                        width: 240px;
+                        width: 220px;
                         text <=> root.search-query;
                         placeholder-text: "搜索模块、关键词…";
                         edited => { root.search-changed(); }
                     }
                 }
-
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 8px;
                         for mod in root.modules : Rectangle {
-                            background: Palette.alternate-background;
-                            border-radius: 8px;
-                            border-width: 1px;
-                            border-color: Palette.border;
-
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 5px;
-
+                            background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                            VerticalLayout { padding: 10px; spacing: 4px;
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Text {
-                                        text: mod.title;
-                                        color: Palette.foreground;
-                                        font-size: 15px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: "[" + mod.tag + "]";
-                                        color: Palette.foreground;
-                                        opacity: 0.7;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: "· " + mod.category;
-                                        color: Palette.foreground;
-                                        opacity: 0.55;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
+                                    Text { text: mod.title; color: Palette.foreground; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                    Text { text: "[" + mod.tag + "]"; color: Palette.foreground; opacity: 0.7; font-size: 11px; vertical-alignment: center; }
                                     Rectangle { horizontal-stretch: 1; }
                                     if mod.toggleable: Switch {
                                         checked: mod.enabled;
                                         text: mod.enabled ? "已启用" : "已停用";
                                         toggled => { root.toggle-module(mod.id, self.checked); }
                                     }
-                                    if !mod.toggleable: Text {
-                                        text: "常驻核心";
-                                        color: Palette.foreground;
-                                        opacity: 0.7;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
+                                    if !mod.toggleable: Text { text: "常驻核心"; color: Palette.foreground; opacity: 0.7; font-size: 12px; vertical-alignment: center; }
                                 }
-
-                                Text {
-                                    text: mod.description;
-                                    color: Palette.foreground;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-
+                                Text { text: mod.description; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Text {
-                                        text: "权限：" + mod.permission;
-                                        color: Palette.foreground;
-                                        opacity: 0.65;
-                                        font-size: 11px;
-                                        horizontal-stretch: 1;
-                                        wrap: word-wrap;
-                                        vertical-alignment: center;
-                                    }
-                                    if mod.has-action: Button {
-                                        text: mod.action-label;
-                                        clicked => { root.run-module-action(mod.id); }
-                                    }
+                                    Text { text: "权限：" + mod.permission; color: Palette.foreground; opacity: 0.65; font-size: 11px; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
+                                    if mod.has-action: Button { text: mod.action-label; clicked => { root.run-module-action(mod.id); } }
                                 }
                             }
                         }
@@ -375,148 +364,352 @@ export component HubWindow inherits Window {
                 }
             }
 
-            // TAB 2: Unified Settings & Backup
+            // TAB 2: Integrated Fonts Manager
             if root.active-tab == 2: VerticalLayout {
-                spacing: 12px;
-
-                Text {
-                    text: "统一设置与备份";
-                    color: Palette.foreground;
-                    font-size: 24px;
-                    font-weight: 700;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "系统字体管理"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "刷新读取"; clicked => { root.font-load(); } }
+                    Button { text: "撤销上次应用"; enabled: root.font-can-undo; clicked => { root.font-undo(); } }
+                    Button { text: "应用到 GNOME"; primary: true; clicked => { root.font-apply(); } }
                 }
-
                 Rectangle {
-                    background: Palette.alternate-background;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Palette.border;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout { padding: 12px; spacing: 8px;
+                        Text { text: root.font-current-summary; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
                         HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "界面语言"; color: Palette.foreground; width: 100px; vertical-alignment: center; }
+                            spacing: 8px;
+                            Text { text: "目标槽位"; color: Palette.foreground; width: 70px; vertical-alignment: center; }
                             ComboBox {
-                                width: 180px;
-                                model: ["跟随系统 (auto)", "简体中文 (zh-CN)", "English (en-US)"];
-                                current-index <=> root.language-index;
+                                width: 140px;
+                                model: ["界面字体", "文档字体", "等宽字体", "窗口标题字体"];
+                                current-index <=> root.font-slot;
+                                selected => { root.font-slot-changed(self.current-index); }
+                            }
+                            Text { text: "字号"; color: Palette.foreground; vertical-alignment: center; }
+                            LineEdit { width: 64px; text <=> root.font-size-text; }
+                            Text { text: "缩放%"; color: Palette.foreground; vertical-alignment: center; }
+                            LineEdit { width: 64px; text: "" + root.font-scale; edited(v) => { root.font-scale = v.to-float(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                width: 120px;
+                                model: ["全部字体", "中文字体", "等宽字体"];
+                                current-index <=> root.font-filter-mode;
+                                selected => { root.font-find(); }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.font-query;
+                                placeholder-text: "按中文名/英文名筛选已安装字体…";
+                                edited => { root.font-find(); }
+                            }
+                            Button { text: "筛选"; clicked => { root.font-find(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "字体族"; color: Palette.foreground; width: 70px; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.font-families;
+                                current-index <=> root.font-family-index;
                             }
                         }
                         HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "主题偏好"; color: Palette.foreground; width: 100px; vertical-alignment: center; }
-                            ComboBox {
-                                width: 180px;
-                                model: ["跟随系统 (system)", "浅色 (light)", "深色 (dark)"];
-                                current-index <=> root.theme-index;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "日志级别"; color: Palette.foreground; width: 100px; vertical-alignment: center; }
-                            ComboBox {
-                                width: 180px;
-                                model: ["error", "warn", "info", "debug"];
-                                current-index <=> root.log-level-index;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Button {
-                                text: "保存统一设置";
-                                primary: true;
-                                clicked => { root.save-settings(); }
-                            }
-                            Button {
-                                text: "立即备份配置";
-                                clicked => { root.create-backup(); }
-                            }
+                            spacing: 8px;
+                            ComboBox { model: ["抗锯齿: 无", "抗锯齿: 灰阶", "抗锯齿: 子像素"]; current-index <=> root.font-aa; }
+                            ComboBox { model: ["Hinting: 无", "Hinting: 轻微", "Hinting: 中等", "Hinting: 完整"]; current-index <=> root.font-hinting; }
+                            ComboBox { model: ["子像素: none", "rgba", "bgr", "vrgb", "vbgr"]; current-index <=> root.font-rgba; }
                         }
                     }
                 }
-
-                Text {
-                    text: "已配置全局快捷键";
-                    color: Palette.foreground;
-                    font-size: 16px;
-                    font-weight: 700;
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout { padding: 12px; spacing: 4px;
+                        Text { text: "中英文实时说明（保护用户原有 fontconfig）"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
+                        Text { text: root.font-kde-summary; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                        if root.font-conflict-summary != "": Text { text: root.font-conflict-summary; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                    }
                 }
+            }
 
+            // TAB 3: Integrated Clipboard Manager
+            if root.active-tab == 3: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "剪贴板管理"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: root.clip-private ? "退出私密" : "私密模式"; clicked => { root.clip-toggle-private(); } }
+                    Button { text: "清空非收藏"; clicked => { root.clip-clear-nonfav(); } }
+                    Button { text: "刷新"; primary: true; clicked => { root.clip-refresh(); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.clip-query;
+                        placeholder-text: "搜索剪贴板历史（子串或正则）…";
+                        accepted => { root.clip-refresh(); }
+                    }
+                    Switch { text: "正则"; checked <=> root.clip-regex; toggled => { root.clip-refresh(); } }
+                    ComboBox {
+                        width: 110px;
+                        model: ["全部", "文本", "图片", "文件", "收藏", "回收站"];
+                        current-index <=> root.clip-filter;
+                        selected => { root.clip-refresh(); }
+                    }
+                }
+                Text { text: root.clip-status-note; color: Palette.foreground; opacity: 0.72; font-size: 11px; wrap: word-wrap; }
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 6px;
-                        for row in root.shortcut-rows : Rectangle {
-                            background: Palette.alternate-background;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Palette.border;
+                        for row in root.clip-rows : Rectangle {
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
                             HorizontalLayout {
-                                padding: 10px;
-                                spacing: 12px;
-                                Text { text: row.action; color: Palette.foreground; horizontal-stretch: 1; font-size: 13px; }
-                                Text { text: row.accelerator; color: Palette.foreground; font-weight: 600; font-size: 13px; }
+                                padding: 8px; spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                    Text { text: "[" + row.kind + "] " + row.preview; color: Palette.foreground; font-size: 12px; font-weight: 600; overflow: elide; }
+                                    Text { text: row.meta; color: Palette.foreground; opacity: 0.65; font-size: 10px; }
+                                }
+                                if !row.deleted: Button { text: row.favorite ? "取消收藏" : "收藏"; clicked => { root.clip-toggle-fav(row.id); } }
+                                if !row.deleted: Button { text: "删除"; clicked => { root.clip-delete(row.id); } }
+                                if row.deleted: Button { text: "恢复"; clicked => { root.clip-restore(row.id); } }
+                                if row.deleted: Button { text: "彻底删除"; clicked => { root.clip-purge(row.id); } }
                             }
                         }
                     }
                 }
             }
 
-            // TAB 3: Diagnostics & Compatibility Matrix
-            if root.active-tab == 3: VerticalLayout {
+            // TAB 4: Tray & Desktop
+            if root.active-tab == 4: VerticalLayout {
                 spacing: 10px;
-
                 HorizontalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: "诊断与桌面兼容矩阵";
-                        color: Palette.foreground;
-                        font-size: 24px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+                    spacing: 8px;
+                    Text { text: "托盘与桌面布局"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    Button {
-                        text: "重新探测";
-                        clicked => { root.refresh-diagnostics(); }
+                    Button { text: "刷新托盘"; clicked => { root.tray-load(); } }
+                    Button { text: "保存布局"; primary: true; clicked => { root.tray-save-layout(); } }
+                }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout { padding: 12px; spacing: 8px;
+                        Text { text: "全局托盘外观（写入 desktop.json，原子带锁）"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: "图标大小 (12-32px): " + root.tray-icon-size; color: Palette.foreground; vertical-alignment: center; }
+                            Slider { minimum: 12; maximum: 32; value: root.tray-icon-size; changed(v) => { root.tray-icon-size = Math.round(v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: "图标间距 (0-24px): " + root.tray-spacing; color: Palette.foreground; vertical-alignment: center; }
+                            Slider { minimum: 0; maximum: 24; value: root.tray-spacing; changed(v) => { root.tray-spacing = Math.round(v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: "折叠区列数 (1-8): " + root.tray-columns; color: Palette.foreground; vertical-alignment: center; }
+                            Slider { minimum: 1; maximum: 8; value: root.tray-columns; changed(v) => { root.tray-columns = Math.round(v); } }
+                        }
+                        Text { text: root.tray-desktop-summary; color: Palette.foreground; opacity: 0.7; font-size: 11px; wrap: word-wrap; }
                     }
                 }
-
-                Text {
-                    text: root.session-summary + "  |  扩展：" + root.extension-summary;
-                    color: Palette.foreground;
-                    opacity: 0.75;
-                    font-size: 12px;
-                    wrap: word-wrap;
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; vertical-stretch: 1;
+                    VerticalLayout { padding: 12px; spacing: 6px;
+                        Text { text: "当前会话 StatusNotifierItem 列表（严格区分工具箱自身托盘与全局托盘）"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
+                        ScrollView {
+                            Text { text: root.tray-items-summary; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                        }
+                    }
                 }
+            }
 
+            // TAB 5: Touchpad & Gestures
+            if root.active-tab == 5: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "触摸板与手势"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "探测/刷新"; clicked => { root.tp-load(); } }
+                    Button { text: "保存快照"; clicked => { root.tp-snapshot(); } }
+                    Button { text: "应用到 GNOME"; primary: true; clicked => { root.tp-apply(); } }
+                }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout { padding: 10px; spacing: 6px;
+                        Text { text: root.tp-devices-summary; color: Palette.foreground; font-size: 12px; font-weight: 600; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Switch { text: "自然滚动"; checked <=> root.tp-natural-scroll; }
+                            Switch { text: "轻触点击"; checked <=> root.tp-tap-to-click; }
+                            Switch { text: "轻触拖拽"; checked <=> root.tp-tap-and-drag; }
+                            Switch { text: "打字防误触"; checked <=> root.tp-dwt; }
+                        }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Switch { text: "双指滚动"; checked <=> root.tp-two-finger; }
+                            Switch { text: "边缘滚动"; checked <=> root.tp-edge-scroll; }
+                            Switch { text: "中键模拟"; checked <=> root.tp-middle-emu; }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: "指针速度: " + Math.round(root.tp-speed * 100) / 100; color: Palette.foreground; vertical-alignment: center; width: 120px; }
+                            Slider { minimum: -1.0; maximum: 1.0; value <=> root.tp-speed; }
+                            ComboBox { width: 130px; model: ["加速: default", "flat", "adaptive"]; current-index <=> root.tp-accel-index; }
+                            ComboBox { width: 130px; model: ["点击: default", "fingers", "areas"]; current-index <=> root.tp-click-index; }
+                        }
+                    }
+                }
+                Text { text: "手势规则（写入 desktop.json，保护应急停止键 Super+Shift+F12）"; color: Palette.foreground; font-weight: 600; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox { width: 85px; model: ["3 指", "4 指"]; current-index <=> root.new-rule-fingers; }
+                    ComboBox { width: 85px; model: ["左滑", "右滑", "上滑", "下滑"]; current-index <=> root.new-rule-dir; }
+                    ComboBox { width: 125px; model: ["左半屏", "右半屏", "上一工作区", "下一工作区"]; current-index <=> root.new-rule-action; }
+                    LineEdit { horizontal-stretch: 1; text <=> root.new-rule-app; placeholder-text: "可选应用 ID（空=全局）"; }
+                    Button { text: "添加规则"; clicked => { root.tp-add-rule(); } }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for r in root.tp-rules : Rectangle {
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                            HorizontalLayout { padding: 8px; spacing: 8px;
+                                Text { text: r.summary; color: Palette.foreground; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                                Text { text: r.action; color: Palette.foreground; opacity: 0.75; font-size: 11px; vertical-alignment: center; }
+                                Button { text: "删除"; clicked => { root.tp-remove-rule(r.index); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 6: Search & Launcher
+            if root.active-tab == 6: VerticalLayout {
+                spacing: 10px;
+                Text { text: "搜索与快速启动"; color: Palette.foreground; font-size: 22px; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        width: 135px;
+                        model: ["综合搜索", "应用", "文件(守护)", "命令", "书签"];
+                        current-index <=> root.launcher-scope;
+                        selected => { root.launcher-search(); }
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.launcher-query;
+                        placeholder-text: "输入关键词搜索应用、命令、书签或已索引文件…";
+                        accepted => { root.launcher-search(); }
+                    }
+                    Button { text: "搜索"; primary: true; clicked => { root.launcher-search(); } }
+                }
+                Text { text: root.search-summary; color: Palette.foreground; opacity: 0.7; font-size: 11px; }
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 6px;
+                        for hit in root.search-hits : Rectangle {
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                            VerticalLayout { padding: 8px; spacing: 2px;
+                                Text { text: "[" + hit.kind + "] " + hit.title; color: Palette.foreground; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: hit.detail; color: Palette.foreground; opacity: 0.65; font-size: 11px; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 7: Automation & Todos
+            if root.active-tab == 7: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "自动化与待办"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "刷新"; clicked => { root.auto-refresh(); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.new-todo-title;
+                        placeholder-text: "新建本地待办事项…";
+                        accepted => { root.todo-add(); }
+                    }
+                    ComboBox { width: 95px; model: ["低", "中", "高"]; current-index <=> root.new-todo-priority; }
+                    Button { text: "添加待办"; primary: true; clicked => { root.todo-add(); } }
+                }
+                Text { text: root.workflow-summary; color: Palette.foreground; opacity: 0.75; font-size: 12px; wrap: word-wrap; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 6px;
+                        for todo in root.todo-rows : Rectangle {
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                            HorizontalLayout { padding: 8px; spacing: 8px;
+                                Switch { checked: todo.done; toggled => { root.todo-toggle(todo.id); } }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                    Text { text: "[" + todo.priority + "] " + todo.title; color: Palette.foreground; font-size: 13px; overflow: elide; }
+                                    if todo.due != "": Text { text: "截止：" + todo.due; color: Palette.foreground; opacity: 0.65; font-size: 11px; }
+                                }
+                                Button { text: "删除"; clicked => { root.todo-delete(todo.id); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 8: Settings, Backup & Diagnostics
+            if root.active-tab == 8: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "统一设置、备份与诊断"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "重新探测"; clicked => { root.refresh-diagnostics(); } }
+                    Button { text: "立即备份"; clicked => { root.create-backup(); } }
+                    Button { text: "保存设置"; primary: true; clicked => { root.save-settings(); } }
+                }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout { padding: 12px; spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "语言"; color: Palette.foreground; vertical-alignment: center; }
+                            ComboBox { width: 150px; model: ["跟随系统", "简体中文", "English"]; current-index <=> root.language-index; }
+                            Text { text: "主题"; color: Palette.foreground; vertical-alignment: center; }
+                            ComboBox { width: 130px; model: ["跟随系统", "浅色", "深色"]; current-index <=> root.theme-index; }
+                            Text { text: "日志"; color: Palette.foreground; vertical-alignment: center; }
+                            ComboBox { width: 100px; model: ["error", "warn", "info", "debug"]; current-index <=> root.log-level-index; }
+                        }
+                        Text { text: root.session-summary + "  |  扩展：" + root.extension-summary; color: Palette.foreground; opacity: 0.75; font-size: 11px; wrap: word-wrap; }
+                    }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 5px;
                         for row in root.compat-rows : Rectangle {
-                            background: Palette.alternate-background;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Palette.border;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 3px;
+                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                            VerticalLayout { padding: 8px; spacing: 2px;
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Text { text: row.feature; color: Palette.foreground; font-weight: 700; font-size: 13px; horizontal-stretch: 1; }
+                                    Text { text: row.feature; color: Palette.foreground; font-weight: 700; font-size: 12px; horizontal-stretch: 1; }
                                     Text { text: "GNOME: " + row.gnome; color: Palette.foreground; font-size: 11px; }
                                     Text { text: "KDE: " + row.kde; color: Palette.foreground; font-size: 11px; }
                                     Text { text: "X11: " + row.x11; color: Palette.foreground; font-size: 11px; }
                                 }
-                                Text {
-                                    text: row.note;
-                                    color: Palette.foreground;
-                                    opacity: 0.7;
-                                    font-size: 11px;
-                                    wrap: word-wrap;
-                                }
+                                Text { text: row.note; color: Palette.foreground; opacity: 0.68; font-size: 10px; wrap: word-wrap; }
                             }
                         }
                     }
@@ -525,7 +718,7 @@ export component HubWindow inherits Window {
 
             // Status bar
             Rectangle {
-                height: 28px;
+                height: 26px;
                 background: Palette.alternate-background;
                 border-radius: 6px;
                 HorizontalLayout {
@@ -535,7 +728,7 @@ export component HubWindow inherits Window {
                         text: root.status-bar;
                         color: Palette.foreground;
                         opacity: 0.85;
-                        font-size: 12px;
+                        font-size: 11px;
                         vertical-alignment: center;
                         overflow: elide;
                     }

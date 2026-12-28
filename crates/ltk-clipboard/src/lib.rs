@@ -9,6 +9,7 @@ pub mod security;
 pub mod service;
 pub mod snippets;
 pub mod types;
+pub mod watcher;
 
 pub use backend::{probe_clipboard_backend, ClipboardBackendProbe, SelectedClipboardBackend};
 pub use error::{ClipboardError, Result};

@@ -503,6 +503,7 @@ struct DaemonState {
     workers: BTreeMap<String, WorkerSupervisor>,
     worker_bin: PathBuf,
     search_service: Arc<StdMutex<Option<LiveSearchService>>>,
+    state_dir: PathBuf,
     clipboard_service: Arc<StdMutex<Option<ClipboardService>>>,
     shutdown: Arc<Notify>,
 }
@@ -938,6 +939,7 @@ async fn run_daemon(
         workers: BTreeMap::new(),
         worker_bin,
         search_service,
+        state_dir,
         clipboard_service,
         shutdown: Arc::clone(&shutdown),
     }));
@@ -1064,6 +1066,41 @@ async fn handle_client(
         timeout_ms: IPC_WRITE_TIMEOUT.as_millis() as u64,
     })??;
     Ok(())
+}
+
+async fn launcher_response(
+    operation: impl FnOnce() -> Result<Response, String> + Send + 'static,
+) -> Response {
+    let result = tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|result| result);
+    match result {
+        Ok(response)
+            if serde_json::to_vec(&response)
+                .is_ok_and(|bytes| bytes.len() < ltk_ipc::MAX_FRAME_BYTES / 2) =>
+        {
+            response
+        }
+        Ok(_) => Response::Error {
+            code: "launcher_response_too_large".into(),
+            message: "Search results exceed the IPC limit. Use a more specific query.".into(),
+        },
+        Err(message) => Response::Error {
+            code: "launcher_request_failed".into(),
+            message,
+        },
+    }
+}
+
+fn launcher_items<T: serde::Serialize>(
+    items: impl IntoIterator<Item = T>,
+) -> Result<Vec<serde_json::Value>, String> {
+    items
+        .into_iter()
+        .take(ltk_search::MAX_SEARCH_LIMIT)
+        .map(|item| serde_json::to_value(item).map_err(|err| err.to_string()))
+        .collect()
 }
 
 async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Response {
@@ -1237,6 +1274,64 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
                     message,
                 },
             }
+        }
+        IpcCommand::ListApps { query, limit } => {
+            launcher_response(move || {
+                let apps = ltk_search::scan_desktop_entries(&ltk_search::xdg_application_dirs());
+                let items =
+                    launcher_items(ltk_search::search_desktop_entries(&apps, &query, limit))?;
+                Ok(Response::AppEntries { items })
+            })
+            .await
+        }
+        IpcCommand::ListCommands { query } => {
+            let path = state.lock().await.state_dir.join("commands.json");
+            launcher_response(move || {
+                let commands =
+                    ltk_search::CommandStore::load(&path).map_err(|err| err.to_string())?;
+                let query = query.to_lowercase();
+                let items = launcher_items(commands.commands.values().filter(|item| {
+                    item.title.to_lowercase().contains(&query)
+                        || item.id.to_lowercase().contains(&query)
+                }))?;
+                Ok(Response::CommandEntries { items })
+            })
+            .await
+        }
+        IpcCommand::ListBookmarks { query } => {
+            let path = state.lock().await.state_dir.join("bookmarks.json");
+            launcher_response(move || {
+                let bookmarks =
+                    ltk_search::BookmarkStore::load(&path).map_err(|err| err.to_string())?;
+                let query = query.to_lowercase();
+                let items = launcher_items(bookmarks.bookmarks.values().filter(|item| {
+                    item.title.to_lowercase().contains(&query)
+                        || item.id.to_lowercase().contains(&query)
+                }))?;
+                Ok(Response::BookmarkEntries { items })
+            })
+            .await
+        }
+        IpcCommand::PreviewFile { path } => {
+            let slot = Arc::clone(&state.lock().await.search_service);
+            launcher_response(move || {
+                let policy = slot
+                    .lock()
+                    .map_err(|_| "search service lock poisoned")?
+                    .as_ref()
+                    .ok_or("module 'search.index' is not running")?
+                    .policy
+                    .clone();
+                let preview =
+                    ltk_search::preview_file(&policy, std::path::Path::new(&path), 32 * 1024)
+                        .map_err(|err| err.to_string())?;
+                Ok(Response::FilePreview {
+                    path: preview.path.to_string_lossy().into_owned(),
+                    content: preview.content,
+                    truncated: preview.truncated,
+                })
+            })
+            .await
         }
         IpcCommand::ClipboardCall { request_json } => {
             let req: ClipboardRpcRequest = match serde_json::from_str(&request_json) {

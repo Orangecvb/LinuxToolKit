@@ -148,6 +148,32 @@ pub enum Command {
     },
     /// Returns structured health status for `clipboard.manager`.
     GetClipboardHealth,
+    /// Lists matching XDG desktop applications from the daemon.
+    ListApps {
+        /// Optional search filter.
+        #[serde(default)]
+        query: String,
+        /// Max results returned.
+        #[serde(default = "default_search_limit")]
+        limit: usize,
+    },
+    /// Lists registered quick-launch commands matching `query`.
+    ListCommands {
+        /// Optional search filter.
+        #[serde(default)]
+        query: String,
+    },
+    /// Lists saved quick-launch bookmarks matching `query`.
+    ListBookmarks {
+        /// Optional search filter.
+        #[serde(default)]
+        query: String,
+    },
+    /// Safely previews a regular file under authorized search roots.
+    PreviewFile {
+        /// Target file path.
+        path: String,
+    },
     /// Requests graceful daemon shutdown.
     Shutdown,
 }
@@ -201,6 +227,30 @@ pub enum Response {
     ClipboardData {
         /// Serialized JSON result.
         json: String,
+    },
+    /// Matching XDG desktop application entries.
+    AppEntries {
+        /// Serialized desktop entry JSON objects.
+        items: Vec<serde_json::Value>,
+    },
+    /// Matching registered quick-launch command entries.
+    CommandEntries {
+        /// Serialized command item JSON objects.
+        items: Vec<serde_json::Value>,
+    },
+    /// Matching saved quick-launch bookmark entries.
+    BookmarkEntries {
+        /// Serialized bookmark item JSON objects.
+        items: Vec<serde_json::Value>,
+    },
+    /// Safe bounded text preview for a regular file.
+    FilePreview {
+        /// Canonical or requested file path.
+        path: String,
+        /// UTF-8 (lossy) file preview content.
+        content: String,
+        /// Whether the file content was truncated to the preview cap.
+        truncated: bool,
     },
 }
 
@@ -448,5 +498,67 @@ mod tests {
         drop(listener);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round_trips_launcher_and_preview_commands() {
+        let cases = vec![
+            Command::ListApps {
+                query: "term".into(),
+                limit: 10,
+            },
+            Command::ListCommands {
+                query: "git".into(),
+            },
+            Command::ListBookmarks {
+                query: "docs".into(),
+            },
+            Command::PreviewFile {
+                path: "/tmp/example.txt".into(),
+            },
+        ];
+        for (i, cmd) in cases.into_iter().enumerate() {
+            let (mut client, mut server) = duplex(4096);
+            let req = RequestEnvelope {
+                id: i as u64 + 1,
+                protocol_version: PROTOCOL_VERSION,
+                command: cmd,
+            };
+            assert!(write_frame(&mut client, PROTOCOL_VERSION, &req)
+                .await
+                .is_ok());
+            let decoded: Result<RequestEnvelope> = read_frame(&mut server, PROTOCOL_VERSION).await;
+            assert!(decoded.is_ok());
+        }
+
+        let responses = vec![
+            Response::AppEntries {
+                items: vec![serde_json::json!({"id": "demo.desktop"})],
+            },
+            Response::CommandEntries {
+                items: vec![serde_json::json!({"id": "cmd-1"})],
+            },
+            Response::BookmarkEntries {
+                items: vec![serde_json::json!({"id": "bm-1"})],
+            },
+            Response::FilePreview {
+                path: "/tmp/example.txt".into(),
+                content: "hello".into(),
+                truncated: false,
+            },
+        ];
+        for (i, resp) in responses.into_iter().enumerate() {
+            let (mut client, mut server) = duplex(4096);
+            let env = ResponseEnvelope {
+                id: i as u64 + 1,
+                protocol_version: PROTOCOL_VERSION,
+                response: resp,
+            };
+            assert!(write_frame(&mut client, PROTOCOL_VERSION, &env)
+                .await
+                .is_ok());
+            let decoded: Result<ResponseEnvelope> = read_frame(&mut server, PROTOCOL_VERSION).await;
+            assert!(decoded.is_ok());
+        }
     }
 }

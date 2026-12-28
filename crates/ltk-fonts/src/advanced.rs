@@ -47,10 +47,21 @@ pub struct GtkCssStatus {
 
 /// Maximum external Fontconfig files inspected when warning about overlapping `matrix` rules.
 const MAX_EXTERNAL_CONF_FILES: usize = 64;
+/// Maximum directory entries considered while sorting candidate external `.conf` files.
+const MAX_EXTERNAL_SCAN_CANDIDATES: usize = 1024;
 /// Maximum bytes read per external Fontconfig file when scanning for `matrix` rules.
 const MAX_EXTERNAL_CONF_BYTES: u64 = 64 * 1024;
 /// Private dot-prefixed directory under `conf.d/` storing taken-over user width rule backups.
 pub const TAKEOVER_BACKUP_DIR: &str = ".linuxtoolkit-takeover";
+
+/// Result of scanning external Fontconfig `matrix` rules under `conf.d/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalMatrixScan {
+    /// Matched external `matrix` rules sorted by filename (ascending Fontconfig order).
+    pub rules: Vec<ExternalMatrixRule>,
+    /// Whether the scan hit `MAX_EXTERNAL_CONF_FILES` or `MAX_EXTERNAL_SCAN_CANDIDATES` and skipped files.
+    pub truncated: bool,
+}
 
 /// Classification of an external user Fontconfig file containing a `matrix` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1014,18 +1025,63 @@ pub fn detect_external_matrix_rules(config_home: &Path) -> Vec<String> {
         .collect()
 }
 
+fn contains_matrix_attr(xml: &str) -> bool {
+    for (idx, _) in xml.match_indices("name") {
+        if idx > 0 {
+            let prev = xml[..idx].chars().next_back();
+            if !prev.is_some_and(|c| c.is_ascii_whitespace()) {
+                continue;
+            }
+        }
+        let rest = xml[idx + "name".len()..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq.chars().next() else {
+            continue;
+        };
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let value_rest = &after_eq[quote.len_utf8()..];
+        if value_rest
+            .strip_prefix("matrix")
+            .is_some_and(|tail| tail.starts_with(quote))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Performs detailed read-only analysis of external Fontconfig `matrix` rules under `conf.d/`.
+///
+/// Inspects at most `MAX_EXTERNAL_CONF_FILES` regular non-symlink `.conf` files (prioritizing
+/// higher-precedence filenames when capped). Call [`inspect_external_matrix_rules_report`] to
+/// check whether the directory scan was truncated.
 pub fn inspect_external_matrix_rules(config_home: &Path) -> Vec<ExternalMatrixRule> {
+    inspect_external_matrix_rules_report(config_home).rules
+}
+
+/// Performs detailed read-only analysis of external Fontconfig `matrix` rules under `conf.d/`,
+/// reporting whether the bounded directory scan skipped any candidate files.
+pub fn inspect_external_matrix_rules_report(config_home: &Path) -> ExternalMatrixScan {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
     let conf_dir = config_home.join("fontconfig").join("conf.d");
     let entries = match fs::read_dir(&conf_dir) {
         Ok(entries) => entries,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            return ExternalMatrixScan {
+                rules: Vec::new(),
+                truncated: false,
+            };
+        }
     };
-    let mut rules = Vec::new();
-    let mut inspected = 0usize;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut scan_overflow = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1044,10 +1100,18 @@ pub fn inspect_external_matrix_rules(config_home: &Path) -> Vec<ExternalMatrixRu
         {
             continue;
         }
-        if inspected >= MAX_EXTERNAL_CONF_FILES {
+        if candidates.len() >= MAX_EXTERNAL_SCAN_CANDIDATES {
+            scan_overflow = true;
             break;
         }
-        inspected += 1;
+        candidates.push((name_str.to_string(), path));
+    }
+    // Sort descending before bounding so higher-precedence Fontconfig files (e.g. `99-*`)
+    // are inspected first when a directory exceeds MAX_EXTERNAL_CONF_FILES.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let truncated = scan_overflow || candidates.len() > MAX_EXTERNAL_CONF_FILES;
+    let mut rules = Vec::new();
+    for (name_str, path) in candidates.into_iter().take(MAX_EXTERNAL_CONF_FILES) {
         let mut buf = Vec::new();
         let read_ok = fs::OpenOptions::new()
             .read(true)
@@ -1061,20 +1125,20 @@ pub fn inspect_external_matrix_rules(config_home: &Path) -> Vec<ExternalMatrixRu
             continue;
         };
         let stripped = strip_xml_comments(text);
-        if !(stripped.contains("name=\"matrix\"") || stripped.contains("name='matrix'")) {
+        if !contains_matrix_attr(&stripped) {
             continue;
         }
         let sha256 = ltk_core::sha256_hex(&buf);
-        let overrides_managed = name_str > FONTCONFIG_WIDTH_FILE;
+        let overrides_managed = name_str.as_str() > FONTCONFIG_WIDTH_FILE;
         rules.push(classify_external_matrix_rule(
-            name_str,
+            &name_str,
             &stripped,
             sha256,
             overrides_managed,
         ));
     }
     rules.sort_by(|a, b| a.file.cmp(&b.file));
-    rules
+    ExternalMatrixScan { rules, truncated }
 }
 
 fn xml_open_tag(input: &str) -> Option<&str> {
@@ -2273,6 +2337,60 @@ mod tests {
         assert!(manager.status().is_err());
         assert!(!regular_file_exists_nofollow(&gtk3_dir.join("gtk.css")));
         assert!(regular_file_exists_nofollow(&target));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn inspect_external_matrix_rules_handles_attr_whitespace_and_reports_truncation() {
+        let home = temp_home("ext-ws-trunc");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+
+        let spaced_xml = r#"<fontconfig>
+  <match target = "font">
+    <test name = "family" compare = "eq">
+      <string>Microsoft YaHei</string>
+    </test>
+    <edit name = "matrix" mode = "assign">
+      <matrix>
+        <double>0.88</double><double>0</double>
+        <double>0</double><double>1.0</double>
+      </matrix>
+    </edit>
+  </match>
+</fontconfig>"#;
+        let single_quoted_ws = "<fontconfig><match target='font'><edit name\t=\n'matrix' mode = 'assign'><matrix><double>0.92</double><double>0</double><double>0</double><double>1</double></matrix></edit></match></fontconfig>";
+        let false_positive = r#"<fontconfig><dummy filename = "matrix"/></fontconfig>"#;
+        assert!(fs::write(conf_dir.join("99-spaced.conf"), spaced_xml).is_ok());
+        assert!(fs::write(conf_dir.join("98-tabbed.conf"), single_quoted_ws).is_ok());
+        assert!(fs::write(conf_dir.join("97-false-positive.conf"), false_positive).is_ok());
+
+        let report = inspect_external_matrix_rules_report(&home);
+        assert!(!report.truncated);
+        assert_eq!(report.rules.len(), 2);
+        assert_eq!(report.rules[0].file, "98-tabbed.conf");
+        assert_eq!(report.rules[0].kind, ExternalRuleKind::SimpleGlobalWidth);
+        assert_eq!(report.rules[0].width_percent, Some(92));
+        assert_eq!(report.rules[1].file, "99-spaced.conf");
+        assert_eq!(report.rules[1].kind, ExternalRuleKind::SimpleFamilyWidth);
+        assert_eq!(report.rules[1].width_percent, Some(88));
+        assert_eq!(
+            report.rules[1].families,
+            vec!["Microsoft YaHei".to_string()]
+        );
+
+        // Adding enough dummy .conf files to exceed MAX_EXTERNAL_CONF_FILES must set `truncated`
+        // while still prioritizing higher-precedence `99-*` / `98-*` rules.
+        for i in 0..MAX_EXTERNAL_CONF_FILES {
+            let path = conf_dir.join(format!("00-pad-{i:02}.conf"));
+            assert!(fs::write(path, "<fontconfig/>").is_ok());
+        }
+        let capped = inspect_external_matrix_rules_report(&home);
+        assert!(capped.truncated);
+        assert_eq!(capped.rules.len(), 2);
+        assert_eq!(capped.rules[0].file, "98-tabbed.conf");
+        assert_eq!(capped.rules[1].file, "99-spaced.conf");
+
         let _ = fs::remove_dir_all(&home);
     }
 }
