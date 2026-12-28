@@ -5,22 +5,29 @@
 
 use rustix::net::netlink::{self, SocketAddrNetlink};
 use rustix::net::{
-    bind, recv, send, socket_with, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType,
+    bind, recvfrom, send, socket_with, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType,
 };
+use std::collections::VecDeque;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const NLMSG_HDR_LEN: usize = 16;
 const GENL_HDR_LEN: usize = 4;
 const NLA_HDR_LEN: usize = 4;
 const NLA_TYPE_MASK: u16 = 0x3fff;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const RECV_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_PENDING_FRAMES: usize = 16;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const GENL_ID_CTRL: u16 = 0x10;
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_DUMP: u16 = 0x300;
 
 const CTRL_CMD_GETFAMILY: u8 = 3;
@@ -102,13 +109,14 @@ pub struct ConnectWpa2Params<'a> {
 pub struct BssInfo {
     pub bssid: [u8; 6],
     pub frequency_mhz: u32,
+    pub rsn_ie: Vec<u8>,
 }
 
 /// Persistent `nl80211` socket owning a `P2P-client` association and control port.
 pub struct Nl80211Ctrl {
     sock: rustix::fd::OwnedFd,
     fam: u16,
-    pending_frames: Vec<Vec<u8>>,
+    pending_frames: VecDeque<Zeroizing<Vec<u8>>>,
 }
 
 impl Nl80211Ctrl {
@@ -117,7 +125,7 @@ impl Nl80211Ctrl {
         Ok(Self {
             sock,
             fam,
-            pending_frames: Vec::new(),
+            pending_frames: VecDeque::new(),
         })
     }
 
@@ -174,7 +182,8 @@ impl Nl80211Ctrl {
                 }
                 let mut bssid: Option<[u8; 6]> = None;
                 let mut freq: Option<u32> = None;
-                let mut ies_match = false;
+                let mut probe_rsn = None;
+                let mut beacon_rsn = None;
                 for (bt, bv) in parse_nlas(v) {
                     match bt {
                         NL80211_BSS_BSSID if bv.len() == 6 => {
@@ -183,21 +192,19 @@ impl Nl80211Ctrl {
                             bssid = Some(mac);
                         }
                         NL80211_BSS_FREQUENCY if bv.len() >= 4 => freq = Some(read_u32(bv)),
-                        NL80211_BSS_INFORMATION_ELEMENTS | NL80211_BSS_BEACON_IES
-                            if ie_ssid_matches(bv, target_ssid) =>
-                        {
-                            ies_match = true;
-                        }
+                        NL80211_BSS_INFORMATION_ELEMENTS => probe_rsn = bss_rsn_ie(bv, target_ssid),
+                        NL80211_BSS_BEACON_IES => beacon_rsn = bss_rsn_ie(bv, target_ssid),
                         _ => {}
                     }
                 }
-                if ies_match {
-                    if let (Some(bssid), Some(frequency_mhz)) = (bssid, freq) {
-                        return Ok(Some(BssInfo {
-                            bssid,
-                            frequency_mhz,
-                        }));
-                    }
+                if let (Some(bssid), Some(frequency_mhz), Some(rsn_ie)) =
+                    (bssid, freq, probe_rsn.or(beacon_rsn))
+                {
+                    return Ok(Some(BssInfo {
+                        bssid,
+                        frequency_mhz,
+                        rsn_ie: rsn_ie.to_vec(),
+                    }));
                 }
             }
         }
@@ -274,42 +281,33 @@ impl Nl80211Ctrl {
     pub fn recv_control_port_frame(
         &mut self,
         ifindex: u32,
-        timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
-        let deadline = std::time::Instant::now() + timeout;
-        let _ = rustix::net::sockopt::set_socket_timeout(
-            &self.sock,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(std::time::Duration::from_millis(500)),
-        );
-        loop {
-            if !self.pending_frames.is_empty() {
-                let raw = self.pending_frames.remove(0);
-                if let Some(frame) = extract_control_port_frame(&raw, ifindex) {
+        bssid: &[u8; 6],
+        timeout: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = Zeroizing::new([0u8; 4096]);
+        while Instant::now() < deadline {
+            while let Some(raw) = self.pending_frames.pop_front() {
+                if let Some(frame) = extract_control_port_frame(&raw, ifindex, bssid) {
                     return Ok(frame);
                 }
             }
-            if std::time::Instant::now() >= deadline {
-                return Err("timed out waiting for EAPOL-Key frame over nl80211".into());
-            }
-            let mut buf = [0u8; 4096];
-            let n = match recv(&self.sock, &mut buf, RecvFlags::empty()) {
-                Ok((n, _)) => n,
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(format!("nl80211 control port recv failed: {e}")),
+            let Some(n) = recv_kernel_datagram(&self.sock, &mut buf[..])? else {
+                continue;
             };
             let mut offset = 0usize;
             while offset + NLMSG_HDR_LEN <= n {
                 let nl_len = read_u32(&buf[offset..offset + 4]) as usize;
                 let nl_type = read_u16(&buf[offset + 4..offset + 6]);
+                let seq = read_u32(&buf[offset + 8..offset + 12]);
                 if nl_len < NLMSG_HDR_LEN || offset + nl_len > n {
                     break;
                 }
-                if nl_type == self.fam && offset + NLMSG_HDR_LEN + GENL_HDR_LEN <= offset + nl_len {
+                if seq == 0 && nl_type == self.fam && nl_len >= NLMSG_HDR_LEN + GENL_HDR_LEN {
                     let body = &buf[offset + NLMSG_HDR_LEN..offset + nl_len];
                     if body[0] == NL80211_CMD_CONTROL_PORT_FRAME {
                         if let Some(frame) =
-                            extract_control_port_frame(&body[GENL_HDR_LEN..], ifindex)
+                            extract_control_port_frame(&body[GENL_HDR_LEN..], ifindex, bssid)
                         {
                             return Ok(frame);
                         }
@@ -318,6 +316,7 @@ impl Nl80211Ctrl {
                 offset += align4(nl_len);
             }
         }
+        Err("timed out waiting for EAPOL-Key frame over nl80211".into())
     }
 
     pub fn install_pairwise_key(
@@ -327,7 +326,7 @@ impl Nl80211Ctrl {
         tk: &[u8; 16],
         cipher_suite: u32,
     ) -> Result<(), String> {
-        let mut attrs = Vec::new();
+        let mut attrs = Zeroizing::new(Vec::with_capacity(64));
         push_nla_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
         push_nla(&mut attrs, NL80211_ATTR_MAC, bssid);
         attrs.extend_from_slice(&nla_bytes(NL80211_ATTR_KEY_IDX, &[0u8]));
@@ -369,11 +368,11 @@ impl Nl80211Ctrl {
         &mut self,
         ifindex: u32,
         key_idx: u8,
-        gtk: &[u8],
+        gtk: &[u8; 16],
         rsc: &[u8; 8],
         cipher_suite: u32,
     ) -> Result<(), String> {
-        let mut attrs = Vec::new();
+        let mut attrs = Zeroizing::new(Vec::with_capacity(64));
         push_nla_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
         attrs.extend_from_slice(&nla_bytes(NL80211_ATTR_KEY_IDX, &[key_idx]));
         push_nla_u32(&mut attrs, NL80211_ATTR_KEY_TYPE, NL80211_KEYTYPE_GROUP);
@@ -445,36 +444,51 @@ impl Nl80211Ctrl {
     }
 }
 
-fn ie_ssid_matches(mut ies: &[u8], target: &[u8]) -> bool {
+fn bss_rsn_ie<'a>(mut ies: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
+    let mut ssid_matches = false;
+    let mut rsn = None;
     while ies.len() >= 2 {
         let id = ies[0];
         let len = ies[1] as usize;
-        if 2 + len > ies.len() {
-            break;
+        let (element, remaining) = ies.split_at_checked(2 + len)?;
+        match id {
+            0 => ssid_matches = &element[2..] == target,
+            0x30 => rsn = Some(element),
+            _ => {}
         }
-        if id == 0 {
-            return &ies[2..2 + len] == target;
-        }
-        ies = &ies[2 + len..];
+        ies = remaining;
     }
-    false
+    rsn.filter(|_| ssid_matches && ies.is_empty())
 }
 
-fn extract_control_port_frame(attrs_bytes: &[u8], expected_ifindex: u32) -> Option<Vec<u8>> {
-    let mut if_ok = false;
-    let mut frame: Option<Vec<u8>> = None;
-    for (t, v) in parse_nlas(attrs_bytes) {
-        if t == NL80211_ATTR_IFINDEX && v.len() >= 4 && read_u32(v) == expected_ifindex {
-            if_ok = true;
-        } else if t == NL80211_ATTR_FRAME {
-            frame = Some(v.to_vec());
+fn extract_control_port_frame(
+    attrs_bytes: &[u8],
+    expected_ifindex: u32,
+    bssid: &[u8; 6],
+) -> Option<Zeroizing<Vec<u8>>> {
+    let mut ifindex = None;
+    let mut mac = None;
+    let mut ethertype = None;
+    let mut frame = None;
+    for (kind, value) in parse_nlas(attrs_bytes) {
+        let slot = match kind {
+            NL80211_ATTR_IFINDEX => &mut ifindex,
+            NL80211_ATTR_MAC => &mut mac,
+            NL80211_ATTR_CONTROL_PORT_ETHERTYPE => &mut ethertype,
+            NL80211_ATTR_FRAME => &mut frame,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return None;
         }
     }
-    if if_ok {
-        frame
-    } else {
-        None
+    if ifindex? != expected_ifindex.to_ne_bytes()
+        || mac? != bssid
+        || ethertype? != ETH_P_PAE.to_ne_bytes()
+    {
+        return None;
     }
+    Some(Zeroizing::new(frame?.to_vec()))
 }
 
 fn nla_bytes(nla_type: u16, value: &[u8]) -> Vec<u8> {
@@ -500,11 +514,12 @@ fn open_genl() -> Result<(rustix::fd::OwnedFd, u16), String> {
         Some(netlink::GENERIC),
     )
     .map_err(|e| format!("cannot open NETLINK_GENERIC: {e}"))?;
-    let _ = rustix::net::sockopt::set_socket_timeout(
+    rustix::net::sockopt::set_socket_timeout(
         &sock,
         rustix::net::sockopt::Timeout::Recv,
-        Some(std::time::Duration::from_secs(3)),
-    );
+        Some(RECV_TIMEOUT),
+    )
+    .map_err(|e| format!("cannot set netlink receive timeout: {e}"))?;
     bind(&sock, &SocketAddrNetlink::new(0, 0)).map_err(|e| format!("netlink bind failed: {e}"))?;
     let mut attrs = Vec::new();
     push_nla(&mut attrs, CTRL_ATTR_FAMILY_NAME, b"nl80211\0");
@@ -737,7 +752,7 @@ fn nl_request(
     flags: u16,
     attrs: &[u8],
 ) -> Result<Vec<Vec<u8>>, String> {
-    let mut discard = Vec::new();
+    let mut discard = VecDeque::new();
     nl_request_buf(sock, nlmsg_type, cmd, flags, attrs, &mut discard)
 }
 
@@ -747,7 +762,7 @@ fn nl_request_buf(
     cmd: u8,
     flags: u16,
     attrs: &[u8],
-    pending_frames: &mut Vec<Vec<u8>>,
+    pending_frames: &mut VecDeque<Zeroizing<Vec<u8>>>,
 ) -> Result<Vec<Vec<u8>>, String> {
     static SEQ: OnceLock<Mutex<u32>> = OnceLock::new();
     let seq = {
@@ -758,7 +773,7 @@ fn nl_request_buf(
         cur
     };
     let total_len = NLMSG_HDR_LEN + GENL_HDR_LEN + attrs.len();
-    let mut msg = Vec::with_capacity(total_len);
+    let mut msg = Zeroizing::new(Vec::with_capacity(total_len));
     msg.extend_from_slice(&(total_len as u32).to_ne_bytes());
     msg.extend_from_slice(&nlmsg_type.to_ne_bytes());
     msg.extend_from_slice(&flags.to_ne_bytes());
@@ -771,59 +786,81 @@ fn nl_request_buf(
 
     send(sock, &msg, SendFlags::empty()).map_err(|e| format!("netlink send: {e}"))?;
     let is_dump = (flags & NLM_F_DUMP) == NLM_F_DUMP;
-    let mut buf = vec![0u8; 65536];
+    let needs_ack = (flags & NLM_F_ACK) != 0;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut buf = Zeroizing::new(vec![0u8; 65536]);
     let mut out = Vec::new();
-    loop {
-        let (n, _) =
-            recv(sock, &mut buf, RecvFlags::empty()).map_err(|e| format!("netlink recv: {e}"))?;
-        if n == 0 {
-            break;
-        }
+    while Instant::now() < deadline {
+        let Some(n) = recv_kernel_datagram(sock, &mut buf)? else {
+            continue;
+        };
         let mut offset = 0usize;
-        let mut done = false;
+        let mut complete = false;
         while offset + NLMSG_HDR_LEN <= n {
             let nl_len = read_u32(&buf[offset..offset + 4]) as usize;
             let nl_type = read_u16(&buf[offset + 4..offset + 6]);
+            let nl_flags = read_u16(&buf[offset + 6..offset + 8]);
             let nl_seq = read_u32(&buf[offset + 8..offset + 12]);
             if nl_len < NLMSG_HDR_LEN || offset + nl_len > n {
                 break;
             }
             if nl_seq != seq {
-                if nl_type == nlmsg_type && offset + NLMSG_HDR_LEN + GENL_HDR_LEN <= offset + nl_len
-                {
+                if nl_seq == 0 && nl_type == nlmsg_type && nl_len >= NLMSG_HDR_LEN + GENL_HDR_LEN {
                     let body = &buf[offset + NLMSG_HDR_LEN..offset + nl_len];
                     if body[0] == NL80211_CMD_CONTROL_PORT_FRAME {
-                        pending_frames.push(body[GENL_HDR_LEN..].to_vec());
+                        if pending_frames.len() == MAX_PENDING_FRAMES {
+                            pending_frames.pop_front();
+                        }
+                        pending_frames.push_back(Zeroizing::new(body[GENL_HDR_LEN..].to_vec()));
                     }
                 }
                 offset += align4(nl_len);
                 continue;
             }
             let body = &buf[offset + NLMSG_HDR_LEN..offset + nl_len];
-            if nl_type == NLMSG_DONE {
-                done = true;
-                break;
+            if nl_flags & NLM_F_DUMP_INTR != 0 {
+                return Err("nl80211 dump interrupted; retry the operation".into());
             }
-            if nl_type == NLMSG_ERROR {
-                if body.len() >= 4 {
-                    let err_code = i32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
-                    if err_code != 0 {
-                        return Err(format!("nl80211 errno {err_code}"));
-                    }
+            if nl_type == NLMSG_ERROR || (nl_type == NLMSG_DONE && is_dump) {
+                let err_code = body
+                    .first_chunk::<4>()
+                    .map(|bytes| i32::from_ne_bytes(*bytes))
+                    .ok_or("truncated nl80211 status")?;
+                if err_code != 0 {
+                    return Err(format!("nl80211 errno {err_code}"));
                 }
-                done = true;
-                break;
-            }
-            if body.len() >= GENL_HDR_LEN {
+                complete = nl_type == NLMSG_DONE || !is_dump;
+            } else if nl_type == nlmsg_type && body.len() >= GENL_HDR_LEN {
                 out.push(body[GENL_HDR_LEN..].to_vec());
+                complete |= !is_dump && !needs_ack;
             }
             offset += align4(nl_len);
         }
-        if done || !is_dump {
-            break;
+        if complete {
+            return Ok(out);
         }
     }
-    Ok(out)
+    Err(format!("nl80211 request {cmd} timed out"))
+}
+
+fn recv_kernel_datagram(
+    sock: &rustix::fd::OwnedFd,
+    buf: &mut [u8],
+) -> Result<Option<usize>, String> {
+    let capacity = buf.len();
+    let (n, source) = match recvfrom(sock, buf, RecvFlags::TRUNC) {
+        Ok((_, n, source)) => (n, source),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Ok(None),
+        Err(e) => return Err(format!("netlink recv: {e}")),
+    };
+    let source = source.and_then(|addr| SocketAddrNetlink::try_from(addr).ok());
+    if !source.is_some_and(|addr| addr.pid() == 0 && addr.groups() == 0) {
+        return Ok(None);
+    }
+    if n > capacity {
+        return Err("truncated kernel netlink datagram".into());
+    }
+    Ok(Some(n))
 }
 
 fn parse_nlas(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {
@@ -874,5 +911,48 @@ fn parse_cstr(bytes: &[u8]) -> Option<String> {
         None
     } else {
         std::str::from_utf8(trimmed).ok().map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_port_frame_requires_a_unique_matching_source() {
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut attrs = Vec::new();
+        push_nla_u32(&mut attrs, NL80211_ATTR_IFINDEX, 7);
+        push_nla(&mut attrs, NL80211_ATTR_MAC, &bssid);
+        push_nla(&mut attrs, NL80211_ATTR_FRAME, &[1, 3]);
+        assert!(extract_control_port_frame(&attrs, 7, &bssid).is_none());
+        push_nla(
+            &mut attrs,
+            NL80211_ATTR_CONTROL_PORT_ETHERTYPE,
+            &ETH_P_PAE.to_ne_bytes(),
+        );
+        assert_eq!(
+            extract_control_port_frame(&attrs, 7, &bssid)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some([1, 3].as_slice())
+        );
+        assert!(extract_control_port_frame(&attrs, 8, &bssid).is_none());
+        assert!(extract_control_port_frame(&attrs, 7, &[0; 6]).is_none());
+        push_nla(&mut attrs, NL80211_ATTR_MAC, &bssid);
+        assert!(extract_control_port_frame(&attrs, 7, &bssid).is_none());
+    }
+
+    #[test]
+    fn selected_bss_requires_rsn_information_and_matching_ssid() {
+        let mut ies = vec![0, 4, b'T', b'e', b's', b't'];
+        assert!(bss_rsn_ie(&ies, b"Test").is_none());
+        ies.extend_from_slice(&crate::rsna::RSN_IE_WPA2_PSK_CCMP);
+        assert_eq!(
+            bss_rsn_ie(&ies, b"Test"),
+            Some(crate::rsna::RSN_IE_WPA2_PSK_CCMP.as_slice())
+        );
+        assert!(bss_rsn_ie(&ies, b"Other").is_none());
+        assert!(bss_rsn_ie(&ies[..ies.len() - 1], b"Test").is_none());
     }
 }

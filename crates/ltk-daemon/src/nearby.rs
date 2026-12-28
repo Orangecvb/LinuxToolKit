@@ -21,6 +21,7 @@ pub(crate) enum CliAdvMode {
     Auto,
     Extended,
     Legacy,
+    Receive,
     GattOnly,
 }
 
@@ -30,6 +31,7 @@ impl From<CliAdvMode> for AdvMode {
             CliAdvMode::Auto => Self::Auto,
             CliAdvMode::Extended => Self::Extended,
             CliAdvMode::Legacy => Self::Legacy,
+            CliAdvMode::Receive => Self::Receive,
             CliAdvMode::GattOnly => Self::GattOnly,
         }
     }
@@ -159,8 +161,8 @@ pub(crate) enum Command {
         /// How long to remain discoverable in seconds (5..=600).
         #[arg(long, default_value_t = 60)]
         duration_secs: u64,
-        /// Advertising mode (`gatt-only` prints exact legacy `ADV_IND`+`SCAN_RSP` `btmgmt` command
-        /// for BlueZ 5.72; `auto` prefers single-PDU BLE 5 extended, which OriginOS 7 may drop).
+        /// Advertising mode. `receive` prefers separate advertising and scan-response frames.
+        /// `gatt-only` prints the frames for diagnostics without registering a broadcast.
         #[arg(long, value_enum, default_value_t = CliAdvMode::Auto)]
         mode: CliAdvMode,
     },
@@ -173,6 +175,9 @@ pub(crate) enum Command {
         /// Seconds to wait for a phone to connect (5..=600).
         #[arg(long, default_value_t = 120)]
         wait_secs: u64,
+        /// Advertising mode. The default uses BlueZ split advertising when supported.
+        #[arg(long, value_enum, default_value_t = CliAdvMode::Receive)]
+        advertise_mode: CliAdvMode,
         /// Explicitly allow temporarily leaving the current Wi-Fi network (single-NIC hosts).
         #[arg(long)]
         approve_network_disconnect: bool,
@@ -355,6 +360,29 @@ fn transfer_result<T>(
                 Err(transfer) => Err(format!("{transfer}; {cleanup}")),
             }
         }
+    }
+}
+
+pub(crate) fn require_receive_band(
+    policy: ltk_core::TransferPolicyMode,
+    frequency_mhz: Option<u32>,
+) -> Result<(), String> {
+    use ltk_nearby::WifiBand;
+    let required = match policy {
+        ltk_core::TransferPolicyMode::Band24Only => WifiBand::Ghz2_4,
+        ltk_core::TransferPolicyMode::Band5Only => WifiBand::Ghz5,
+        _ => return Ok(()),
+    };
+    match frequency_mhz {
+        Some(mhz) if WifiBand::from_freq_mhz(mhz) == Some(required) => Ok(()),
+        Some(mhz) => Err(format!(
+            "Receive requires {}, but the group is on {mhz} MHz",
+            required.label()
+        )),
+        None => Err(format!(
+            "Receive requires {}, but the group frequency could not be verified",
+            required.label()
+        )),
     }
 }
 
@@ -692,7 +720,7 @@ pub(crate) async fn send_files_keep_network(
     ensure_remember_rule_before_helper(state_dir, request.remember_auth).await?;
 
     let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
-    let mut last_err = String::new();
+    let mut attempt_errors = Vec::new();
     let mut active: Option<(KeepNetHelper, PreparedP2pGroup, ltk_nearby::BandCandidate)> = None;
     let mut fallback_from: Option<u32> = None;
     let mut fallback_reason: Option<String> = None;
@@ -706,15 +734,37 @@ pub(crate) async fn send_files_keep_network(
             "channel": candidate.channel,
             "band": candidate.band.label(),
             "concurrency_kind": candidate.concurrency_kind,
+            "conditional_ir_concurrent": candidate.conditional_ir_concurrent,
         }));
         match KeepNetHelper::spawn(freq, request.channel_width, request.cancel, &session_id).await {
             Ok((helper, group)) => {
+                if ltk_nearby::WifiBand::from_freq_mhz(group.frequency_mhz) != Some(candidate.band)
+                {
+                    let err = format!(
+                        "Wi-Fi Direct group reported {} MHz after a {} MHz request, outside the selected {} band",
+                        group.frequency_mhz,
+                        freq,
+                        candidate.band.label(),
+                    );
+                    return transfer_result(
+                        Err(err),
+                        helper.shutdown().await.map_err(ltk_nearby::NearbyError::Io),
+                    );
+                }
                 active = Some((helper, group, candidate.clone()));
                 break;
             }
-            Err(err) => {
+            Err(mut err) => {
                 if request.cancel.is_cancelled() || is_auth_cancel_or_denied(&err) {
                     return Err(err);
+                }
+                if candidate.conditional_ir_concurrent
+                    && err.contains("wpa_supplicant rejected P2P_GROUP_ADD:")
+                {
+                    err.push_str(concat!(
+                        ". This channel advertises NO_IR with conditional IR_CONCURRENT, ",
+                        "which requires support from the system wireless stack",
+                    ));
                 }
                 if request.remember_peer_band {
                     band_history.record_failure(&peer_key, freq);
@@ -728,17 +778,16 @@ pub(crate) async fn send_files_keep_network(
                     "failed_frequency_mhz": freq,
                     "reason": err,
                 }));
-                last_err = err;
+                attempt_errors.push(format!("{freq} MHz: {err}"));
             }
         }
     }
 
     let Some((helper, group, chosen)) = active else {
-        return Err(if last_err.is_empty() {
-            "all eligible keep-network Wi-Fi Direct candidates failed".into()
-        } else {
-            last_err
-        });
+        return Err(format!(
+            "All keep-network Wi-Fi Direct group attempts failed. {}",
+            attempt_errors.join(" | "),
+        ));
     };
 
     let has_delegated_caller = std::env::var_os("PKEXEC_UID").is_some()
@@ -1406,14 +1455,8 @@ pub(crate) async fn dispatch(
                 let legacy_scan_rsp_hex = ltk_nearby::encode_hex(
                     &ltk_nearby::encode_legacy_scan_rsp(sender_id, &display_name),
                 );
-                let idx = handle.adapter_index().unwrap_or(0);
-                info["legacy_adv_payload_hex"] =
-                    serde_json::Value::String(legacy_adv_payload_hex.clone());
-                info["legacy_scan_rsp_hex"] =
-                    serde_json::Value::String(legacy_scan_rsp_hex.clone());
-                info["btmgmt_cmd"] = serde_json::Value::String(format!(
-                    "sudo btmgmt --index {idx} clr-adv 2>/dev/null || true; sudo btmgmt --index {idx} add-ext-adv-params -c -g -r 160 -x 200 -t 0 2 && sudo btmgmt --index {idx} add-ext-adv-data -d {legacy_adv_payload_hex} -s {legacy_scan_rsp_hex} 2"
-                ));
+                info["legacy_adv_payload_hex"] = serde_json::Value::String(legacy_adv_payload_hex);
+                info["legacy_scan_rsp_hex"] = serde_json::Value::String(legacy_scan_rsp_hex);
             }
             println!("{info}");
             let deadline = tokio::time::sleep(Duration::from_secs(secs));
@@ -1444,6 +1487,7 @@ pub(crate) async fn dispatch(
         Command::Receive {
             name,
             wait_secs,
+            advertise_mode,
             approve_network_disconnect,
             approve_self_signed_tls,
             yes,
@@ -1464,26 +1508,34 @@ pub(crate) async fn dispatch(
             let (mut handle, sender_id) = ltk_nearby::start_mta_advertiser_with_mode(
                 &display_name,
                 secs as u16,
-                AdvMode::GattOnly,
+                advertise_mode.into(),
                 tx,
             )
             .await
             .map_err(|e| e.to_string())?;
-            let adv_payload =
-                ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_adv_payload(sender_id));
-            let scan_rsp = ltk_nearby::encode_hex(&ltk_nearby::encode_legacy_scan_rsp(
-                sender_id,
-                &display_name,
-            ));
-            let idx = handle.adapter_index().unwrap_or(0);
-            println!(
-                "{}",
-                serde_json::json!({
-                    "waiting_for_phone": true,
-                    "gatt_server": true,
-                    "btmgmt_cmd": format!("sudo btmgmt --index {idx} clr-adv 2>/dev/null || true; sudo btmgmt --index {idx} add-ext-adv-params -c -g -r 160 -x 200 -t 0 2 && sudo btmgmt --index {idx} add-ext-adv-data -d {adv_payload} -s {scan_rsp} 2"),
-                })
-            );
+            let advertising = handle.active_mode() != "gatt_only";
+            let mut info = serde_json::json!({
+                "waiting_for_phone": true,
+                "gatt_server": true,
+                "advertising": advertising,
+                "adapter_path": handle.adapter_path(),
+                "adv_mode": handle.active_mode(),
+                "name_frame_active": handle.name_frame_active(),
+            });
+            if !advertising {
+                info["legacy_adv_payload_hex"] = serde_json::Value::String(ltk_nearby::encode_hex(
+                    &ltk_nearby::encode_legacy_adv_payload(sender_id),
+                ));
+                info["legacy_scan_rsp_hex"] = serde_json::Value::String(ltk_nearby::encode_hex(
+                    &ltk_nearby::encode_legacy_scan_rsp(sender_id, &display_name),
+                ));
+                if matches!(advertise_mode, CliAdvMode::Receive) {
+                    info["discovery_error"] = serde_json::Value::String(
+                        "BlueZ does not support the MTA scan response; automatic phone discovery is unavailable".into(),
+                    );
+                }
+            }
+            println!("{info}");
             let hs = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(ltk_nearby::NearbyError::Cancelled.to_string()),
@@ -1587,7 +1639,12 @@ pub(crate) async fn dispatch(
                                 let _ = mark_remember_rule_installed(&paths.state_dir);
                             }
                         }
-                        let actual_freq = client.frequency_mhz.or(peer_freq_mhz);
+                        let actual_freq = client.frequency_mhz;
+                        if let Err(err) = require_receive_band(cfg.nearby.transfer_policy, actual_freq) {
+                            zeroize::Zeroize::zeroize(&mut ssid);
+                            zeroize::Zeroize::zeroize(&mut psk);
+                            return transfer_result(Err(err), helper.shutdown().await.map_err(ltk_nearby::NearbyError::Io));
+                        }
                         println!(
                             "{}",
                             serde_json::json!({
@@ -1597,6 +1654,7 @@ pub(crate) async fn dispatch(
                                 "interface": client.group_ifname,
                                 "local_ip": client.local_ip.to_string(),
                                 "frequency_mhz": actual_freq,
+                                "peer_requested_frequency_mhz": peer_freq_mhz,
                                 "channel": actual_freq.and_then(ltk_nearby::freq_to_channel),
                                 "width_mhz": client.width_mhz,
                                 "subnet_collisions": client.subnet_collisions,
@@ -1630,6 +1688,11 @@ pub(crate) async fn dispatch(
                         }
                     }
                     Err(keep_err) => {
+                        if let Err(band_err) = require_receive_band(cfg.nearby.transfer_policy, None) {
+                            zeroize::Zeroize::zeroize(&mut ssid);
+                            zeroize::Zeroize::zeroize(&mut psk);
+                            return Err(format!("{keep_err}; {band_err}. The legacy STA switch does not report the group frequency."));
+                        }
                         if !approve_network_disconnect || cancel.is_cancelled() {
                             zeroize::Zeroize::zeroize(&mut ssid);
                             zeroize::Zeroize::zeroize(&mut psk);
@@ -1667,7 +1730,7 @@ pub(crate) async fn dispatch(
                                 "event": "p2p_network_joined",
                                 "keep_network": false,
                                 "role": "STA-switch",
-                                "frequency_mhz": peer_freq_mhz,
+                                "peer_requested_frequency_mhz": peer_freq_mhz,
                                 "elapsed_ms": handshake_at.elapsed().as_millis() as u64,
                                 "peer_go_ip": session.peer_go_ip.to_string(),
                             })

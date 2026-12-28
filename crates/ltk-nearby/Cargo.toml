@@ -18,7 +18,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 getrandom.workspace = true
 ltk-core.workspace = true
 openssl = "0.10"
-p256 = { version = "0.13", features = ["ecdh", "pkcs8"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "std"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

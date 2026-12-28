@@ -155,30 +155,22 @@ fn perform_wpa2_handshake(
     spa: &[u8; 6],
     ssid: &[u8],
     psk: &[u8],
+    advertised_rsn_ie: &[u8],
 ) -> Result<(), String> {
     let pmk = rsna::pbkdf2_pmk(psk, ssid);
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
     // Receive EAPOL-Key Message 1/4.
-    let m1 = loop {
+    let mut m1 = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("timed out waiting for EAPOL-Key Message 1/4".into());
         }
-        let raw = ctrl.recv_control_port_frame(ifindex, remaining)?;
+        let raw = ctrl.recv_control_port_frame(ifindex, bssid, remaining)?;
         let Ok(parsed) = rsna::parse_eapol_key(&raw) else {
             continue;
         };
-        let is_m1 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
-            && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
-            && (parsed.key_info & rsna::KEY_INFO_MIC) == 0;
-        if is_m1 {
-            let ver = parsed.key_info & rsna::KEY_INFO_VERSION_MASK;
-            if ver != rsna::KEY_INFO_VERSION_HMAC_SHA1_AES {
-                return Err(format!(
-                    "unsupported EAPOL-Key descriptor version {ver} (expected WPA2 HMAC-SHA1/AES=2)"
-                ));
-            }
+        if parsed.is_m1() {
             break parsed;
         }
     };
@@ -193,14 +185,16 @@ fn perform_wpa2_handshake(
     kek.copy_from_slice(&ptk[16..32]);
     tk.copy_from_slice(&ptk[32..48]);
 
-    let m2 = rsna::build_m2_frame(
-        m1.protocol_version,
-        &m1.replay_counter,
-        &snonce,
-        &rsna::RSN_IE_WPA2_PSK_CCMP,
-        &kck,
-    );
-    ctrl.send_control_port_frame(ifindex, bssid, &m2, true)?;
+    let build_m2 = |m1: &rsna::EapolKeyFrame| {
+        rsna::build_m2_frame(
+            m1.protocol_version,
+            &m1.replay_counter,
+            &snonce,
+            &rsna::RSN_IE_WPA2_PSK_CCMP,
+            &kck,
+        )
+    };
+    ctrl.send_control_port_frame(ifindex, bssid, &build_m2(&m1), true)?;
 
     // Receive and verify EAPOL-Key Message 3/4.
     let m3 = loop {
@@ -208,35 +202,24 @@ fn perform_wpa2_handshake(
         if remaining.is_zero() {
             return Err("timed out waiting for EAPOL-Key Message 3/4".into());
         }
-        let raw = ctrl.recv_control_port_frame(ifindex, remaining)?;
+        let raw = ctrl.recv_control_port_frame(ifindex, bssid, remaining)?;
         let Ok(parsed) = rsna::parse_eapol_key(&raw) else {
             continue;
         };
-        let is_m3 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
-            && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
-            && (parsed.key_info & rsna::KEY_INFO_MIC) != 0
-            && (parsed.key_info & rsna::KEY_INFO_INSTALL) != 0;
-        if !is_m3 {
-            // Re-send M2 if the GO retried M1 before processing M2.
-            let is_m1 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
-                && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
-                && (parsed.key_info & rsna::KEY_INFO_MIC) == 0;
-            if is_m1 {
-                let _ = ctrl.send_control_port_frame(ifindex, bssid, &m2, true);
-            }
+        if parsed.is_m1_retry_of(&m1) {
+            // Keep the candidate PTK and acknowledge the retry's own replay counter.
+            ctrl.send_control_port_frame(ifindex, bssid, &build_m2(&parsed), true)?;
+            m1 = parsed;
             continue;
         }
-        rsna::verify_mic_sha1_128(&kck, &raw)?;
-        break parsed;
+        if parsed.is_m3_for(&m1) && rsna::verify_mic_sha1_128(&kck, &raw).is_ok() {
+            break parsed;
+        }
     };
 
     // Unwrap GTK from M3 encrypted key data.
-    let key_data = if (m3.key_info & rsna::KEY_INFO_ENC_KEY_DATA) != 0 {
-        rsna::aes_key_unwrap(&kek, &m3.key_data)?
-    } else {
-        Zeroizing::new(m3.key_data.clone())
-    };
-    let (gtk_id, gtk) = rsna::extract_gtk_kde(&key_data)?;
+    let key_data = rsna::aes_key_unwrap(&kek, &m3.key_data)?;
+    let (gtk_id, gtk) = rsna::validate_m3_key_data(&key_data, advertised_rsn_ie)?;
 
     // Send M4/4 before installing the pairwise key (or unencrypted on control port).
     let m4 = rsna::build_m4_frame(m3.protocol_version, &m3.replay_counter, &kck);
@@ -325,6 +308,7 @@ pub async fn start_p2p_client(
             &spa,
             &ssid_bytes,
             &psk_bytes,
+            &bss.rsn_ie,
         )?;
 
         // Obtain IPv4 lease strictly isolated from default route and DNS.
@@ -359,12 +343,16 @@ pub async fn start_p2p_client(
                     return Err(err);
                 }
                 let status = Command::new(IP_BIN)
-                    .args(["route", "replace", &host, "dev", ifname, "scope", "link"])
+                    .args(["route", "add", &host, "dev", ifname, "scope", "link"])
                     .env_clear()
                     .status();
-                if status.is_ok_and(|s| s.success()) {
-                    handle.host_route_added = true;
+                if !status.is_ok_and(|s| s.success()) {
+                    let _ = handle.stop().await;
+                    return Err(format!(
+                        "could not add isolated peer route {host} on {ifname}"
+                    ));
                 }
+                handle.host_route_added = true;
             }
             handle.subnet_collisions = out.collisions;
             if let Ok(radio) = nl::query_iface_radio(ifname) {

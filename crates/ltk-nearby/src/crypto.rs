@@ -42,7 +42,7 @@ impl BleEcdhKeypair {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed)
             .map_err(|err| NearbyError::Security(format!("CSPRNG failed for P-256 key: {err}")))?;
-        let secret = SecretKey::from_bytes((&seed).into()).map_err(|_| {
+        let secret = SecretKey::from_slice(&seed).map_err(|_| {
             seed.zeroize();
             NearbyError::Security("failed to derive valid P-256 secret key".into())
         });
@@ -74,7 +74,7 @@ impl BleEcdhKeypair {
         let shared = diffie_hellman(self.secret.to_nonzero_scalar(), peer_pub.as_affine());
         let raw = shared.raw_secret_bytes();
         let mut key = [0u8; 32];
-        key.copy_from_slice(raw.as_slice());
+        key.copy_from_slice(raw);
         Ok(MtaAesCtrCipher { key })
     }
 }

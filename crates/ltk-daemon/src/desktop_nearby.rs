@@ -1,12 +1,15 @@
 //! File selection and send jobs for the existing GNOME desktop service.
 
-use crate::nearby::{send_files, send_files_keep_network, spawn_keep_network_client, SendRequest};
+use crate::nearby::{
+    require_receive_band, send_files, send_files_keep_network, spawn_keep_network_client,
+    SendRequest,
+};
 use ltk_core::{
     read_file_bounded_nofollow, AppConfig, AppPaths, CancellationSource, KeepNetworkAuthorization,
     NearbyConfig,
 };
 use ltk_nearby::{
-    enabled_vendor_set, receive_from_p2p_sender_with_confirmation, scan_mta_peers,
+    enabled_vendor_set, receive_from_p2p_sender_with_progress, scan_mta_peers,
     stage_files_for_send, start_mta_advertiser_with_mode, AdvMode, DiscoveredPeer, HotspotBand,
     ReceiveOptions, StagedSendFile, TlsPeerPolicy,
 };
@@ -158,19 +161,17 @@ impl NearbyDesktop {
             "names": batch.files.iter().take(6).map(|file| file.name.as_str()).collect::<Vec<_>>(),
             "bytes": batch.files.iter().map(|file| file.size_bytes).sum::<u64>(),
         }));
-        let visible = state
-            .job
-            .as_ref()
-            .is_some_and(|job| job.direction == "in" && !job.cancelling);
         let phase = state.job.as_ref().map(|job| {
             if job.cancelling {
                 "cancelling"
             } else if job.direction == "in" {
                 match job.phase.load(Ordering::Relaxed) {
-                    0 => "waiting_for_sender",
+                    0 => "starting_advertising",
                     1 => "connecting",
                     2 => "awaiting_confirmation",
-                    _ => "receiving",
+                    3 => "receiving",
+                    4 => "waiting_for_sender",
+                    _ => "gatt_only",
                 }
             } else {
                 match job.phase.load(Ordering::Relaxed) {
@@ -181,33 +182,27 @@ impl NearbyDesktop {
                 }
             }
         });
-        let progress = state
-            .job
-            .as_ref()
-            .and_then(|job| job.progress.as_ref())
-            .and_then(|(written, total)| {
-                let written = written.load(Ordering::Relaxed);
-                (written > 0).then(|| (written.saturating_mul(100) / (*total).max(1)).min(99))
-            });
-        let speed_bps = state
-            .job
-            .as_ref()
-            .and_then(|job| {
-                job.progress.as_ref().map(|(w, _)| {
-                    (
-                        w.load(Ordering::Relaxed),
-                        job.started_at.elapsed().as_secs_f64(),
-                    )
-                })
-            })
-            .and_then(|(bytes, secs)| {
-                (bytes > 0 && secs >= 0.25).then_some((bytes as f64 / secs) as u64)
-            });
-        let eta_secs = state.job.as_ref().and_then(|job| {
-            let (w, total) = job.progress.as_ref()?;
-            let done = w.load(Ordering::Relaxed);
-            let bps = speed_bps?;
-            (bps > 0 && *total > done).then_some((*total - done) / bps)
+        let visible = phase == Some("waiting_for_sender");
+        let measured = state.job.as_ref().and_then(|job| {
+            let (written, total) = job.progress.as_ref()?;
+            Some((
+                written.load(Ordering::Relaxed),
+                *total,
+                job.started_at.elapsed().as_secs_f64(),
+            ))
+        });
+        let progress = measured.and_then(|(bytes, total, _)| {
+            bytes
+                .saturating_mul(100)
+                .checked_div(total)
+                .map(|pct| pct.min(99))
+        });
+        let speed_bps = measured.and_then(|(bytes, _, secs)| {
+            (bytes > 0 && secs >= 0.25).then_some((bytes as f64 / secs) as u64)
+        });
+        let eta_secs = measured.and_then(|(bytes, total, _)| {
+            let bps = speed_bps.filter(|&bps| bps > 0)?;
+            (total > bytes).then(|| (total - bytes).div_ceil(bps))
         });
         let radio = state
             .job
@@ -582,6 +577,7 @@ impl NearbyDesktop {
         let task_phase = phase.clone();
         let radio_info = Arc::new(std::sync::Mutex::new(None));
         let task_radio = radio_info.clone();
+        let progress = Arc::new(AtomicU64::new(0));
         let controller = self.clone();
         let dest = expand_home_path(&cfg.download_dir);
         let handle = tokio::spawn(async move {
@@ -595,17 +591,24 @@ impl NearbyDesktop {
                 let (mut adv, _sender_id) = start_mta_advertiser_with_mode(
                     &cfg.device_name,
                     RECEIVE_WAIT_SECS as u16,
-                    AdvMode::GattOnly,
+                    AdvMode::Receive,
                     tx,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                let using_external_advertisement = adv.active_mode() == "gatt_only";
+                task_phase.store(if using_external_advertisement { 5 } else { 4 }, Ordering::Relaxed);
+                controller.publish(&signal).await;
                 let hs = tokio::select! {
                     biased;
                     _ = token.cancelled() => Err("Receive cancelled.".to_string()),
                     hs = rx.recv() => hs.ok_or_else(|| "Phone handshake channel closed.".to_string()),
                     _ = tokio::time::sleep(Duration::from_secs(RECEIVE_WAIT_SECS)) => {
-                        Err("No phone connected before visibility timeout.".to_string())
+                        Err(if using_external_advertisement {
+                            "BlueZ does not support the MTA scan response. Automatic phone discovery is unavailable.".to_string()
+                        } else {
+                            "No phone connected before visibility timeout.".to_string()
+                        })
                     }
                 };
                 let hs = match hs {
@@ -679,6 +682,7 @@ impl NearbyDesktop {
                         let offer_controller = controller.clone();
                         let offer_signal = signal.clone();
                         let offer_phase = task_phase.clone();
+                        let offer_progress = Arc::clone(&progress);
                         let sender_fallback = sender_label.clone();
                         async move {
                             let (decision_tx, decision_rx) = oneshot::channel();
@@ -705,7 +709,7 @@ impl NearbyDesktop {
                                 }
                                 state.incoming = Some(IncomingOfferState {
                                     id: req_id,
-                                    device: device_name,
+                                    device: device_name.clone(),
                                     file_count: offer_count,
                                     total_bytes: offer_bytes,
                                     primary_file,
@@ -721,9 +725,12 @@ impl NearbyDesktop {
                             {
                                 let mut state = offer_controller.state.lock().await;
                                 state.incoming = None;
-                            }
-                            if accepted {
-                                offer_phase.store(3, Ordering::Relaxed);
+                                if let Some(job) = state.job.as_mut().filter(|_| accepted) {
+                                    job.device = device_name;
+                                    job.started_at = Instant::now();
+                                    job.progress = Some((offer_progress, offer_bytes));
+                                    offer_phase.store(3, Ordering::Relaxed);
+                                }
                             }
                             offer_controller.publish(&offer_signal).await;
                             accepted
@@ -732,7 +739,13 @@ impl NearbyDesktop {
 
                     match keep_attempt {
                         Ok((helper, client)) => {
-                            let actual_freq = client.frequency_mhz.or(peer_freq_mhz);
+                            let actual_freq = client.frequency_mhz;
+                            if let Err(err) = require_receive_band(cfg.transfer_policy, actual_freq) {
+                                return Err(match helper.shutdown().await {
+                                    Ok(()) => err,
+                                    Err(cleanup) => format!("{err}; P2P-client teardown failed: {cleanup}"),
+                                });
+                            }
                             if let Ok(mut guard) = task_radio.lock() {
                                 *guard = Some(json!({
                                     "event": "p2p_network_joined",
@@ -740,6 +753,7 @@ impl NearbyDesktop {
                                     "role": "P2P-client",
                                     "interface": client.group_ifname,
                                     "frequency_mhz": actual_freq,
+                                    "peer_requested_frequency_mhz": peer_freq_mhz,
                                     "channel": actual_freq.and_then(ltk_nearby::freq_to_channel),
                                     "band": actual_freq.and_then(ltk_nearby::WifiBand::from_freq_mhz).map(|b| b.label()),
                                     "width_mhz": client.width_mhz,
@@ -758,8 +772,11 @@ impl NearbyDesktop {
                                     approved_for_session: true,
                                 },
                             };
-                            let outcome = receive_from_p2p_sender_with_confirmation(
-                                &opts, &token, confirm_fn,
+                            let written = Arc::clone(&progress);
+                            let outcome = receive_from_p2p_sender_with_progress(
+                                &opts, &token, confirm_fn, move |bytes| {
+                                    written.fetch_add(bytes, Ordering::Relaxed);
+                                },
                             )
                             .await
                             .map_err(|e| e.to_string());

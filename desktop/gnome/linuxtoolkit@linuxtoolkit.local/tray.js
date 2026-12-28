@@ -210,7 +210,7 @@ export class TrayLayer {
         this._nearby.menu.removeAll();
         const note = text => this._nearby.menu.addAction(text, null, null).setSensitive(false);
         const state = status.available
-            ? (status.visible ? 'Visible to nearby devices (GattOnly)' : 'Visibility off')
+            ? (status.visible ? 'Visible to nearby devices' : 'Visibility off')
             : 'Off · built-in phone sharing unavailable';
         note(state);
         if (!status.available)
@@ -226,13 +226,17 @@ export class TrayLayer {
                 ? ` · ${radio.band ?? (radio.frequency_mhz >= 5000 ? '5 GHz' : '2.4 GHz')} Ch ${radio.channel ?? '?'}${radio.width_mhz ? ` (${radio.width_mhz}MHz)` : ''}`
                 : '';
             const netKept = radio
-                ? (radio.keep_network ? ' · Wi-Fi kept' : ' · Wi-Fi switched')
+                ? (radio.keep_network ? ' · Keep-network mode' : ' · Temporary Wi-Fi switch')
                 : '';
             const label = status.phase === 'waiting_for_phone' && status.progress !== null
                 ? `Sending · ${status.progress}%${speed}${eta}${bandInfo}${netKept}`
-                : status.phase === 'receiving' && status.progress !== null
-                    ? `Receiving · ${status.progress}%${speed}${eta}${bandInfo}${netKept}`
-                    : status.phase === 'waiting_for_sender'
+                : status.phase === 'receiving'
+                    ? `Receiving${status.progress === null ? '' : ` · ${status.progress}%`}${speed}${eta}${bandInfo}${netKept}`
+                    : status.phase === 'gatt_only'
+                        ? 'Automatic phone discovery unavailable on this BlueZ version'
+                        : status.phase === 'starting_advertising'
+                            ? 'Starting Nearby visibility…'
+                            : status.phase === 'waiting_for_sender'
                         ? 'Waiting for sender phone…'
                         : status.phase === 'awaiting_confirmation'
                             ? 'Confirm incoming transfer…'

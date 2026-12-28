@@ -33,7 +33,6 @@ pub const CIPHER_SUITE_CCMP128: u32 = 0x000f_ac04;
 /// IEEE 802.11 AKM suite selector for PSK (`00-0F-AC:2`).
 pub const AKM_SUITE_PSK: u32 = 0x000f_ac02;
 
-pub const KEY_INFO_VERSION_MASK: u16 = 0x0007;
 pub const KEY_INFO_VERSION_HMAC_SHA1_AES: u16 = 2;
 pub const KEY_INFO_PAIRWISE: u16 = 1 << 3;
 pub const KEY_INFO_INSTALL: u16 = 1 << 6;
@@ -41,16 +40,37 @@ pub const KEY_INFO_ACK: u16 = 1 << 7;
 pub const KEY_INFO_MIC: u16 = 1 << 8;
 pub const KEY_INFO_SECURE: u16 = 1 << 9;
 pub const KEY_INFO_ENC_KEY_DATA: u16 = 1 << 12;
+const M1_KEY_INFO: u16 = KEY_INFO_VERSION_HMAC_SHA1_AES | KEY_INFO_PAIRWISE | KEY_INFO_ACK;
+const M3_KEY_INFO: u16 =
+    M1_KEY_INFO | KEY_INFO_INSTALL | KEY_INFO_MIC | KEY_INFO_SECURE | KEY_INFO_ENC_KEY_DATA;
+const EAPOL_KEY_HEADER_LEN: usize = 99;
 
 /// Parsed EAPOL-Key frame (without Ethernet or 802.11 header).
-#[derive(Debug, Clone)]
 pub struct EapolKeyFrame {
     pub protocol_version: u8,
-    pub key_info: u16,
     pub replay_counter: [u8; 8],
     pub nonce: [u8; 32],
     pub rsc: [u8; 8],
-    pub key_data: Vec<u8>,
+    pub key_data: Zeroizing<Vec<u8>>,
+    key_info: u16,
+    key_len: u16,
+}
+
+impl EapolKeyFrame {
+    pub fn is_m1(&self) -> bool {
+        self.key_info == M1_KEY_INFO && self.key_len == 16 && self.nonce != [0; 32]
+    }
+
+    pub fn is_m1_retry_of(&self, m1: &Self) -> bool {
+        self.is_m1() && self.nonce == m1.nonce && self.replay_counter >= m1.replay_counter
+    }
+
+    pub fn is_m3_for(&self, m1: &Self) -> bool {
+        self.key_info == M3_KEY_INFO
+            && self.key_len == 16
+            && self.nonce == m1.nonce
+            && self.replay_counter > m1.replay_counter
+    }
 }
 
 fn new_hmac(key: &[u8]) -> Result<HmacSha1, String> {
@@ -68,14 +88,14 @@ pub fn pbkdf2_pmk(passphrase: &[u8], ssid: &[u8]) -> Zeroizing<[u8; 32]> {
         };
         mac.update(ssid);
         mac.update(&block_idx.to_be_bytes());
-        let mut u: [u8; 20] = mac.finalize().into_bytes().into();
-        let mut t = u;
+        let mut u = Zeroizing::new(<[u8; 20]>::from(mac.finalize().into_bytes()));
+        let mut t = Zeroizing::new(*u);
         for _ in 1..4096 {
             let Ok(mut mac_i) = new_hmac(passphrase) else {
                 return pmk;
             };
-            mac_i.update(&u);
-            u = mac_i.finalize().into_bytes().into();
+            mac_i.update(&u[..]);
+            *u = mac_i.finalize().into_bytes().into();
             for (ti, ui) in t.iter_mut().zip(u.iter()) {
                 *ti ^= *ui;
             }
@@ -123,7 +143,7 @@ pub fn derive_ptk(
         mac.update(label);
         mac.update(&b[..]);
         mac.update(&[counter]);
-        let digest: [u8; 20] = mac.finalize().into_bytes().into();
+        let digest = Zeroizing::new(<[u8; 20]>::from(mac.finalize().into_bytes()));
         let take = (48 - offset).min(20);
         out[offset..offset + take].copy_from_slice(&digest[..take]);
         offset += take;
@@ -138,7 +158,7 @@ pub fn compute_mic_sha1_128(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
         return [0u8; 16];
     };
     mac.update(frame);
-    let digest: [u8; 20] = mac.finalize().into_bytes().into();
+    let digest = Zeroizing::new(<[u8; 20]>::from(mac.finalize().into_bytes()));
     let mut mic = [0u8; 16];
     mic.copy_from_slice(&digest[..16]);
     mic
@@ -146,10 +166,7 @@ pub fn compute_mic_sha1_128(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
 
 /// Constant-time verification of an EAPOL-Key frame's MIC.
 pub fn verify_mic_sha1_128(kck: &[u8; 16], raw_frame: &[u8]) -> Result<(), String> {
-    if raw_frame.len() < 99 {
-        return Err("EAPOL-Key frame too short for MIC verification".into());
-    }
-    let mut copy = raw_frame.to_vec();
+    let mut copy = Zeroizing::new(eapol_key_payload(raw_frame)?.to_vec());
     let mut expected = [0u8; 16];
     expected.copy_from_slice(&copy[81..97]);
     copy[81..97].fill(0);
@@ -168,18 +185,18 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Zeroizing<Vec<u8
     }
     let n = (wrapped.len() / 8) - 1;
     let cipher = Aes128::new(kek.into());
-    let mut a = [0u8; 8];
+    let mut a = Zeroizing::new([0u8; 8]);
     a.copy_from_slice(&wrapped[..8]);
     let mut r = Zeroizing::new(wrapped[8..].to_vec());
     let mut block = Zeroizing::new([0u8; 16]);
     for j in (0..=5).rev() {
         for i in (1..=n).rev() {
             let t = (n * j + i) as u64;
-            let mut a_xor = a;
+            let mut a_xor = Zeroizing::new(*a);
             for (ab, tb) in a_xor.iter_mut().zip(t.to_be_bytes().iter()) {
                 *ab ^= *tb;
             }
-            block[..8].copy_from_slice(&a_xor);
+            block[..8].copy_from_slice(&a_xor[..]);
             let r_off = (i - 1) * 8;
             block[8..16].copy_from_slice(&r[r_off..r_off + 8]);
             cipher.decrypt_block((&mut *block).into());
@@ -195,41 +212,38 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Zeroizing<Vec<u8
     }
 }
 
-/// Parses a raw EAPOL-Key frame (starting at protocol version byte).
-pub fn parse_eapol_key(frame: &[u8]) -> Result<EapolKeyFrame, String> {
-    if frame.len() < 99 {
+fn eapol_key_payload(frame: &[u8]) -> Result<&[u8], String> {
+    if frame.len() < EAPOL_KEY_HEADER_LEN {
         return Err(format!("EAPOL frame too short ({} bytes)", frame.len()));
     }
-    let protocol_version = frame[0];
-    let packet_type = frame[1];
-    if packet_type != 3 {
-        return Err(format!("unexpected EAPOL packet type {packet_type}"));
+    if !matches!(frame[0], 1..=3) || frame[1] != 3 || frame[4] != 2 {
+        return Err("unsupported EAPOL version, type, or RSN descriptor".into());
     }
-    let body_len = u16::from_be_bytes([frame[2], frame[3]]) as usize;
-    if 4 + body_len > frame.len() || body_len < 95 {
-        return Err("truncated EAPOL-Key body".into());
+    let eapol_len = 4 + usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+    let key_data_len = usize::from(u16::from_be_bytes([frame[97], frame[98]]));
+    if eapol_len != EAPOL_KEY_HEADER_LEN + key_data_len || eapol_len > frame.len() {
+        return Err("inconsistent EAPOL-Key body and key data lengths".into());
     }
-    let descriptor_type = frame[4];
-    if descriptor_type != 2 {
-        return Err(format!(
-            "unsupported EAPOL-Key descriptor type {descriptor_type} (expected RSN=2)"
-        ));
-    }
+    // Link-layer padding is outside the declared EAPOL payload and MIC coverage.
+    Ok(&frame[..eapol_len])
+}
+
+/// Parses a raw EAPOL-Key frame (starting at protocol version byte).
+pub fn parse_eapol_key(frame: &[u8]) -> Result<EapolKeyFrame, String> {
+    let frame = eapol_key_payload(frame)?;
     let key_info = u16::from_be_bytes([frame[5], frame[6]]);
+    let key_len = u16::from_be_bytes([frame[7], frame[8]]);
     let mut replay_counter = [0u8; 8];
     replay_counter.copy_from_slice(&frame[9..17]);
     let mut nonce = [0u8; 32];
     nonce.copy_from_slice(&frame[17..49]);
     let mut rsc = [0u8; 8];
     rsc.copy_from_slice(&frame[65..73]);
-    let key_data_len = u16::from_be_bytes([frame[97], frame[98]]) as usize;
-    if 99 + key_data_len > frame.len() {
-        return Err("truncated EAPOL-Key data".into());
-    }
-    let key_data = frame[99..99 + key_data_len].to_vec();
+    let key_data = Zeroizing::new(frame[EAPOL_KEY_HEADER_LEN..].to_vec());
     Ok(EapolKeyFrame {
-        protocol_version,
+        protocol_version: frame[0],
         key_info,
+        key_len,
         replay_counter,
         nonce,
         rsc,
@@ -299,41 +313,45 @@ pub fn build_m4_frame(protocol_version: u8, replay_counter: &[u8; 8], kck: &[u8;
     )
 }
 
-/// Extracts `(key_id, gtk_bytes)` from decrypted M3 Key Data KDEs (`DD len 00-0F-AC 01 ...`).
-pub fn extract_gtk_kde(key_data: &[u8]) -> Result<(u8, Zeroizing<Vec<u8>>), String> {
-    let mut i = 0usize;
-    while i + 2 <= key_data.len() {
-        let tag = key_data[i];
-        if tag == 0xdd {
-            let len = key_data[i + 1] as usize;
-            if len == 0 || i + 2 + len > key_data.len() {
-                break;
-            }
-            let body = &key_data[i + 2..i + 2 + len];
-            if body.len() >= 6 && body[0..4] == [0x00, 0x0f, 0xac, 0x01] {
-                let key_id = body[4] & 0x03;
-                let gtk = Zeroizing::new(body[6..].to_vec());
-                if gtk.len() != 16 {
-                    return Err(format!(
-                        "unsupported GTK length {} (expected 16 for CCMP-128)",
-                        gtk.len()
-                    ));
-                }
-                return Ok((key_id, gtk));
-            }
-            i += 2 + len;
-        } else if tag == 0x00 {
-            // Padding byte in RFC 3394 payload.
-            i += 1;
-        } else {
-            let len = key_data[i + 1] as usize;
-            if i + 2 + len > key_data.len() {
-                break;
-            }
-            i += 2 + len;
+/// Checks the GO's advertised RSN parameters and extracts its single CCMP-128 GTK.
+pub fn validate_m3_key_data(
+    mut key_data: &[u8],
+    advertised_rsn_ie: &[u8],
+) -> Result<(u8, Zeroizing<[u8; 16]>), String> {
+    let mut gtk = None;
+    let mut rsn_seen = false;
+    while let Some((&tag, rest)) = key_data.split_first() {
+        // RSN key-data padding uses a vendor-specific marker followed by zero bytes.
+        if matches!(tag, 0xdd | 0) && rest.iter().all(|&byte| byte == 0) {
+            break;
         }
+        let Some((&len, rest)) = rest.split_first() else {
+            return Err("truncated EAPOL-Key data element header".into());
+        };
+        let Some((body, remaining)) = rest.split_at_checked(usize::from(len)) else {
+            return Err("truncated EAPOL-Key data element".into());
+        };
+        if tag == 0x30 {
+            if rsn_seen || &key_data[..2 + usize::from(len)] != advertised_rsn_ie {
+                return Err("EAPOL-Key Message 3 RSN IE does not match the selected GO".into());
+            }
+            rsn_seen = true;
+        }
+        key_data = remaining;
+        if tag != 0xdd || !body.starts_with(&[0x00, 0x0f, 0xac, 0x01]) {
+            continue;
+        }
+        if gtk.is_some() || body.len() != 22 {
+            return Err("duplicate or invalid-length CCMP-128 GTK KDE".into());
+        }
+        let mut key = Zeroizing::new([0u8; 16]);
+        key.copy_from_slice(&body[6..]);
+        gtk = Some((body[4] & 0x03, key));
     }
-    Err("GTK KDE missing from EAPOL-Key Message 3".into())
+    if !rsn_seen {
+        return Err("RSN IE missing from EAPOL-Key Message 3".into());
+    }
+    gtk.ok_or_else(|| "GTK KDE missing from EAPOL-Key Message 3".into())
 }
 
 #[cfg(test)]
@@ -375,19 +393,82 @@ mod tests {
             &kck,
         );
         assert!(verify_mic_sha1_128(&kck, &m2).is_ok());
+        m2.extend_from_slice(&[0; 4]);
+        assert!(verify_mic_sha1_128(&kck, &m2).is_ok());
         m2[20] ^= 0x01;
         assert!(verify_mic_sha1_128(&kck, &m2).is_err());
     }
 
     #[test]
+    fn eapol_key_data_must_fit_declared_body() {
+        let nonce = [1; 32];
+        let kck = [1; 16];
+        let mut frame = build_m2_frame(2, &1_u64.to_be_bytes(), &nonce, &[1, 2], &kck);
+        assert_eq!(
+            &parse_eapol_key(&frame).expect("valid frame").key_data[..],
+            &[1, 2]
+        );
+        frame[3] -= 1;
+        assert!(parse_eapol_key(&frame).is_err());
+        assert!(verify_mic_sha1_128(&kck, &frame).is_err());
+        frame[3] += 2;
+        assert!(parse_eapol_key(&frame).is_err());
+    }
+
+    #[test]
+    fn peer_messages_require_the_expected_state_and_key_parameters() {
+        fn incoming(flags: u16, counter: u64, nonce: [u8; 32]) -> EapolKeyFrame {
+            let mut frame =
+                build_eapol_key(2, flags, &counter.to_be_bytes(), &nonce, &[], &[1; 16]);
+            frame[7..9].copy_from_slice(&16_u16.to_be_bytes());
+            parse_eapol_key(&frame).expect("valid frame header")
+        }
+
+        let nonce = [7; 32];
+        let m1 = incoming(M1_KEY_INFO, 5, nonce);
+        assert!(m1.is_m1());
+        assert!(incoming(M1_KEY_INFO, 5, nonce).is_m1_retry_of(&m1));
+        let retry = incoming(M1_KEY_INFO, 6, nonce);
+        assert!(retry.is_m1_retry_of(&m1));
+        assert!(!m1.is_m1_retry_of(&retry));
+        assert!(!incoming(M1_KEY_INFO, 6, [8; 32]).is_m1_retry_of(&m1));
+        assert!(!incoming(M1_KEY_INFO, 6, [0; 32]).is_m1());
+        assert!(incoming(M3_KEY_INFO, 7, nonce).is_m3_for(&retry));
+        assert!(!incoming(M3_KEY_INFO, 6, nonce).is_m3_for(&retry));
+        assert!(!incoming(M3_KEY_INFO, 4, nonce).is_m3_for(&retry));
+        assert!(!incoming(M3_KEY_INFO, 7, [8; 32]).is_m3_for(&retry));
+        assert!(!incoming(M3_KEY_INFO ^ KEY_INFO_ENC_KEY_DATA, 7, nonce).is_m3_for(&retry));
+        assert!(!incoming(M3_KEY_INFO ^ 1, 7, nonce).is_m3_for(&retry));
+        let mut wrong_key_length = incoming(M3_KEY_INFO, 7, nonce);
+        wrong_key_length.key_len = 32;
+        assert!(!wrong_key_length.is_m3_for(&retry));
+    }
+
+    #[test]
     fn extract_gtk_from_kde_with_padding() {
-        let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00];
+        let mut kd = RSN_IE_WPA2_PSK_CCMP.to_vec();
+        kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00]);
         kd.extend_from_slice(&[0x11; 16]);
         kd.push(0xdd);
         kd.push(0x00);
-        let (kid, gtk) = extract_gtk_kde(&kd).expect("gtk");
+        let (kid, gtk) = validate_m3_key_data(&kd, &RSN_IE_WPA2_PSK_CCMP).expect("gtk");
         assert_eq!(kid, 2);
         assert_eq!(&gtk[..], &[0x11; 16]);
+    }
+
+    #[test]
+    fn m3_rejects_invalid_gtk_and_unbound_rsn_information() {
+        let mut data = RSN_IE_WPA2_PSK_CCMP.to_vec();
+        data.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00]);
+        data.extend_from_slice(&[0x11; 16]);
+        let rsn_len = RSN_IE_WPA2_PSK_CCMP.len();
+        let mut advertised = RSN_IE_WPA2_PSK_CCMP;
+        advertised[21] ^= 1;
+        assert!(validate_m3_key_data(&data, &advertised).is_err());
+        assert!(validate_m3_key_data(&data[rsn_len..], &RSN_IE_WPA2_PSK_CCMP).is_err());
+        assert!(validate_m3_key_data(&data[..data.len() - 1], &RSN_IE_WPA2_PSK_CCMP).is_err());
+        data.extend_from_within(rsn_len..);
+        assert!(validate_m3_key_data(&data, &RSN_IE_WPA2_PSK_CCMP).is_err());
     }
 
     fn hex(bytes: &[u8]) -> String {

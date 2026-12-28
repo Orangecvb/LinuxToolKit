@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zbus::fdo;
+use zbus::names::OwnedUniqueName;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 use zeroize::Zeroize;
@@ -31,6 +32,8 @@ pub const UUID_MTA_SD_FFFF: &str = "0000ffff-0000-1000-8000-00805f9b34fb";
 
 const ADV_PATH: &str = "/org/linuxtoolkit/nearby/adv0";
 const ADV_EXT_PATH: &str = "/org/linuxtoolkit/nearby/adv_ext";
+const ADV_SPLIT_PATH: &str = "/org/linuxtoolkit/nearby/adv_split";
+const ADV_PROBE_PATH: &str = "/org/linuxtoolkit/nearby/adv_probe";
 const GATT_APP_PATH: &str = "/org/linuxtoolkit/nearby/gatt";
 const GATT_SVC_PATH: &str = "/org/linuxtoolkit/nearby/gatt/service0";
 const GATT_CHAR_STATUS_PATH: &str = "/org/linuxtoolkit/nearby/gatt/service0/char_status";
@@ -250,6 +253,8 @@ pub enum AdvMode {
     /// Force legacy 31-byte advertising (`0x3331` + `0x01ff`; omits `0xffff` because BlueZ 5.72
     /// exposes no `ScanResponse` property and `3 + 4 + 27 = 34 > 31` bytes in legacy mode).
     Legacy,
+    /// Prefer legacy ADV_IND + SCAN_RSP through BlueZ; retain GATT-only receive on older daemons.
+    Receive,
     /// Register only the `0x9955` GATT server (for pairing with an external legacy `ADV_IND` +
     /// `SCAN_RSP` broadcaster such as `btmgmt add-adv` on BlueZ 5.72).
     GattOnly,
@@ -262,6 +267,7 @@ impl AdvMode {
             Self::Auto => "auto",
             Self::Extended => "extended",
             Self::Legacy => "legacy",
+            Self::Receive => "receive",
             Self::GattOnly => "gatt_only",
         }
     }
@@ -327,6 +333,154 @@ struct MtaExtendedAdvertisement {
     sd_ffff: Vec<u8>,
     secondary_channel: String,
     duration_secs: u16,
+}
+
+/// BlueZ owns both frames and the advertising instance for the lifetime of this D-Bus client.
+struct MtaSplitAdvertisement {
+    sd_01ff: Vec<u8>,
+    sd_ffff: Vec<u8>,
+    timeout_secs: u16,
+}
+
+#[zbus::interface(name = "org.bluez.LEAdvertisement1")]
+impl MtaSplitAdvertisement {
+    #[zbus(property, name = "Type")]
+    fn r#type(&self) -> &str {
+        "peripheral"
+    }
+
+    #[zbus(property, name = "ServiceUUIDs")]
+    fn service_uuids(&self) -> Vec<&str> {
+        vec![UUID_MTA_V1_ADV]
+    }
+
+    #[zbus(property)]
+    fn service_data(&self) -> HashMap<&str, Value<'_>> {
+        HashMap::from([(UUID_MTA_SD_01FF, Value::from(self.sd_01ff.clone()))])
+    }
+
+    #[zbus(property)]
+    fn scan_response_service_data(&self) -> HashMap<&str, Value<'_>> {
+        HashMap::from([(UUID_MTA_SD_FFFF, Value::from(self.sd_ffff.clone()))])
+    }
+
+    #[zbus(property)]
+    fn discoverable(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn timeout(&self) -> u16 {
+        self.timeout_secs
+    }
+
+    fn release(&self) {
+        tracing::debug!("BlueZ released split MTA BLE advertisement");
+    }
+}
+
+/// Older BlueZ accepts but ignores unknown advertisement properties. A registration with a
+/// deliberately invalid ScanResponseServiceData property distinguishes that case from a daemon
+/// that parses it. The probe carries only the GATT service UUID, with no MTA discovery payload.
+struct ScanResponseProbe;
+
+#[zbus::interface(name = "org.bluez.LEAdvertisement1")]
+impl ScanResponseProbe {
+    #[zbus(property, name = "Type")]
+    fn r#type(&self) -> &str {
+        "broadcast"
+    }
+
+    #[zbus(property, name = "ServiceUUIDs")]
+    fn service_uuids(&self) -> Vec<&str> {
+        vec![UUID_MTA_V1_GATT_SERVICE]
+    }
+
+    #[zbus(property)]
+    fn scan_response_service_data(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn timeout(&self) -> u16 {
+        5
+    }
+
+    fn release(&self) {}
+}
+
+async fn supports_split_advertising(
+    bluez_owner: &OwnedUniqueName,
+    adapter_path: &str,
+) -> Result<bool> {
+    // Drop the probe connection on every return path, including timeouts. BlueZ ties
+    // registrations to the bus sender and removes this instance when that sender exits.
+    let connection = tokio::time::timeout(DBUS_TIMEOUT, Connection::system())
+        .await
+        .map_err(|_| NearbyError::Timeout("BlueZ advertisement probe connection timed out".into()))?
+        .map_err(|err| {
+            NearbyError::Unavailable(format!(
+                "BlueZ advertisement probe connection failed: {err}"
+            ))
+        })?;
+    let manager = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        zbus::Proxy::new(
+            &connection,
+            bluez_owner.as_str(),
+            adapter_path,
+            "org.bluez.LEAdvertisingManager1",
+        ),
+    )
+    .await
+    .map_err(|_| NearbyError::Timeout("BlueZ advertisement probe manager timed out".into()))?
+    .map_err(|err| {
+        NearbyError::Unavailable(format!("BlueZ advertisement probe manager failed: {err}"))
+    })?;
+    let server = connection.object_server();
+    server
+        .at(ADV_PROBE_PATH, ScanResponseProbe)
+        .await
+        .map_err(|err| {
+            NearbyError::Unavailable(format!("export BLE capability probe failed: {err}"))
+        })?;
+    let path = ObjectPath::from_static_str_unchecked(ADV_PROBE_PATH);
+    let opts: HashMap<String, Value<'_>> = HashMap::new();
+    let result = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        manager.call::<_, _, ()>("RegisterAdvertisement", &(path.clone(), opts)),
+    )
+    .await;
+    let supported = match result {
+        Ok(Err(zbus::Error::MethodError(name, Some(message), _)))
+            if name.as_str() == "org.bluez.Error.Failed"
+                && message == "Failed to parse advertisement." =>
+        {
+            Ok(true)
+        }
+        Ok(Ok(())) => {
+            tokio::time::timeout(
+                DBUS_TIMEOUT,
+                manager.call::<_, _, ()>("UnregisterAdvertisement", &(path,)),
+            )
+            .await
+            .map_err(|_| {
+                NearbyError::Timeout("BlueZ advertisement probe cleanup timed out".into())
+            })?
+            .map_err(|err| {
+                NearbyError::Unavailable(format!("BlueZ advertisement probe cleanup failed: {err}"))
+            })?;
+            Ok(false)
+        }
+        Ok(Err(err)) => Err(NearbyError::Unavailable(format!(
+            "BlueZ advertisement probe failed: {err}"
+        ))),
+        Err(_) => Err(NearbyError::Timeout(
+            "BlueZ advertisement probe timed out".into(),
+        )),
+    };
+    let _ = server.remove::<ScanResponseProbe, _>(ADV_PROBE_PATH).await;
+    supported
 }
 
 #[zbus::interface(name = "org.bluez.LEAdvertisement1")]
@@ -505,6 +659,7 @@ impl StatusCharObj {
 struct P2pCharObj {
     tx: mpsc::Sender<IncomingP2pHandshake>,
     keypair: Arc<BleEcdhKeypair>,
+    bluez_owner: OwnedUniqueName,
 }
 
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
@@ -532,7 +687,14 @@ impl P2pCharObj {
         &self,
         mut value: Vec<u8>,
         _options: HashMap<String, OwnedValue>,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
+        if header.sender() != Some(self.bluez_owner.inner()) {
+            value.zeroize();
+            return Err(fdo::Error::AccessDenied(
+                "only BlueZ may submit a GATT handshake".into(),
+            ));
+        }
         if value.is_empty() || value.len() > MAX_GATT_WRITE_BYTES {
             value.zeroize();
             return Err(fdo::Error::InvalidArgs(
@@ -558,10 +720,12 @@ impl P2pCharObj {
 /// Active BLE advertiser + GATT server handle. Call [`AdvertiserHandle::stop`] to unregister cleanly.
 pub struct AdvertiserHandle {
     connection: Connection,
+    bluez_owner: OwnedUniqueName,
     adapter_path: String,
     gatt_registered: bool,
     adv_registered: bool,
     adv_extended: bool,
+    adv_split: bool,
     objects_exported: bool,
     active_mode: String,
     name_frame_active: bool,
@@ -594,7 +758,9 @@ impl AdvertiserHandle {
 
     /// Unregisters BLE advertisement and GATT application from BlueZ and removes exported D-Bus objects.
     pub async fn stop(&mut self) {
-        let adv_path = if self.adv_extended {
+        let adv_path = if self.adv_split {
+            ADV_SPLIT_PATH
+        } else if self.adv_extended {
             ADV_EXT_PATH
         } else {
             ADV_PATH
@@ -604,7 +770,7 @@ impl AdvertiserHandle {
                 DBUS_TIMEOUT,
                 zbus::Proxy::new(
                     &self.connection,
-                    "org.bluez",
+                    self.bluez_owner.as_str(),
                     self.adapter_path.as_str(),
                     "org.bluez.LEAdvertisingManager1",
                 ),
@@ -626,7 +792,7 @@ impl AdvertiserHandle {
                 DBUS_TIMEOUT,
                 zbus::Proxy::new(
                     &self.connection,
-                    "org.bluez",
+                    self.bluez_owner.as_str(),
                     self.adapter_path.as_str(),
                     "org.bluez.GattManager1",
                 ),
@@ -645,7 +811,11 @@ impl AdvertiserHandle {
         }
         if self.objects_exported {
             let server = self.connection.object_server();
-            if self.adv_extended {
+            if self.adv_split {
+                let _ = server
+                    .remove::<MtaSplitAdvertisement, _>(ADV_SPLIT_PATH)
+                    .await;
+            } else if self.adv_extended {
                 let _ = server
                     .remove::<MtaExtendedAdvertisement, _>(ADV_EXT_PATH)
                     .await;
@@ -669,9 +839,11 @@ impl Drop for AdvertiserHandle {
             return;
         }
         let conn = self.connection.clone();
+        let bluez_owner = self.bluez_owner.clone();
         let adapter_path = self.adapter_path.clone();
         let adv = self.adv_registered;
         let adv_ext = self.adv_extended;
+        let adv_split = self.adv_split;
         let gatt = self.gatt_registered;
         let exported = self.objects_exported;
         self.adv_registered = false;
@@ -681,10 +853,12 @@ impl Drop for AdvertiserHandle {
             rt.spawn(async move {
                 let mut tmp = AdvertiserHandle {
                     connection: conn,
+                    bluez_owner,
                     adapter_path,
                     gatt_registered: gatt,
                     adv_registered: adv,
                     adv_extended: adv_ext,
+                    adv_split,
                     objects_exported: exported,
                     active_mode: String::new(),
                     name_frame_active: false,
@@ -742,10 +916,21 @@ pub async fn start_mta_advertiser_with_mode(
         .map_err(|_| NearbyError::Timeout("system D-Bus connection timed out".into()))?
         .map_err(|err| NearbyError::Unavailable(format!("system D-Bus unavailable: {err}")))?;
 
+    let bluez_owner = tokio::time::timeout(DBUS_TIMEOUT, async {
+        let dbus = fdo::DBusProxy::new(&connection)
+            .await
+            .map_err(fdo::Error::ZBus)?;
+        let name = zbus::names::BusName::from_static_str("org.bluez")
+            .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
+        dbus.get_name_owner(name).await
+    })
+    .await
+    .map_err(|_| NearbyError::Timeout("BlueZ bus owner lookup timed out".into()))?
+    .map_err(|err| NearbyError::Unavailable(format!("cannot resolve BlueZ bus owner: {err}")))?;
     let obj_mgr = tokio::time::timeout(
         DBUS_TIMEOUT,
         zbus::fdo::ObjectManagerProxy::builder(&connection)
-            .destination("org.bluez")
+            .destination(bluez_owner.as_str())
             .map_err(|err| NearbyError::Unavailable(err.to_string()))?
             .path("/")
             .map_err(|err| NearbyError::Unavailable(err.to_string()))?
@@ -761,12 +946,15 @@ pub async fn start_mta_advertiser_with_mode(
         .map_err(|err| NearbyError::Unavailable(err.to_string()))?;
     let adapter_path = objects
         .iter()
-        .find_map(|(path, ifaces)| {
-            ifaces
-                .contains_key("org.bluez.Adapter1")
-                .then(|| path.to_string())
+        .filter_map(|(path, ifaces)| {
+            let adapter = ifaces.get("org.bluez.Adapter1")?;
+            let powered = adapter.get("Powered")?.downcast_ref::<bool>().ok()?;
+            (powered && ifaces.contains_key("org.bluez.GattManager1")).then(|| path.to_string())
         })
-        .ok_or_else(|| NearbyError::Unavailable("no BlueZ Adapter1 found".into()))?;
+        .min()
+        .ok_or_else(|| {
+            NearbyError::Unavailable("no powered Bluetooth adapter with GATT available".into())
+        })?;
 
     let server = connection.object_server();
     let bounded_duration = duration_secs.clamp(5, 3600);
@@ -775,10 +963,12 @@ pub async fn start_mta_advertiser_with_mode(
 
     let mut handle = AdvertiserHandle {
         connection: connection.clone(),
+        bluez_owner: bluez_owner.clone(),
         adapter_path: adapter_path.clone(),
         gatt_registered: false,
         adv_registered: false,
         adv_extended: false,
+        adv_split: false,
         objects_exported: false,
         active_mode: String::new(),
         name_frame_active: false,
@@ -823,6 +1013,7 @@ pub async fn start_mta_advertiser_with_mode(
             P2pCharObj {
                 tx: p2p_tx,
                 keypair: Arc::clone(&ecdh_keypair),
+                bluez_owner: bluez_owner.clone(),
             },
         )
         .await
@@ -837,7 +1028,7 @@ pub async fn start_mta_advertiser_with_mode(
         DBUS_TIMEOUT,
         zbus::Proxy::new(
             &connection,
-            "org.bluez",
+            bluez_owner.as_str(),
             adapter_path.as_str(),
             "org.bluez.GattManager1",
         ),
@@ -884,7 +1075,15 @@ pub async fn start_mta_advertiser_with_mode(
         }
     }
 
-    if mode == AdvMode::GattOnly {
+    if mode == AdvMode::GattOnly
+        || mode == AdvMode::Receive
+            && !supports_split_advertising(&bluez_owner, &adapter_path).await?
+    {
+        if mode == AdvMode::Receive {
+            tracing::warn!(
+                "BlueZ does not support the MTA scan response; GATT-only receive is active"
+            );
+        }
         handle.active_mode = "gatt_only".to_string();
         handle.name_frame_active = false;
         return Ok((handle, sender_id));
@@ -894,7 +1093,7 @@ pub async fn start_mta_advertiser_with_mode(
         DBUS_TIMEOUT,
         zbus::Proxy::new(
             &connection,
-            "org.bluez",
+            bluez_owner.as_str(),
             adapter_path.as_str(),
             "org.bluez.LEAdvertisingManager1",
         ),
@@ -913,6 +1112,50 @@ pub async fn start_mta_advertiser_with_mode(
             ));
         }
     };
+
+    if mode == AdvMode::Receive {
+        let adv = MtaSplitAdvertisement {
+            sd_01ff,
+            sd_ffff,
+            timeout_secs: bounded_duration,
+        };
+        handle.adv_split = true;
+        if let Err(err) = server.at(ADV_SPLIT_PATH, adv).await {
+            handle.stop().await;
+            return Err(NearbyError::Unavailable(format!(
+                "export split LEAdvertisement1 failed: {err}"
+            )));
+        }
+        let path = ObjectPath::from_static_str_unchecked(ADV_SPLIT_PATH);
+        let opts: HashMap<String, Value<'_>> = HashMap::new();
+        // A timed-out registration may still be pending in BlueZ. Unregister our object
+        // explicitly and let the dedicated bus connection close as a second safeguard.
+        handle.adv_registered = true;
+        match tokio::time::timeout(
+            DBUS_TIMEOUT,
+            adv_mgr.call::<_, _, ()>("RegisterAdvertisement", &(path, opts)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                handle.active_mode = "legacy_split".to_string();
+                handle.name_frame_active = true;
+                return Ok((handle, sender_id));
+            }
+            Ok(Err(err)) => {
+                handle.stop().await;
+                return Err(NearbyError::Unavailable(format!(
+                    "register split advertisement failed: {err}"
+                )));
+            }
+            Err(_) => {
+                handle.stop().await;
+                return Err(NearbyError::Timeout(
+                    "register split advertisement timed out".into(),
+                ));
+            }
+        }
+    }
 
     let secondary_channel = if mode == AdvMode::Legacy {
         None
@@ -1127,6 +1370,35 @@ mod tests {
         );
         assert_eq!(select_secondary_channel(&["Coded".into()]), None);
         assert_eq!(select_secondary_channel(&[]), None);
+    }
+
+    #[test]
+    fn split_advertisement_keeps_the_device_name_in_scan_response() {
+        use zbus::object_server::Interface;
+        let sender_id = [0x12, 0x34];
+        let advertisement = MtaSplitAdvertisement {
+            sd_01ff: encode_sd_01ff(sender_id),
+            sd_ffff: encode_sd_ffff(sender_id, "我的电脑"),
+            timeout_secs: 30,
+        };
+        assert_eq!(advertisement.service_uuids(), [UUID_MTA_V1_ADV]);
+        assert_eq!(
+            advertisement.service_data(),
+            HashMap::from([(UUID_MTA_SD_01FF, Value::from(encode_sd_01ff(sender_id)))])
+        );
+        assert_eq!(
+            advertisement.scan_response_service_data(),
+            HashMap::from([(
+                UUID_MTA_SD_FFFF,
+                Value::from(encode_sd_ffff(sender_id, "我的电脑"))
+            )])
+        );
+        assert_eq!(advertisement.timeout(), 30);
+
+        let mut xml = String::new();
+        advertisement.introspect_to_writer(&mut xml, 0);
+        assert!(xml.contains("name=\"ScanResponseServiceData\" type=\"a{sv}\""));
+        assert!(!xml.contains("SecondaryChannel"));
     }
 
     #[test]

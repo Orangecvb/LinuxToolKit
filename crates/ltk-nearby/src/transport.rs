@@ -262,6 +262,21 @@ where
     F: FnOnce(&IncomingTransferOffer) -> Decision,
     Decision: std::future::Future<Output = bool>,
 {
+    receive_from_p2p_sender_with_progress(opts, cancel, on_confirm, |_| {}).await
+}
+
+/// Reports each chunk of uncompressed file data written to disk. Completion still requires
+/// a successful outcome after archive validation and the final status exchange.
+pub async fn receive_from_p2p_sender_with_progress<F, Decision>(
+    opts: &ReceiveOptions,
+    cancel: &CancellationToken,
+    on_confirm: F,
+    on_chunk: impl FnMut(u64) + Send + 'static,
+) -> Result<ReceiveSessionOutcome>
+where
+    F: FnOnce(&IncomingTransferOffer) -> Decision,
+    Decision: std::future::Future<Output = bool>,
+{
     let addr = SocketAddr::new(IpAddr::V4(opts.peer_ip), opts.port);
     let (mut ws, offer, peer_fp) = until_cancelled(cancel, negotiate_offer(opts, addr)).await?;
     let decision = until_cancelled(cancel, async { Ok(on_confirm(&offer).await) }).await;
@@ -280,11 +295,11 @@ where
     let download_res = download_and_extract_zip(
         addr,
         &offer.task_id,
-        &opts.dest_dir,
+        opts,
         offer.total_bytes,
-        opts.max_total_bytes,
         &pinned_download_policy,
         cancel,
+        on_chunk,
     )
     .await;
 
@@ -852,6 +867,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
     dest_dir: &Path,
     max_file_bytes: u64,
     cancel: &CancellationToken,
+    on_chunk: &mut impl FnMut(u64),
 ) -> Result<ReceivedFileReceipt> {
     let safe_name = sanitize_zip_entry_name(&header.raw_name)?;
     let has_descriptor = header.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0;
@@ -874,7 +890,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
                         max_file_bytes,
                         cancel,
                         &mut crc_reader,
-                        |_| {},
+                        on_chunk,
                     )?;
                     let comp_bytes = crc_reader.inner.total_in();
                     (receipt, crc_reader.crc.finalize(), comp_bytes)
@@ -897,7 +913,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
                         max_file_bytes,
                         cancel,
                         &mut stored,
-                        |_| {},
+                        on_chunk,
                     )?;
                     (receipt, stored.crc.finalize(), stored.descriptor)
                 };
@@ -927,7 +943,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
                         max_file_bytes,
                         cancel,
                         &mut crc_reader,
-                        |_| {},
+                        on_chunk,
                     )?;
                     let crc = crc_reader.crc.finalize();
                     (receipt, crc, crc_reader.inner.limit())
@@ -958,7 +974,7 @@ fn stream_zip_entry_body<R: io::BufRead>(
                         max_file_bytes,
                         cancel,
                         &mut crc_reader,
-                        |_| {},
+                        on_chunk,
                     )?;
                     let crc = crc_reader.crc.finalize();
                     let limited = crc_reader.inner.into_inner();
@@ -1053,6 +1069,7 @@ fn extract_zip_stream<R: Read>(
     dest_dir: &Path,
     max_total_bytes: u64,
     cancel: &CancellationToken,
+    mut on_chunk: impl FnMut(u64),
 ) -> Result<Vec<ReceivedFileReceipt>> {
     let compressed_limit = max_total_bytes.saturating_add(ZIP_MAX_OVERHEAD_BYTES);
     let counting = CountingReader {
@@ -1096,7 +1113,14 @@ fn extract_zip_stream<R: Read>(
                 )));
             }
             let remaining = max_total_bytes.saturating_sub(total_uncompressed);
-            let receipt = stream_zip_entry_body(&mut reader, &header, dest_dir, remaining, cancel)?;
+            let receipt = stream_zip_entry_body(
+                &mut reader,
+                &header,
+                dest_dir,
+                remaining,
+                cancel,
+                &mut on_chunk,
+            )?;
             let size = receipt.size_bytes;
             // Push immediately so any subsequent error (including expansion-ratio check) removes it.
             receipts.push(receipt);
@@ -1119,12 +1143,14 @@ fn extract_zip_stream<R: Read>(
 async fn download_and_extract_zip(
     addr: SocketAddr,
     task_id: &str,
-    dest_dir: &Path,
+    opts: &ReceiveOptions,
     expected_bytes: u64,
-    max_total_bytes: u64,
     tls_policy: &TlsPeerPolicy,
     cancel: &CancellationToken,
+    on_chunk: impl FnMut(u64) + Send + 'static,
 ) -> Result<Vec<ReceivedFileReceipt>> {
+    let dest_dir = &opts.dest_dir;
+    let max_total_bytes = opts.max_total_bytes;
     check_free_disk_space(dest_dir, expected_bytes.min(max_total_bytes))?;
     let (mut stream, head_bytes, leftover) = until_cancelled(cancel, async {
     let (mut stream, _) = connect_tls_stream(addr, tls_policy).await?;
@@ -1182,6 +1208,7 @@ async fn download_and_extract_zip(
             &dest_owned,
             max_total_bytes,
             &cancel_zip,
+            on_chunk,
         )
     });
 
@@ -2255,7 +2282,13 @@ mod tests {
             archive.extend_from_slice(name_bytes);
         }
         let (_, cancel) = CancellationSource::new();
-        let result = extract_zip_stream(io::Cursor::new(archive), &root, 64 * 1024 * 1024, &cancel);
+        let result = extract_zip_stream(
+            io::Cursor::new(archive),
+            &root,
+            64 * 1024 * 1024,
+            &cancel,
+            |_| {},
+        );
         assert!(matches!(result, Err(NearbyError::FileSafety(_))));
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
@@ -2346,7 +2379,9 @@ mod tests {
         let (_r_src, r_cancel) = CancellationSource::new();
 
         let srv_handle = tokio::spawn(server.serve_once(Duration::from_secs(15), s_cancel));
-        let outcome = receive_from_p2p_sender(
+        let written = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&written);
+        let outcome = receive_from_p2p_sender_with_progress(
             &ReceiveOptions {
                 peer_ip: Ipv4Addr::LOCALHOST,
                 port,
@@ -2356,9 +2391,14 @@ mod tests {
             },
             &r_cancel,
             |offer| {
-                offer.task_id == "task-e2e-1"
-                    && offer.file_count == 3
-                    && offer.sender_name == "LinuxToolKit"
+                std::future::ready(
+                    offer.task_id == "task-e2e-1"
+                        && offer.file_count == 3
+                        && offer.sender_name == "LinuxToolKit",
+                )
+            },
+            move |bytes| {
+                counter.fetch_add(bytes, Ordering::Relaxed);
             },
         )
         .await?;
@@ -2368,6 +2408,7 @@ mod tests {
         srv_res?;
 
         assert_eq!(outcome.files.len(), 3);
+        assert_eq!(written.load(Ordering::Relaxed), outcome.offer.total_bytes);
         assert_eq!(outcome.files[0].final_name, "hello.txt");
         assert_eq!(outcome.files[0].sha256, sha1);
         assert_eq!(outcome.files[1].final_name, "测试图片_你好.png");
@@ -2545,7 +2586,8 @@ mod tests {
         archive.extend_from_slice(&[0u8; 18]);
 
         let (_src, cancel) = CancellationSource::new();
-        let receipts = extract_zip_stream(&archive[..], &dst_dir, 10 * 1024 * 1024, &cancel)?;
+        let receipts =
+            extract_zip_stream(&archive[..], &dst_dir, 10 * 1024 * 1024, &cancel, |_| {})?;
         assert_eq!(receipts.len(), 3);
         assert_eq!(receipts[0].final_name, "测试图片_你好.bin");
         assert_eq!(receipts[0].size_bytes, big.len() as u64);
@@ -2591,8 +2633,13 @@ mod tests {
             stored_archive.extend_from_slice(&(stored_data.len() as u32).to_le_bytes());
             stored_archive.extend_from_slice(&(stored_data.len() as u32).to_le_bytes());
         }
-        let stored_receipts =
-            extract_zip_stream(&stored_archive[..], &dst_stored, 1024 * 1024, &cancel)?;
+        let stored_receipts = extract_zip_stream(
+            &stored_archive[..],
+            &dst_stored,
+            1024 * 1024,
+            &cancel,
+            |_| {},
+        )?;
         assert_eq!(stored_receipts.len(), 1);
         assert_eq!(stored_receipts[0].size_bytes, stored_data.len() as u64);
         let back = std::fs::read(&stored_receipts[0].final_path)
@@ -2609,7 +2656,7 @@ mod tests {
             .rposition(|w| w == ZIP_DATA_DESCRIPTOR_SIG.to_le_bytes())
             .ok_or_else(|| NearbyError::Protocol("missing descriptor in test archive".into()))?;
         corrupt[sig_pos + 4] ^= 0xff;
-        let bad_res = extract_zip_stream(&corrupt[..], &dst_bad, 10 * 1024 * 1024, &cancel);
+        let bad_res = extract_zip_stream(&corrupt[..], &dst_bad, 10 * 1024 * 1024, &cancel, |_| {});
         assert!(bad_res.is_err());
         let published: Vec<_> = std::fs::read_dir(&dst_bad)
             .map_err(|e| NearbyError::Io(e.to_string()))?
@@ -2655,7 +2702,7 @@ mod tests {
         archive[sig_pos + 4] ^= 0xff;
 
         let (_src, cancel) = CancellationSource::new();
-        assert!(extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel).is_err());
+        assert!(extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel, |_| {}).is_err());
         assert!(!dst_dir.join("first.txt").exists());
         assert!(!dst_dir.join("second.txt").exists());
         assert_eq!(
@@ -2686,7 +2733,7 @@ mod tests {
         archive[sig_pos + 8] ^= 0x01;
 
         let (_src, cancel) = CancellationSource::new();
-        let res = extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel);
+        let res = extract_zip_stream(&archive[..], &dst_dir, 1024 * 1024, &cancel, |_| {});
         assert!(matches!(res, Err(NearbyError::FileSafety(_))));
         assert!(!dst_dir.join("entry.bin").exists());
 

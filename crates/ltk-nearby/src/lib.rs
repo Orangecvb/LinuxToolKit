@@ -73,9 +73,10 @@ pub use transfer::{
     TransferProgress,
 };
 pub use transport::{
-    receive_from_p2p_sender, receive_from_p2p_sender_with_confirmation, sanitize_zip_entry_name,
-    stage_files_for_send, IncomingTransferOffer, MtaSenderServer, ReceiveOptions,
-    ReceiveSessionOutcome, StagedSendFile, TlsPeerPolicy,
+    receive_from_p2p_sender, receive_from_p2p_sender_with_confirmation,
+    receive_from_p2p_sender_with_progress, sanitize_zip_entry_name, stage_files_for_send,
+    IncomingTransferOffer, MtaSenderServer, ReceiveOptions, ReceiveSessionOutcome, StagedSendFile,
+    TlsPeerPolicy,
 };
 pub use vendor::{
     builtin_vendor_profiles, classify_mta_uuid, enabled_vendor_set, infer_vendor,
