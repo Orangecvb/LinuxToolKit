@@ -52,6 +52,11 @@ export component FontSettings inherits Window {
     in-out property <int> width-scope: 0;
     in-out property <string> width-families;
     in property <string> external-matrix-warning;
+    in property <string> external-takeover-file;
+    in property <string> external-takeover-sha;
+    in property <bool> external-takeover-simple;
+    in property <string> external-restore-file;
+    in-out property <bool> confirm-takeover;
     in-out property <float> spacing;
     in property <bool> advanced-ready;
     in property <bool> advanced-dirty;
@@ -83,6 +88,8 @@ export component FontSettings inherits Window {
     callback remove-font(int);
     callback save-advanced();
     callback reset-advanced();
+    callback takeover-external(string, string);
+    callback restore-external(string);
 
     VerticalLayout {
         padding: 20px;
@@ -232,11 +239,40 @@ export component FontSettings inherits Window {
             opacity: 0.8;
             wrap: word-wrap;
         }
-        if root.external-matrix-warning != "": Text {
-            text: root.external-matrix-warning;
-            color: #b45309;
-            font-size: 11px;
-            wrap: word-wrap;
+        if root.external-matrix-warning != "": VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: root.external-matrix-warning;
+                color: #b45309;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.external-takeover-simple || root.external-restore-file != "": HorizontalLayout {
+                spacing: 8px;
+                if root.external-takeover-simple && root.confirm-takeover: Button {
+                    text: "保留外部规则";
+                    enabled: !root.busy;
+                    clicked => { root.confirm-takeover = false; }
+                }
+                if root.external-takeover-simple: Button {
+                    text: root.confirm-takeover ? "确认接管并备份" : "接管 " + root.external-takeover-file + "…";
+                    enabled: root.enabled && !root.busy;
+                    clicked => {
+                        if root.confirm-takeover {
+                            root.confirm-takeover = false;
+                            root.takeover-external(root.external-takeover-file, root.external-takeover-sha);
+                        } else {
+                            root.confirm-takeover = true;
+                        }
+                    }
+                }
+                if root.external-restore-file != "": Button {
+                    text: "撤销接管并恢复 " + root.external-restore-file;
+                    enabled: !root.busy;
+                    clicked => { root.restore-external(root.external-restore-file); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
         }
         HorizontalLayout {
             spacing: 10px;

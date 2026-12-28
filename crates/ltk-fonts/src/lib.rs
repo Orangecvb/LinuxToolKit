@@ -21,11 +21,14 @@ pub mod module;
 pub mod profile;
 
 pub use advanced::{
-    combined_status, detect_external_matrix_rules, normalize_width_families,
-    refresh_fontconfig_cache, reset_advanced, xdg_config_home, AdvancedStatus,
-    FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus, WidthStatus,
-    FONTCONFIG_WIDTH_FILE, GTK_BLOCK_END, GTK_BLOCK_START, MAX_LETTER_SPACING_TENTHS,
-    MAX_WIDTH_FAMILIES, MAX_WIDTH_FAMILY_CHARS, MIN_WIDTH_PERCENT,
+    combined_status, detect_external_matrix_rules, effective_width_percent,
+    inspect_external_matrix_rules, list_takeovers, normalize_width_families,
+    refresh_fontconfig_cache, reset_advanced, restore_external_width_rule,
+    takeover_external_width_rule, xdg_config_home, AdvancedStatus, ExternalMatrixRule,
+    ExternalRuleKind, FontconfigWidthManager, FontsWidthScope, GtkCssManager, GtkCssStatus,
+    RestoreTakeoverResult, TakeoverManifest, TakeoverResult, WidthStatus, FONTCONFIG_WIDTH_FILE,
+    GTK_BLOCK_END, GTK_BLOCK_START, MAX_LETTER_SPACING_TENTHS, MAX_WIDTH_FAMILIES,
+    MAX_WIDTH_FAMILY_CHARS, MIN_WIDTH_PERCENT, TAKEOVER_BACKUP_DIR,
 };
 pub use capabilities::{
     gsettings_keys_complete, probe_capabilities, BackendSupport, FontCapabilities,

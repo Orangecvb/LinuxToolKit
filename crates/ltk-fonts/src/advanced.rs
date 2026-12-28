@@ -49,6 +49,92 @@ pub struct GtkCssStatus {
 const MAX_EXTERNAL_CONF_FILES: usize = 64;
 /// Maximum bytes read per external Fontconfig file when scanning for `matrix` rules.
 const MAX_EXTERNAL_CONF_BYTES: u64 = 64 * 1024;
+/// Private dot-prefixed directory under `conf.d/` storing taken-over user width rule backups.
+pub const TAKEOVER_BACKUP_DIR: &str = ".linuxtoolkit-takeover";
+
+/// Classification of an external user Fontconfig file containing a `matrix` rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalRuleKind {
+    /// Single-purpose `<match target="font">` family-scoped `matrix` rule safe for user-confirmed migration.
+    SimpleFamilyWidth,
+    /// Single-purpose `<match target="font">` global `matrix` rule safe for user-confirmed migration.
+    SimpleGlobalWidth,
+    /// Contains other Fontconfig rules, unsupported tests/edits, or malformed XML; never auto-migrated.
+    Complex,
+}
+
+/// Detailed read-only analysis of an external Fontconfig file containing a `matrix` rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalMatrixRule {
+    /// Single file name inside `conf.d/` (e.g. `99-yahei-width.conf`).
+    pub file: String,
+    /// Whether this rule is safe for user-confirmed takeover/migration.
+    pub kind: ExternalRuleKind,
+    /// Parsed horizontal scale percentage when simple and consistent.
+    pub width_percent: Option<u8>,
+    /// Target font family names for `SimpleFamilyWidth`.
+    #[serde(default)]
+    pub families: Vec<String>,
+    /// Lowercase SHA-256 hex digest of the exact file bytes.
+    pub sha256: String,
+    /// Whether the filename sorts after `50-linuxtoolkit-width.conf` (thus overriding it).
+    pub overrides_managed: bool,
+    /// Explanation when `kind == ExternalRuleKind::Complex`.
+    pub reason: Option<String>,
+}
+
+/// Persistent backup manifest created when a user explicitly confirms takeover of an external rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverManifest {
+    /// Original file name inside `conf.d/`.
+    pub original_name: String,
+    /// SHA-256 of the original file bytes before backup.
+    pub original_sha256: String,
+    /// Backup file name inside `conf.d/.linuxtoolkit-takeover/`.
+    pub backup_file: String,
+    /// Migrated horizontal scale percentage.
+    pub migrated_percent: u8,
+    /// Migrated scope.
+    pub migrated_scope: FontsWidthScope,
+    /// Migrated family names.
+    #[serde(default)]
+    pub migrated_families: Vec<String>,
+    /// Whether `50-linuxtoolkit-width.conf` existed before takeover (for full undo).
+    #[serde(default)]
+    pub had_previous_managed: bool,
+    /// Previous managed width percent (when `had_previous_managed == true`).
+    #[serde(default)]
+    pub previous_managed_percent: Option<u8>,
+    /// Previous managed scope (when `had_previous_managed == true`).
+    #[serde(default)]
+    pub previous_managed_scope: Option<FontsWidthScope>,
+    /// Previous managed families (when `had_previous_managed == true`).
+    #[serde(default)]
+    pub previous_managed_families: Vec<String>,
+    /// UTC timestamp when takeover happened.
+    pub created_at: String,
+}
+
+/// Result of a user-confirmed takeover/migration of an external width rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverResult {
+    /// Backup manifest persisted for undo/restore.
+    pub manifest: TakeoverManifest,
+    /// Updated managed width status.
+    pub status: WidthStatus,
+}
+
+/// Result of restoring a previously taken-over external width rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreTakeoverResult {
+    /// Restored file name inside `conf.d/`.
+    pub restored_file: String,
+    /// Verified SHA-256 matching the original manifest.
+    pub sha256: String,
+    /// Updated managed width status.
+    pub status: WidthStatus,
+}
 
 /// Status of the managed Fontconfig width configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,13 +886,27 @@ fn parse_matrix_percent(block: &str) -> Option<u8> {
     let after = &block[idx + "<matrix>".len()..];
     let end = after.find("</matrix>")?;
     let inner = &after[..end];
-    let value_start = inner.find("<double>")? + "<double>".len();
-    let value_end = inner[value_start..].find("</double>")? + value_start;
-    let scale = inner[value_start..value_end].trim().parse::<f64>().ok()?;
-    if !scale.is_finite() || scale <= 0.0 {
+    let mut values = Vec::with_capacity(4);
+    let mut rest = inner;
+    while let Some(s) = rest.find("<double>") {
+        let after_s = &rest[s + "<double>".len()..];
+        let e = after_s.find("</double>")?;
+        let val = after_s[..e].trim().parse::<f64>().ok()?;
+        if !val.is_finite() {
+            return None;
+        }
+        values.push(val);
+        rest = &after_s[e + "</double>".len()..];
+    }
+    if values.len() != 4 {
         return None;
     }
-    let percent = (scale * 100.0).round();
+    let (xx, xy, yx, yy) = (values[0], values[1], values[2], values[3]);
+    // Pure horizontal scaling only: reject shear/rotation/vertical scaling.
+    if xy.abs() > 1e-6 || yx.abs() > 1e-6 || (yy - 1.0).abs() > 1e-6 || xx <= 0.0 {
+        return None;
+    }
+    let percent = (xx * 100.0).round();
     if !(f64::from(MIN_WIDTH_PERCENT)..=100.0).contains(&percent) {
         return None;
     }
@@ -902,6 +1002,14 @@ fn strip_xml_comments(input: &str) -> String {
 /// user Fontconfig rules that assign a `matrix` transform (such as `99-yahei-width.conf`).
 /// Never modifies or deletes external user files.
 pub fn detect_external_matrix_rules(config_home: &Path) -> Vec<String> {
+    inspect_external_matrix_rules(config_home)
+        .into_iter()
+        .map(|rule| rule.file)
+        .collect()
+}
+
+/// Performs detailed read-only analysis of external Fontconfig `matrix` rules under `conf.d/`.
+pub fn inspect_external_matrix_rules(config_home: &Path) -> Vec<ExternalMatrixRule> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -910,7 +1018,7 @@ pub fn detect_external_matrix_rules(config_home: &Path) -> Vec<String> {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
-    let mut matches = Vec::new();
+    let mut rules = Vec::new();
     let mut inspected = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -947,12 +1055,454 @@ pub fn detect_external_matrix_rules(config_home: &Path) -> Vec<String> {
             continue;
         };
         let stripped = strip_xml_comments(text);
-        if stripped.contains("name=\"matrix\"") || stripped.contains("name='matrix'") {
-            matches.push(name_str.to_string());
+        if !(stripped.contains("name=\"matrix\"") || stripped.contains("name='matrix'")) {
+            continue;
+        }
+        let sha256 = ltk_core::sha256_hex(&buf);
+        let overrides_managed = name_str > FONTCONFIG_WIDTH_FILE;
+        rules.push(classify_external_matrix_rule(
+            name_str,
+            &stripped,
+            sha256,
+            overrides_managed,
+        ));
+    }
+    rules.sort_by(|a, b| a.file.cmp(&b.file));
+    rules
+}
+
+fn classify_external_matrix_rule(
+    file: &str,
+    stripped_xml: &str,
+    sha256: String,
+    overrides_managed: bool,
+) -> ExternalMatrixRule {
+    let complex = |reason: &str| ExternalMatrixRule {
+        file: file.to_string(),
+        kind: ExternalRuleKind::Complex,
+        width_percent: None,
+        families: Vec::new(),
+        sha256: sha256.clone(),
+        overrides_managed,
+        reason: Some(reason.to_string()),
+    };
+    if stripped_xml.contains("<alias")
+        || stripped_xml.contains("<selectfont")
+        || stripped_xml.contains("<include")
+        || stripped_xml.contains("<dir")
+        || stripped_xml.contains("<cachedir")
+        || stripped_xml.contains("<rescan")
+        || stripped_xml.contains("<config")
+        || stripped_xml.contains("<description")
+        || stripped_xml.contains("<![CDATA[")
+        || stripped_xml.contains("<!ENTITY")
+        || stripped_xml.matches("<edit").count() != stripped_xml.matches("<match").count()
+    {
+        return complex("contains non-width Fontconfig directives; manual review required");
+    }
+    let normalized = stripped_xml.replace('\'', "\"");
+    let mut rest = normalized.as_str();
+    let mut percent: Option<u8> = None;
+    let mut families = Vec::new();
+    let mut match_count = 0usize;
+    let mut has_global = false;
+    while let Some(start) = rest.find("<match") {
+        let after = &rest[start..];
+        let Some(end_rel) = after.find("</match>") else {
+            return complex("malformed <match> element");
+        };
+        let block = &after[..end_rel + "</match>".len()];
+        if !block.contains("target=\"font\"")
+            || !block.contains("name=\"matrix\"")
+            || !block.contains("mode=\"assign\"")
+            || block.matches("<edit").count() != 1
+        {
+            return complex("unsupported match target or edit directive");
+        }
+        let Some(block_percent) = parse_matrix_percent(block) else {
+            return complex("matrix scale is missing, non-finite, or outside 50..=100%");
+        };
+        if let Some(expected) = percent {
+            if expected != block_percent {
+                return complex("multiple <match> blocks use different horizontal scale values");
+            }
+        } else {
+            percent = Some(block_percent);
+        }
+        let test_count = block.matches("<test").count();
+        if test_count > 1 {
+            return complex("multiple <test> conditions inside one <match> block");
+        }
+        if test_count == 1 {
+            let Some(ts) = block.find("<test") else {
+                return complex("malformed <test> block");
+            };
+            let Some(te) = block[ts..].find("</test>") else {
+                return complex("unterminated <test> block");
+            };
+            let tblock = &block[ts..ts + te];
+            if !tblock.contains("name=\"family\"")
+                || !tblock.contains("compare=\"eq\"")
+                || tblock.contains("qual=")
+                || tblock.contains("ignore_case=")
+                || tblock.contains("mode=")
+                || tblock.contains("target=")
+                || tblock.matches("<string>").count() != 1
+            {
+                return complex("unsupported <test> condition (only family == string supported)");
+            }
+            let Some(ss) = tblock.find("<string>") else {
+                return complex("missing <string> value");
+            };
+            let ss = ss + "<string>".len();
+            let Some(se) = tblock[ss..].find("</string>") else {
+                return complex("unterminated <string> value");
+            };
+            let Some(fam) = xml_unescape(tblock[ss..ss + se].trim()) else {
+                return complex("invalid XML entity in family name");
+            };
+            if fam.is_empty() || fam.chars().count() > MAX_WIDTH_FAMILY_CHARS {
+                return complex("invalid family name length");
+            }
+            families.push(fam);
+        } else {
+            has_global = true;
+        }
+        match_count += 1;
+        rest = &after[end_rel + "</match>".len()..];
+    }
+    let Some(width_percent) = percent else {
+        return complex("no <match> matrix rule found");
+    };
+    if has_global && families.is_empty() && match_count == 1 {
+        ExternalMatrixRule {
+            file: file.to_string(),
+            kind: ExternalRuleKind::SimpleGlobalWidth,
+            width_percent: Some(width_percent),
+            families: Vec::new(),
+            sha256,
+            overrides_managed,
+            reason: None,
+        }
+    } else if !has_global && !families.is_empty() && families.len() == match_count {
+        let Ok(normalized_fams) = normalize_width_families(&families) else {
+            return complex("family list failed validation");
+        };
+        ExternalMatrixRule {
+            file: file.to_string(),
+            kind: ExternalRuleKind::SimpleFamilyWidth,
+            width_percent: Some(width_percent),
+            families: normalized_fams,
+            sha256,
+            overrides_managed,
+            reason: None,
+        }
+    } else {
+        complex("mixed global and family-scoped rules in one file")
+    }
+}
+
+/// Computes the effective horizontal width percentage in Fontconfig filename sort order.
+pub fn effective_width_percent(
+    managed: &WidthStatus,
+    external_rules: &[ExternalMatrixRule],
+) -> Option<u8> {
+    let mut entries: Vec<(&str, Option<u8>)> = Vec::new();
+    if managed.config_present && !managed.conflict {
+        entries.push((FONTCONFIG_WIDTH_FILE, Some(managed.width_percent)));
+    }
+    for rule in external_rules {
+        if rule.width_percent.is_some() {
+            entries.push((rule.file.as_str(), rule.width_percent));
         }
     }
-    matches.sort();
-    matches
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries.last().and_then(|(_, pct)| *pct)
+}
+
+fn validate_conf_filename(filename: &str) -> Result<()> {
+    if filename.is_empty()
+        || filename == FONTCONFIG_WIDTH_FILE
+        || !filename.ends_with(".conf")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename == "."
+        || filename == ".."
+        || filename.chars().any(char::is_control)
+    {
+        return Err(FontError::Invalid(format!(
+            "invalid external Fontconfig file name: '{filename}'"
+        )));
+    }
+    Ok(())
+}
+
+fn takeover_dir(config_home: &Path) -> PathBuf {
+    config_home
+        .join("fontconfig")
+        .join("conf.d")
+        .join(TAKEOVER_BACKUP_DIR)
+}
+
+fn manifest_path(config_home: &Path, filename: &str) -> PathBuf {
+    takeover_dir(config_home).join(format!("{filename}.manifest.json"))
+}
+
+/// Lists all persisted external Fontconfig takeover manifests.
+pub fn list_takeovers(config_home: &Path) -> Result<Vec<TakeoverManifest>> {
+    let dir = takeover_dir(config_home);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(FontError::Io(format!("cannot read takeover dir: {err}"))),
+    };
+    let mut manifests = Vec::new();
+    for entry in entries.take(MAX_EXTERNAL_CONF_FILES).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".manifest.json") {
+            continue;
+        }
+        if let Some(bytes) = read_optional_regular(&entry.path())? {
+            if let Ok(m) = serde_json::from_slice::<TakeoverManifest>(&bytes) {
+                if validate_conf_filename(&m.original_name).is_ok()
+                    && m.backup_file == format!("{}.orig", m.original_name)
+                {
+                    manifests.push(m);
+                }
+            }
+        }
+    }
+    manifests.sort_by(|a, b| a.original_name.cmp(&b.original_name));
+    Ok(manifests)
+}
+
+/// Transactionally takes over a simple external Fontconfig width rule after explicit user consent.
+///
+/// Refuses `Complex` rules, symlinks, non-regular files, and SHA-256 mismatches. Saves an exact
+/// backup + JSON manifest under `conf.d/.linuxtoolkit-takeover/` (`0o700`/`0o600`), writes the
+/// managed `50-linuxtoolkit-width.conf`, verifies both, and only then removes the original file.
+pub fn takeover_external_width_rule(
+    config_home: &Path,
+    filename: &str,
+    expected_sha256: Option<&str>,
+) -> Result<TakeoverResult> {
+    validate_conf_filename(filename)?;
+    let conf_dir = config_home.join("fontconfig").join("conf.d");
+    let target_path = conf_dir.join(filename);
+    let expected_fp = fingerprint(&target_path)?
+        .ok_or_else(|| FontError::Io(format!("external rule not found: {filename}")))?;
+    let bytes = read_optional_regular(&target_path)?
+        .ok_or_else(|| FontError::Io(format!("external rule not found: {filename}")))?;
+    let actual_sha = ltk_core::sha256_hex(&bytes);
+    if let Some(expected) = expected_sha256 {
+        if !actual_sha.eq_ignore_ascii_case(expected.trim()) {
+            return Err(FontError::Conflict(
+                "external rule SHA-256 changed; reload before taking over".into(),
+            ));
+        }
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| FontError::Conflict("external rule is not valid UTF-8".into()))?;
+    let stripped = strip_xml_comments(text);
+    let analysis = classify_external_matrix_rule(
+        filename,
+        &stripped,
+        actual_sha.clone(),
+        filename > FONTCONFIG_WIDTH_FILE,
+    );
+    let (migrated_percent, migrated_scope, migrated_families) = match analysis.kind {
+        ExternalRuleKind::SimpleFamilyWidth => (
+            analysis
+                .width_percent
+                .ok_or_else(|| FontError::Conflict("missing width percent".into()))?,
+            FontsWidthScope::Families,
+            analysis.families,
+        ),
+        ExternalRuleKind::SimpleGlobalWidth => (
+            analysis
+                .width_percent
+                .ok_or_else(|| FontError::Conflict("missing width percent".into()))?,
+            FontsWidthScope::Global,
+            Vec::new(),
+        ),
+        ExternalRuleKind::Complex => {
+            return Err(FontError::Conflict(format!(
+                "refusing automatic takeover of complex rule '{filename}': {}",
+                analysis
+                    .reason
+                    .unwrap_or_else(|| "manual editing required".into())
+            )));
+        }
+    };
+
+    let bdir = takeover_dir(config_home);
+    ensure_parent_dirs(&bdir.join("placeholder"))?;
+    let _ = fs::set_permissions(&bdir, fs::Permissions::from_mode(0o700));
+    let backup_file = format!("{filename}.orig");
+    let backup_full = bdir.join(&backup_file);
+    let mpath = manifest_path(config_home, filename);
+    if fs::symlink_metadata(&backup_full).is_ok() || fs::symlink_metadata(&mpath).is_ok() {
+        return Err(FontError::Conflict(format!(
+            "backup already exists for '{filename}'; restore or inspect it first"
+        )));
+    }
+    let manager = FontconfigWidthManager::new(config_home.to_path_buf());
+    let prev_managed = manager.status()?;
+    let prev_managed_bytes = read_optional_regular(&manager.path())?;
+    write_atomic(&backup_full, &bytes, 0o600)?;
+    let verified_backup = read_optional_regular(&backup_full)?
+        .ok_or_else(|| FontError::Io("backup verification read failed".into()))?;
+    if ltk_core::sha256_hex(&verified_backup) != actual_sha {
+        let _ = fs::remove_file(&backup_full);
+        return Err(FontError::Io("backup SHA-256 verification failed".into()));
+    }
+
+    let manifest = TakeoverManifest {
+        original_name: filename.to_string(),
+        original_sha256: actual_sha,
+        backup_file,
+        migrated_percent,
+        migrated_scope,
+        migrated_families: migrated_families.clone(),
+        had_previous_managed: prev_managed.config_present && !prev_managed.conflict,
+        previous_managed_percent: prev_managed
+            .config_present
+            .then_some(prev_managed.width_percent),
+        previous_managed_scope: prev_managed.config_present.then_some(prev_managed.scope),
+        previous_managed_families: if prev_managed.config_present {
+            prev_managed.families.clone()
+        } else {
+            Vec::new()
+        },
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| FontError::Io(format!("cannot serialize takeover manifest: {e}")))?;
+    if let Err(err) = write_atomic(&mpath, &manifest_bytes, 0o600) {
+        let _ = fs::remove_file(&backup_full);
+        return Err(err);
+    }
+
+    let status = match manager.apply_scoped(migrated_percent, migrated_scope, &migrated_families) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_file(&backup_full);
+            let _ = fs::remove_file(&mpath);
+            return Err(err);
+        }
+    };
+    if let Err(err) = verify_unchanged(&target_path, Some(expected_fp)) {
+        // Restore previous managed file and clean takeover backup.
+        match prev_managed_bytes {
+            Some(old) => {
+                let _ = write_atomic(&manager.path(), &old, 0o644);
+            }
+            None if !prev_managed.config_present => {
+                let _ = fs::remove_file(manager.path());
+            }
+            None => {}
+        }
+        let _ = fs::remove_file(&backup_full);
+        let _ = fs::remove_file(&mpath);
+        return Err(err);
+    }
+    if let Err(err) = fs::remove_file(&target_path) {
+        match prev_managed_bytes {
+            Some(old) => {
+                let _ = write_atomic(&manager.path(), &old, 0o644);
+            }
+            None if !prev_managed.config_present => {
+                let _ = fs::remove_file(manager.path());
+            }
+            None => {}
+        }
+        let _ = fs::remove_file(&backup_full);
+        let _ = fs::remove_file(&mpath);
+        return Err(FontError::Io(format!(
+            "cannot move original external rule after backup: {err}"
+        )));
+    }
+    Ok(TakeoverResult { manifest, status })
+}
+
+/// Restores a previously taken-over external Fontconfig rule from its verified backup.
+pub fn restore_external_width_rule(
+    config_home: &Path,
+    filename: &str,
+) -> Result<RestoreTakeoverResult> {
+    validate_conf_filename(filename)?;
+    let mpath = manifest_path(config_home, filename);
+    let manifest_bytes = read_optional_regular(&mpath)?
+        .ok_or_else(|| FontError::Io(format!("no takeover backup for '{filename}'")))?;
+    let manifest: TakeoverManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| FontError::Conflict(format!("corrupt takeover manifest: {e}")))?;
+    if manifest.original_name != filename {
+        return Err(FontError::Conflict(
+            "takeover manifest name mismatch".into(),
+        ));
+    }
+    let expected_backup_name = format!("{filename}.orig");
+    if manifest.backup_file != expected_backup_name
+        || manifest.backup_file.contains('/')
+        || manifest.backup_file.contains('\\')
+        || manifest.backup_file.contains("..")
+        || manifest.backup_file.chars().any(char::is_control)
+    {
+        return Err(FontError::Conflict(
+            "invalid backup filename in takeover manifest".into(),
+        ));
+    }
+    let backup_full = takeover_dir(config_home).join(&manifest.backup_file);
+    let original_bytes = read_optional_regular(&backup_full)?
+        .ok_or_else(|| FontError::Conflict("takeover backup file is missing".into()))?;
+    let actual_sha = ltk_core::sha256_hex(&original_bytes);
+    if actual_sha != manifest.original_sha256 {
+        return Err(FontError::Conflict(
+            "takeover backup SHA-256 mismatch; refusing to restore corrupted file".into(),
+        ));
+    }
+    let target_path = config_home.join("fontconfig").join("conf.d").join(filename);
+    if fs::symlink_metadata(&target_path).is_ok() {
+        return Err(FontError::Conflict(format!(
+            "cannot restore '{filename}': a file already exists at that path"
+        )));
+    }
+    write_atomic(&target_path, &original_bytes, 0o644)?;
+    let check_bytes = read_optional_regular(&target_path)?
+        .ok_or_else(|| FontError::Io("restored file verification failed".into()))?;
+    if ltk_core::sha256_hex(&check_bytes) != manifest.original_sha256 {
+        return Err(FontError::Io("restored file SHA-256 mismatch".into()));
+    }
+    let manager = FontconfigWidthManager::new(config_home.to_path_buf());
+    if !manifest.had_previous_managed {
+        if let Ok(cur) = manager.status() {
+            if cur.config_present
+                && !cur.conflict
+                && cur.width_percent == manifest.migrated_percent
+                && cur.scope == manifest.migrated_scope
+                && cur.families == manifest.migrated_families
+            {
+                let _ = manager.apply(100);
+            }
+        }
+    } else if let (Some(prev_pct), Some(prev_scope)) = (
+        manifest.previous_managed_percent,
+        manifest.previous_managed_scope,
+    ) {
+        let _ = manager.apply_scoped(prev_pct, prev_scope, &manifest.previous_managed_families);
+    }
+    let _ = fs::remove_file(&backup_full);
+    let _ = fs::remove_file(&mpath);
+    let _ = fs::remove_dir(takeover_dir(config_home));
+    let status = manager.status()?;
+    Ok(RestoreTakeoverResult {
+        restored_file: filename.to_string(),
+        sha256: actual_sha,
+        status,
+    })
 }
 
 /// Resets both managed advanced font mechanisms without touching user content.
@@ -1278,6 +1828,121 @@ mod tests {
             fs::read_to_string(&yahei).unwrap_or_default(),
             yahei_content
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn takeover_and_restore_simple_external_rule_and_refuse_complex() {
+        let home = temp_home("width-takeover");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+
+        // Simple family rule (matching real 99-yahei-width.conf shape).
+        let simple_xml = r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+    <match target="font">
+        <test name="family" compare="eq">
+            <string>Microsoft YaHei</string>
+        </test>
+        <edit name="matrix" mode="assign">
+            <matrix>
+                <double>0.90</double>
+                <double>0</double>
+                <double>0</double>
+                <double>1.00</double>
+            </matrix>
+        </edit>
+    </match>
+</fontconfig>"#;
+        let yahei = conf_dir.join("99-yahei-width.conf");
+        assert!(fs::write(&yahei, simple_xml).is_ok());
+
+        // Complex rule must be classified Complex and refused takeover.
+        let complex_xml = r#"<fontconfig>
+  <alias><family>sans-serif</family><prefer><family>Ubuntu</family></prefer></alias>
+  <match target="font"><edit name="matrix" mode="assign"><matrix><double>0.9</double><double>0</double><double>0</double><double>1</double></matrix></edit></match>
+</fontconfig>"#;
+        let complex = conf_dir.join("99-complex.conf");
+        assert!(fs::write(&complex, complex_xml).is_ok());
+
+        let rules = inspect_external_matrix_rules(&home);
+        assert_eq!(rules.len(), 2);
+        let yahei_rule = rules.iter().find(|r| r.file == "99-yahei-width.conf");
+        assert!(yahei_rule.is_some_and(|r| {
+            r.kind == ExternalRuleKind::SimpleFamilyWidth
+                && r.width_percent == Some(90)
+                && r.families == vec!["Microsoft YaHei".to_string()]
+                && r.overrides_managed
+        }));
+        assert!(takeover_external_width_rule(&home, "99-complex.conf", None).is_err());
+        assert!(complex.exists());
+
+        // Wrong SHA-256 must fail closed.
+        assert!(takeover_external_width_rule(&home, "99-yahei-width.conf", Some("0000")).is_err());
+        assert!(yahei.exists());
+
+        // Valid takeover migrates to managed 50-linuxtoolkit-width.conf and backs up exact original.
+        let sha = yahei_rule.map(|r| r.sha256.clone()).unwrap_or_default();
+        let taken = match takeover_external_width_rule(&home, "99-yahei-width.conf", Some(&sha)) {
+            Ok(res) => res,
+            Err(e) => panic!("takeover failed: {e}"),
+        };
+        assert!(!yahei.exists());
+        assert!(taken.status.config_present);
+        assert_eq!(taken.status.width_percent, 90);
+        assert_eq!(taken.status.scope, FontsWidthScope::Families);
+        assert_eq!(taken.status.families, vec!["Microsoft YaHei".to_string()]);
+        assert_eq!(list_takeovers(&home).unwrap_or_default().len(), 1);
+
+        // Effective percent matches when no override remains.
+        let remaining = inspect_external_matrix_rules(&home);
+        assert_eq!(effective_width_percent(&taken.status, &remaining), Some(90));
+
+        // Restore brings back byte-identical original file and clears manifest.
+        let restored = match restore_external_width_rule(&home, "99-yahei-width.conf") {
+            Ok(res) => res,
+            Err(e) => panic!("restore failed: {e}"),
+        };
+        assert_eq!(restored.sha256, sha);
+        assert_eq!(fs::read_to_string(&yahei).unwrap_or_default(), simple_xml);
+        assert!(list_takeovers(&home).unwrap_or_default().is_empty());
+        assert!(!restored.status.config_present);
+
+        // Skewed / vertically scaled matrix must be classified Complex.
+        let skew_xml = r#"<fontconfig><match target="font"><edit name="matrix" mode="assign"><matrix><double>0.9</double><double>0.2</double><double>0</double><double>1.0</double></matrix></edit></match></fontconfig>"#;
+        let skew_file = conf_dir.join("99-skew.conf");
+        assert!(fs::write(&skew_file, skew_xml).is_ok());
+        assert!(takeover_external_width_rule(&home, "99-skew.conf", None).is_err());
+        assert!(skew_file.exists());
+
+        // Tampered backup_file traversal in manifest must fail closed.
+        let outside_secret = home.join("secret.txt");
+        assert!(fs::write(&outside_secret, b"do-not-touch").is_ok());
+        let secret_sha = ltk_core::sha256_hex(b"do-not-touch");
+        let bdir = takeover_dir(&home);
+        assert!(fs::create_dir_all(&bdir).is_ok());
+        let evil_manifest = TakeoverManifest {
+            original_name: "99-evil.conf".into(),
+            original_sha256: secret_sha,
+            backup_file: "../../../secret.txt".into(),
+            migrated_percent: 90,
+            migrated_scope: FontsWidthScope::Global,
+            migrated_families: Vec::new(),
+            had_previous_managed: false,
+            previous_managed_percent: None,
+            previous_managed_scope: None,
+            previous_managed_families: Vec::new(),
+            created_at: "2026-12-28T00:00:00Z".into(),
+        };
+        assert!(fs::write(
+            manifest_path(&home, "99-evil.conf"),
+            serde_json::to_vec(&evil_manifest).unwrap_or_default()
+        )
+        .is_ok());
+        assert!(restore_external_width_rule(&home, "99-evil.conf").is_err());
+        assert!(outside_secret.exists());
+        assert!(!conf_dir.join("99-evil.conf").exists());
         let _ = fs::remove_dir_all(&home);
     }
 }

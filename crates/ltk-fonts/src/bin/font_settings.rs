@@ -10,9 +10,9 @@ use ltk_fonts::{
     },
     gnome_watch::GnomeFontWatch,
     profile::{FontProfile, WidthRequest},
-    read_settings, AdvancedStatus, FontCatalog, FontFace, FontSelection, FontsWidthScope,
-    GnomeFontSettings, GnomeSettingsPatch, ImportedFont, FONTS_MODULE_ID, PREVIEW_TEXT_EN,
-    PREVIEW_TEXT_ZH,
+    read_settings, AdvancedStatus, ExternalRuleKind, FontCatalog, FontFace, FontSelection,
+    FontsWidthScope, GnomeFontSettings, GnomeSettingsPatch, ImportedFont, FONTS_MODULE_ID,
+    PREVIEW_TEXT_EN, PREVIEW_TEXT_ZH,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -111,6 +111,88 @@ enum Request {
     Import(PathBuf),
     Remove(String),
     Advanced(Box<AdvancedEdit>),
+    TakeoverExternal { file: String, sha256: String },
+    RestoreExternal { file: String },
+}
+
+struct ExternalConflictSummary {
+    warning: String,
+    takeover_file: String,
+    takeover_sha: String,
+    takeover_simple: bool,
+    restore_file: String,
+}
+
+fn summarize_external_conflicts(
+    paths: &AppPaths,
+    status: &AdvancedStatus,
+) -> ExternalConflictSummary {
+    let config_home = if paths.portable {
+        paths.data_dir.join("font-xdg-config")
+    } else {
+        match ltk_fonts::xdg_config_home() {
+            Ok(home) => home,
+            Err(_) => {
+                return ExternalConflictSummary {
+                    warning: String::new(),
+                    takeover_file: String::new(),
+                    takeover_sha: String::new(),
+                    takeover_simple: false,
+                    restore_file: String::new(),
+                };
+            }
+        }
+    };
+    let rules = ltk_fonts::inspect_external_matrix_rules(&config_home);
+    let takeovers = ltk_fonts::list_takeovers(&config_home).unwrap_or_default();
+    let restore_file = takeovers
+        .first()
+        .map(|m| m.original_name.clone())
+        .unwrap_or_default();
+    if rules.is_empty() && restore_file.is_empty() {
+        return ExternalConflictSummary {
+            warning: String::new(),
+            takeover_file: String::new(),
+            takeover_sha: String::new(),
+            takeover_simple: false,
+            restore_file: String::new(),
+        };
+    }
+    let effective = ltk_fonts::effective_width_percent(&status.fontconfig, &rules);
+    let first_simple = rules.iter().find(|r| {
+        matches!(
+            r.kind,
+            ExternalRuleKind::SimpleFamilyWidth | ExternalRuleKind::SimpleGlobalWidth
+        )
+    });
+    let mut parts = Vec::new();
+    if !rules.is_empty() {
+        let names: Vec<_> = rules.iter().map(|r| r.file.as_str()).collect();
+        parts.push(format!("检测到外部字宽规则（{}）", names.join(", ")));
+        if let Some(eff) = effective {
+            parts.push(format!(
+                "当前受管 {}%，按规则顺序实际生效 {}%",
+                status.fontconfig.width_percent, eff
+            ));
+        }
+        if first_simple.is_some() {
+            parts.push("可保留外部规则，或确认后备份并接管迁移".into());
+        } else {
+            parts.push("含复杂规则，不自动接管，请手动检查".into());
+        }
+    }
+    if !restore_file.is_empty() {
+        parts.push(format!(
+            "存在已备份接管规则（{restore_file}），可随时撤销恢复"
+        ));
+    }
+    ExternalConflictSummary {
+        warning: parts.join("；"),
+        takeover_file: first_simple.map(|r| r.file.clone()).unwrap_or_default(),
+        takeover_sha: first_simple.map(|r| r.sha256.clone()).unwrap_or_default(),
+        takeover_simple: first_simple.is_some(),
+        restore_file,
+    }
 }
 
 enum Response {
@@ -120,7 +202,7 @@ enum Response {
     Applied(Result<(Box<GnomeFontSettings>, GnomeFontUndo), String>),
     Restored(Result<Box<GnomeFontSettings>, String>),
     Imported(Result<Vec<ImportedFont>, String>),
-    Advanced(Result<Box<AdvancedStatus>, String>),
+    Advanced(Result<(Box<AdvancedStatus>, ExternalConflictSummary), String>),
     LocalWrite(Result<String, String>),
     Picked(Result<Option<String>, String>),
 }
@@ -224,7 +306,13 @@ fn settings_worker(
                         .is_err()
                         || responses
                             .send(Response::Advanced(
-                                profile.advanced_status().map(Box::new).map_err(message),
+                                profile
+                                    .advanced_status()
+                                    .map(|s| {
+                                        let summary = summarize_external_conflicts(&paths, &s);
+                                        (Box::new(s), summary)
+                                    })
+                                    .map_err(message),
                             ))
                             .is_err())
                 {
@@ -308,7 +396,110 @@ fn settings_worker(
                 if result.is_ok()
                     && responses
                         .send(Response::Advanced(
-                            profile.advanced_status().map(Box::new).map_err(message),
+                            profile
+                                .advanced_status()
+                                .map(|s| {
+                                    let summary = summarize_external_conflicts(&paths, &s);
+                                    (Box::new(s), summary)
+                                })
+                                .map_err(message),
+                        ))
+                        .is_err()
+                {
+                    return;
+                }
+                Response::LocalWrite(result)
+            }
+            Request::TakeoverExternal { file, sha256 } => {
+                let config_home = if paths.portable {
+                    Ok(paths.data_dir.join("font-xdg-config"))
+                } else {
+                    ltk_fonts::xdg_config_home()
+                };
+                let result = (|| -> Result<String, String> {
+                    if !profile.settings().map_err(message)?.enabled {
+                        return Err(ltk_fonts::FontError::Disabled.to_string());
+                    }
+                    let home = config_home.map_err(message)?;
+                    let taken =
+                        ltk_fonts::takeover_external_width_rule(&home, &file, Some(&sha256))
+                            .map_err(message)?;
+                    let mut full = store.load().map_err(message)?.config;
+                    full.fonts.width_percent = taken.status.width_percent;
+                    full.fonts.width_scope = taken.status.scope;
+                    full.fonts.width_families = taken.status.families.clone();
+                    if let Err(err) = store.save(&full) {
+                        let _ = ltk_fonts::restore_external_width_rule(&home, &file);
+                        return Err(format!("保存配置失败（已恢复原规则）：{err}"));
+                    }
+                    let cache_note = if !paths.portable {
+                        match ltk_fonts::refresh_fontconfig_cache() {
+                            Ok(()) => "",
+                            Err(_) => "（字体缓存未刷新）",
+                        }
+                    } else {
+                        ""
+                    };
+                    Ok(format!(
+                        "已备份并接管 {file}（{}%），可随时撤销恢复。{cache_note}",
+                        taken.status.width_percent
+                    ))
+                })();
+                if result.is_ok()
+                    && responses
+                        .send(Response::Advanced(
+                            profile
+                                .advanced_status()
+                                .map(|s| {
+                                    let summary = summarize_external_conflicts(&paths, &s);
+                                    (Box::new(s), summary)
+                                })
+                                .map_err(message),
+                        ))
+                        .is_err()
+                {
+                    return;
+                }
+                Response::LocalWrite(result)
+            }
+            Request::RestoreExternal { file } => {
+                let config_home = if paths.portable {
+                    Ok(paths.data_dir.join("font-xdg-config"))
+                } else {
+                    ltk_fonts::xdg_config_home()
+                };
+                let result = (|| -> Result<String, String> {
+                    let home = config_home.map_err(message)?;
+                    let restored =
+                        ltk_fonts::restore_external_width_rule(&home, &file).map_err(message)?;
+                    let mut full = store.load().map_err(message)?.config;
+                    full.fonts.width_percent = restored.status.width_percent;
+                    full.fonts.width_scope = restored.status.scope;
+                    full.fonts.width_families = restored.status.families.clone();
+                    store.save(&full).map_err(message)?;
+                    let cache_note = if !paths.portable {
+                        match ltk_fonts::refresh_fontconfig_cache() {
+                            Ok(()) => "",
+                            Err(_) => "（字体缓存未刷新）",
+                        }
+                    } else {
+                        ""
+                    };
+                    Ok(format!(
+                        "已恢复原始外部规则 {}（SHA-256 校验通过）。{cache_note}",
+                        restored.restored_file
+                    ))
+                })();
+                if result.is_ok()
+                    && responses
+                        .send(Response::Advanced(
+                            profile
+                                .advanced_status()
+                                .map(|s| {
+                                    let summary = summarize_external_conflicts(&paths, &s);
+                                    (Box::new(s), summary)
+                                })
+                                .map_err(message),
                         ))
                         .is_err()
                 {
@@ -625,6 +816,33 @@ fn attach_editor(ui: &FontSettings, state: &Rc<RefCell<Editor>>, tx: &SyncSender
             save_advanced(&ui, &requests, &editor.borrow(), true);
         }
     });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_takeover_external(move |file, sha256| {
+        if let Some(ui) = window.upgrade() {
+            send(
+                &ui,
+                &requests,
+                Request::TakeoverExternal {
+                    file: file.to_string(),
+                    sha256: sha256.to_string(),
+                },
+            );
+        }
+    });
+    let requests = tx.clone();
+    let window = ui.as_weak();
+    ui.on_restore_external(move |file| {
+        if let Some(ui) = window.upgrade() {
+            send(
+                &ui,
+                &requests,
+                Request::RestoreExternal {
+                    file: file.to_string(),
+                },
+            );
+        }
+    });
 }
 
 fn parse_width_families_input(raw: &str) -> Vec<String> {
@@ -815,7 +1033,7 @@ fn update_state(
             ui.set_confirm_remove(false);
             editor.imported = fonts;
         }
-        Response::Advanced(Ok(status)) => {
+        Response::Advanced(Ok((status, conflict_summary))) => {
             let conflict = status.gtk.conflict || status.fontconfig.conflict;
             ui.set_advanced_ready(!conflict);
             ui.set_advanced_error(if conflict {
@@ -834,15 +1052,12 @@ fn update_state(
             };
             ui.set_width_scope(scope_to_index(display_scope));
             ui.set_width_families(status.fontconfig.families.join(", ").into());
-            ui.set_external_matrix_warning(if status.fontconfig.external_matrix_rules.is_empty() {
-                "".into()
-            } else {
-                format!(
-                    "检测到外部字宽规则（{}）：本工具不会修改或删除这些文件；若文件名排序在 50-linuxtoolkit-width.conf 之后，可能覆盖本工具字宽设置。",
-                    status.fontconfig.external_matrix_rules.join(", ")
-                )
-                .into()
-            });
+            ui.set_external_matrix_warning(conflict_summary.warning.into());
+            ui.set_external_takeover_file(conflict_summary.takeover_file.into());
+            ui.set_external_takeover_sha(conflict_summary.takeover_sha.into());
+            ui.set_external_takeover_simple(conflict_summary.takeover_simple);
+            ui.set_external_restore_file(conflict_summary.restore_file.into());
+            ui.set_confirm_takeover(false);
             editor.advanced = Some(*status);
         }
         Response::Imported(Err(error)) => {

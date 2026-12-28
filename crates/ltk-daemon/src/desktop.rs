@@ -715,11 +715,17 @@ impl Desktop {
         #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         require_shell(connection, &header).await?;
-        if !transfer.is_empty() {
+        if !matches!(action, "accept" | "reject") && !transfer.is_empty() {
             return Err(invalid("unexpected nearby action argument"));
         }
         match action {
             "scan" => self.nearby.scan(signal.to_owned()).await?,
+            "show" => self.nearby.show(signal.to_owned()).await?,
+            "hide" => self.nearby.hide().await?,
+            "accept" => self.nearby.decide_incoming(transfer, true).await?,
+            "reject" => self.nearby.decide_incoming(transfer, false).await?,
+            "open_last" => self.nearby.open_received(false).await?,
+            "open_dir" => self.nearby.open_received(true).await?,
             "cancel" => self.nearby.cancel().await?,
             "clear" => self.nearby.clear().await?,
             _ => {
@@ -879,6 +885,11 @@ pub(crate) async fn dispatch(
             let result = tokio::select! {
                 result = run => result,
                 _ = terminate.recv() => Ok(()),
+                // Recovery hook for RUSTSEC-2026-0724 (zbus 5.x unknown header field/flag DoS;
+                // does not fix the underlying crate bug): exit so systemd restarts ltk-desktop.service.
+                _ = connection.closed() => Err(zbus::Error::Failure(
+                    "D-Bus session connection closed unexpectedly".into(),
+                )),
             };
             nearby.shutdown().await;
             result.map_err(|error| error.to_string())?;

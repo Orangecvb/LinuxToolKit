@@ -172,48 +172,178 @@ export class TrayLayer {
             this._updateOutbound(status, serialized);
             return;
         }
+        const unlocked = !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
         const requests = Array.isArray(status.requests) ? status.requests.slice(0, 16) : [];
-        if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter) {
+        const activeIds = new Set(requests.map(request => request.id));
+        if (this._nearbyDialog && this._nearbyDialogRequestId && !activeIds.has(this._nearbyDialogRequestId)) {
+            this._nearbyDialog.close();
+        }
+        if (unlocked) {
             for (const request of requests) {
-                if (!this._requests.has(request.id))
-                    Main.notify('Nearby sharing', `Incoming request from ${String(request.device ?? '').slice(0, 100)}`);
+                if (!this._requests.has(request.id) && this._confirmNearbyReceive(request)) {
+                    this._requests.add(request.id);
+                    if (status.notifications) {
+                        const sizeText = typeof request.bytes === 'number' ? GLib.format_size(request.bytes) : '';
+                        const countText = request.count ? `${request.count} file(s)` : '';
+                        Main.notify('Nearby sharing',
+                            `Incoming request from ${String(request.device ?? '').slice(0, 64)} (${[countText, sizeText].filter(Boolean).join(', ')})`);
+                    }
+                }
             }
         }
-        this._requests = new Set(requests.map(request => request.id));
+        for (const oldId of [...this._requests]) {
+            if (!activeIds.has(oldId))
+                this._requests.delete(oldId);
+        }
+        const batch = status.batch;
+        if (unlocked && status.notifications && batch && this._nearbyBatch !== batch.id)
+            Main.notify('LinuxToolKit nearby sharing', 'Files selected. Open Nearby sharing to choose a phone.');
+        this._nearbyBatch = batch?.id;
+        if (unlocked && status.notifications && status.result && !this._nearbyResult)
+            Main.notify('LinuxToolKit nearby sharing', status.result.message);
+        this._nearbyResult = status.result;
         if (!this._nearby.menu.isOpen)
             return;
+        if (this._nearbyRendered === serialized)
+            return;
+        this._nearbyRendered = serialized;
         this._nearby.menu.removeAll();
+        const note = text => this._nearby.menu.addAction(text, null, null).setSensitive(false);
         const state = status.available
-            ? (status.visible ? 'Visible to nearby devices' : 'Visibility off')
+            ? (status.visible ? 'Visible to nearby devices (GattOnly)' : 'Visibility off')
             : 'Off · built-in phone sharing unavailable';
-        this._nearby.menu.addAction(state, null, null).setSensitive(false);
+        note(state);
         if (!status.available)
             return;
-        const command = (action, id = '') => async () => {
-            try {
-                await this._call('NearbyCommand', '(ss)', [action, id]);
-                await this._updateNearby();
-            } catch (error) {
-                if (this._alive)
-                    Main.notifyError('LinuxToolKit nearby sharing', error.message);
-            }
-        };
-        this._nearby.menu.addAction(status.visible ? 'Hide this device' : 'Show this device',
-            command(status.visible ? 'hide' : 'show'));
-        for (const device of (Array.isArray(status.devices) ? status.devices.slice(0, 16) : []))
-            this._nearby.menu.addAction(String(device.name ?? ''), null, null).setSensitive(false);
+        const command = (action, id = '') => () => this._nearbyCommand('NearbyCommand', [action, id]);
+        if (status.phase) {
+            const speed = typeof status.speed_bps === 'number' && status.speed_bps > 0
+                ? ` · ${GLib.format_size(status.speed_bps)}/s` : '';
+            const label = status.phase === 'waiting_for_phone' && status.progress !== null
+                ? `Sending · ${status.progress}%${speed}`
+                : status.phase === 'receiving' && status.progress !== null
+                    ? `Receiving · ${status.progress}%${speed}`
+                    : status.phase === 'waiting_for_sender'
+                        ? 'Waiting for sender phone…'
+                        : status.phase === 'awaiting_confirmation'
+                            ? 'Confirm incoming transfer…'
+                            : status.phase === 'cancelling'
+                                ? 'Cancelling and restoring network…'
+                                : status.phase;
+            note(label);
+            if (status.phase !== 'cancelling')
+                this._nearby.menu.addAction('Cancel', command('cancel'));
+        } else if (status.visible) {
+            this._nearby.menu.addAction('Hide this device', command('hide'));
+        } else if (status.receive_allowed) {
+            this._nearby.menu.addAction('Show this device', () => this._confirmNearbyReceiveEnable());
+        } else {
+            note('Enable single-NIC Wi-Fi switching in Nearby settings to receive files');
+        }
         for (const request of requests) {
-            const item = new PopupMenu.PopupSubMenuMenuItem(`Incoming request · ${String(request.device ?? '')}`);
+            const detail = [
+                request.count ? `${request.count} file(s)` : '',
+                typeof request.bytes === 'number' ? GLib.format_size(request.bytes) : '',
+                request.name ? String(request.name).slice(0, 48) : '',
+            ].filter(Boolean).join(' · ');
+            const item = new PopupMenu.PopupSubMenuMenuItem(
+                `Incoming · ${String(request.device ?? '')} (${detail})`);
             item.menu.addAction('Accept', command('accept', request.id));
             item.menu.addAction('Reject', command('reject', request.id));
             this._nearby.menu.addMenuItem(item);
         }
         for (const transfer of (Array.isArray(status.transfers) ? status.transfers.slice(0, 16) : [])) {
-            const item = new PopupMenu.PopupSubMenuMenuItem(`${String(transfer.device ?? '')} · ${transfer.progress}%`);
+            const speed = typeof transfer.speed_bps === 'number' && transfer.speed_bps > 0
+                ? ` · ${GLib.format_size(transfer.speed_bps)}/s` : '';
+            const item = new PopupMenu.PopupSubMenuMenuItem(
+                `${String(transfer.device ?? '')} · ${transfer.progress}%${speed}`);
             if (transfer.cancellable)
-                item.menu.addAction('Cancel transfer', command('cancel', transfer.id));
+                item.menu.addAction('Cancel transfer', command('cancel', ''));
             this._nearby.menu.addMenuItem(item);
         }
+        if (status.result)
+            note(status.result.message);
+        if (status.last_received && status.last_received.name) {
+            this._nearby.menu.addAction(
+                `Open ${String(status.last_received.name).slice(0, 48)}`, command('open_last'));
+        }
+        if (status.save_dir)
+            this._nearby.menu.addAction('Open downloads folder', command('open_dir'));
+        if (!status.phase) {
+            if (batch) {
+                note(`${batch.count} file(s) selected · ${GLib.format_size(batch.bytes)}`);
+                this._nearby.menu.addAction('Clear selection', command('clear'));
+            } else {
+                note('Select files using the Nautilus Nearby sharing script');
+            }
+            this._nearby.menu.addAction('Find nearby phones', command('scan'));
+            if (batch && !status.send_allowed)
+                note('Allow temporary Wi-Fi switching and native phone compatibility, or desktop keep-network, in Nearby settings');
+            for (const device of (Array.isArray(status.devices) ? status.devices.slice(0, 16) : [])) {
+                const selectable = Boolean(batch && status.send_allowed);
+                const item = this._nearby.menu.addAction(selectable ? `Send to ${device.name}` : device.name,
+                    selectable ? () => this._confirmNearbySend(batch, device, Boolean(status.keep_network)) : null);
+                item.setSensitive(selectable);
+            }
+        }
+    }
+
+    _confirmNearbyReceiveEnable() {
+        if (!this._alive || this._nearbyDialog || Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+            return;
+        const dialog = new ModalDialog.ModalDialog();
+        this._nearbyDialog = dialog;
+        this._nearbyDialogRequestId = null;
+        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
+            title: 'Make this computer visible?',
+            description: 'Wait up to 3 minutes for a nearby phone to send files. ' +
+                'On single-NIC Wi-Fi hardware, receiving will temporarily switch Wi-Fi to the phone’s Wi-Fi Direct group and restore your connection afterwards.',
+        }));
+        dialog.setButtons([
+            {label: 'Cancel', key: Clutter.KEY_Escape, action: () => dialog.close()},
+            {label: 'Show this device', action: () => {
+                dialog.close();
+                this._nearbyCommand('NearbyCommand', ['show', '']);
+            }},
+        ]);
+        dialog.connect('closed', () => { this._nearbyDialog = null; this._nearbyDialogRequestId = null; });
+        if (!dialog.open()) {
+            this._nearbyDialog = null;
+            dialog.destroy();
+        }
+    }
+
+    _confirmNearbyReceive(request) {
+        if (!this._alive || this._nearbyDialog || Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+            return false;
+        const dialog = new ModalDialog.ModalDialog();
+        this._nearbyDialog = dialog;
+        this._nearbyDialogRequestId = request.id;
+        const sizeText = typeof request.bytes === 'number' ? GLib.format_size(request.bytes) : 'unknown size';
+        const saveDir = request.save_dir ? `Save to: ${request.save_dir}` : '';
+        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
+            title: `Receive from ${String(request.device ?? 'Nearby phone').slice(0, 64)}`,
+            description: `${request.count ?? 1} file(s), ${sizeText}: ${String(request.name ?? '').slice(0, 120)}\n\n` +
+                `${saveDir}\nExisting files will never be overwritten (duplicates get " (1)").`,
+        }));
+        dialog.setButtons([
+            {label: 'Reject', key: Clutter.KEY_Escape, action: () => {
+                dialog.close();
+                this._nearbyCommand('NearbyCommand', ['reject', request.id]);
+            }},
+            {label: 'Accept', action: () => {
+                dialog.close();
+                this._nearbyCommand('NearbyCommand', ['accept', request.id]);
+            }},
+        ]);
+        dialog.connect('closed', () => { this._nearbyDialog = null; this._nearbyDialogRequestId = null; });
+        if (!dialog.open()) {
+            this._nearbyDialog = null;
+            this._nearbyDialogRequestId = null;
+            dialog.destroy();
+            return false;
+        }
+        return true;
     }
 
     async _nearbyCommand(method, values) {

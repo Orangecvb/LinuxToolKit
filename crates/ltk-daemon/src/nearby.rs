@@ -162,6 +162,11 @@ pub(crate) enum Command {
         #[arg(long)]
         on: bool,
     },
+    /// Sets the save directory for received nearby files (absolute non-symlink path).
+    DownloadDir {
+        /// Target download directory (supports `~/...`).
+        path: String,
+    },
     /// Configures how `nearby send --keep-network` authorizes the privileged helper
     /// (`prompt`: administrator password every time; `remember`: install a polkit rule once).
     KeepNetworkAuth {
@@ -1238,6 +1243,32 @@ pub(crate) async fn dispatch(
                 "{}",
                 serde_json::json!({"enabled": cfg.nearby.enabled, "visible": on})
             );
+            Ok(())
+        }
+        Command::DownloadDir { path } => {
+            if path.is_empty()
+                || path.contains('\0')
+                || path.split('/').any(|seg| seg == "..")
+                || !(path.starts_with('/') || path.starts_with("~/"))
+            {
+                return Err(
+                    "download-dir must be an absolute path (or ~/...) without '..' traversal"
+                        .into(),
+                );
+            }
+            let expanded = expand_home(&path);
+            let meta = std::fs::symlink_metadata(&expanded).map_err(|_| {
+                format!("download directory does not exist: {}", expanded.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "download directory must be a real directory (not a symlink): {}",
+                    expanded.display()
+                ));
+            }
+            cfg.nearby.download_dir = path.clone();
+            store.save(&cfg).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::json!({ "download_dir": path }));
             Ok(())
         }
         Command::KeepNetworkAuth { mode } => {

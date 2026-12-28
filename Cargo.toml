@@ -59,11 +59,10 @@ slint = { version = "1.19", default-features = false, features = [
     "compat-1-2",
     "std",
     "backend-winit-wayland",
-    "renderer-femtovg",
     "renderer-software",
     "accessibility",
 ] }
-ksni = "0.4"
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

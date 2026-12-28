@@ -6,8 +6,10 @@ use ltk_core::{
     NearbyConfig,
 };
 use ltk_nearby::{
-    enabled_vendor_set, scan_mta_peers, stage_files_for_send, DiscoveredPeer, HotspotBand,
-    StagedSendFile,
+    enabled_vendor_set, join_p2p_go_session, receive_from_p2p_sender_with_confirmation,
+    scan_mta_peers, stage_files_for_send, start_mta_advertiser_with_mode, AdvMode, DiscoveredPeer,
+    HotspotBand, JournalStore, NetworkSessionOptions, ReceiveOptions, StagedSendFile,
+    TlsPeerPolicy,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -17,11 +19,12 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{oneshot, Mutex, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
 use zbus::{fdo, object_server::SignalEmitter, Connection, Proxy};
+use zeroize::Zeroize;
 
 pub(crate) const SERVICE: &str = "org.linuxtoolkit.Desktop1";
 pub(crate) const PATH: &str = "/org/linuxtoolkit/Desktop";
@@ -29,6 +32,8 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_SELECTION_BYTES: usize = 64 * 1024;
 const MAX_PEERS: usize = 16;
 const PEER_TTL: Duration = Duration::from_secs(120);
+const RECEIVE_WAIT_SECS: u64 = 180;
+const OFFER_DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn failed(text: impl Into<String>) -> fdo::Error {
     fdo::Error::Failed(text.into())
@@ -71,11 +76,23 @@ struct Batch {
     files: Vec<StagedSendFile>,
 }
 
+struct IncomingOfferState {
+    id: String,
+    device: String,
+    file_count: u32,
+    total_bytes: u64,
+    primary_file: String,
+    decision_tx: Option<oneshot::Sender<bool>>,
+}
+
 struct Job {
     cancel: CancellationSource,
     cancelling: bool,
+    direction: &'static str,
+    device: String,
     phase: Arc<AtomicU8>,
     progress: Option<(Arc<AtomicU64>, u64)>,
+    started_at: Instant,
     handle: JoinHandle<()>,
 }
 
@@ -85,6 +102,8 @@ struct State {
     devices: Vec<DiscoveredPeer>,
     scan_at: Option<Instant>,
     job: Option<Job>,
+    incoming: Option<IncomingOfferState>,
+    last_received: Option<(PathBuf, PathBuf)>,
     result: Option<(&'static str, String)>,
     closed: bool,
 }
@@ -139,9 +158,20 @@ impl NearbyDesktop {
             "names": batch.files.iter().take(6).map(|file| file.name.as_str()).collect::<Vec<_>>(),
             "bytes": batch.files.iter().map(|file| file.size_bytes).sum::<u64>(),
         }));
+        let visible = state
+            .job
+            .as_ref()
+            .is_some_and(|job| job.direction == "in" && !job.cancelling);
         let phase = state.job.as_ref().map(|job| {
             if job.cancelling {
                 "cancelling"
+            } else if job.direction == "in" {
+                match job.phase.load(Ordering::Relaxed) {
+                    0 => "waiting_for_sender",
+                    1 => "connecting",
+                    2 => "awaiting_confirmation",
+                    _ => "receiving",
+                }
             } else {
                 match job.phase.load(Ordering::Relaxed) {
                     0 => "scanning",
@@ -159,21 +189,77 @@ impl NearbyDesktop {
                 let written = written.load(Ordering::Relaxed);
                 (written > 0).then(|| (written.saturating_mul(100) / (*total).max(1)).min(99))
             });
+        let speed_bps = state
+            .job
+            .as_ref()
+            .and_then(|job| {
+                job.progress.as_ref().map(|(w, _)| {
+                    (
+                        w.load(Ordering::Relaxed),
+                        job.started_at.elapsed().as_secs_f64(),
+                    )
+                })
+            })
+            .and_then(|(bytes, secs)| {
+                (bytes > 0 && secs >= 0.25).then_some((bytes as f64 / secs) as u64)
+            });
+        let requests = state
+            .incoming
+            .as_ref()
+            .map(|req| {
+                vec![json!({
+                    "id": req.id,
+                    "device": req.device,
+                    "count": req.file_count,
+                    "bytes": req.total_bytes,
+                    "name": req.primary_file,
+                    "save_dir": cfg.download_dir,
+                })]
+            })
+            .unwrap_or_default();
+        let transfers = state
+            .job
+            .as_ref()
+            .filter(|job| {
+                !job.device.is_empty()
+                    && (job.direction != "in" || job.phase.load(Ordering::Relaxed) >= 3)
+            })
+            .map(|job| {
+                vec![json!({
+                    "id": "active",
+                    "direction": job.direction,
+                    "device": job.device,
+                    "progress": progress.unwrap_or(0),
+                    "speed_bps": speed_bps,
+                    "cancellable": !job.cancelling,
+                })]
+            })
+            .unwrap_or_default();
+        let last_received = state.last_received.as_ref().map(|(file, dir)| {
+            json!({
+                "name": file.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+                "dir": dir.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+            })
+        });
         let result = state
             .result
             .as_ref()
             .map(|(kind, message)| json!({"kind": kind, "message":message}));
         Ok(json!({
-            "outbound": true,
+            "outbound": false,
             "available": cfg.enabled,
             "notifications": cfg.notifications_enabled,
             "progress": progress,
+            "speed_bps": speed_bps,
             "send_allowed": desktop_send_allowed(&cfg),
             "keep_network": cfg.desktop_keep_network,
-            "visible": false,
+            "receive_allowed": cfg.allow_single_nic_disconnect,
+            "save_dir": cfg.download_dir,
+            "visible": cfg.enabled && visible,
             "devices": if cfg.enabled { devices } else { Vec::new() },
-            "requests": [],
-            "transfers": [],
+            "requests": if cfg.enabled { requests } else { Vec::new() },
+            "transfers": if cfg.enabled { transfers } else { Vec::new() },
+            "last_received": if cfg.enabled { last_received } else { None },
             "batch": if cfg.enabled { batch } else { None },
             "phase": phase,
             "result": result,
@@ -272,8 +358,11 @@ impl NearbyDesktop {
         state.job = Some(Job {
             cancel,
             cancelling: false,
+            direction: "scan",
+            device: String::new(),
             phase: Arc::new(AtomicU8::new(0)),
             progress: None,
+            started_at: Instant::now(),
             handle,
         });
         Ok(())
@@ -423,18 +512,308 @@ impl NearbyDesktop {
             controller.publish(&signal).await;
         });
         state.result = None;
+        let peer_name: String = peer
+            .display_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
         state.job = Some(Job {
             cancel,
             cancelling: false,
+            direction: "out",
+            device: peer_name,
             phase,
             progress: Some((progress, total)),
+            started_at: Instant::now(),
             handle,
         });
         Ok(())
     }
 
+    pub(crate) async fn show(self: &Arc<Self>, signal: SignalEmitter<'static>) -> fdo::Result<()> {
+        let cfg = config(&self.paths.config_file())?;
+        require_enabled(&cfg)?;
+        if !cfg.allow_single_nic_disconnect {
+            return Err(fdo::Error::AccessDenied(
+                "enable single-NIC Wi-Fi switching in Nearby settings before receiving files"
+                    .into(),
+            ));
+        }
+        let mut state = self.state.lock().await;
+        state.ready()?;
+        let (cancel, mut token) = CancellationSource::new();
+        let phase = Arc::new(AtomicU8::new(0));
+        let task_phase = phase.clone();
+        let controller = self.clone();
+        let dest = expand_home_path(&cfg.download_dir);
+        let handle = tokio::spawn(async move {
+            let result: Result<(PathBuf, PathBuf, usize), String> = async {
+                let dest_meta = std::fs::symlink_metadata(&dest)
+                    .map_err(|_| "download directory is unavailable".to_string())?;
+                if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+                    return Err("download directory must be a real directory".into());
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let (mut adv, _sender_id) = start_mta_advertiser_with_mode(
+                    &cfg.device_name,
+                    RECEIVE_WAIT_SECS as u16,
+                    AdvMode::GattOnly,
+                    tx,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let hs = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err("Receive cancelled.".to_string()),
+                    hs = rx.recv() => hs.ok_or_else(|| "Phone handshake channel closed.".to_string()),
+                    _ = tokio::time::sleep(Duration::from_secs(RECEIVE_WAIT_SECS)) => {
+                        Err("No phone connected before visibility timeout.".to_string())
+                    }
+                };
+                let hs = match hs {
+                    Ok(hs) => hs,
+                    Err(err) => {
+                        adv.stop().await;
+                        return Err(err);
+                    }
+                };
+                let stop_adv = tokio::spawn(async move { adv.stop().await });
+                let mut ssid = zeroize::Zeroizing::new(hs.ssid.clone());
+                let mut psk = zeroize::Zeroizing::new(hs.psk.clone());
+                let port = hs.port;
+                let sender_label: String = hs
+                    .name
+                    .as_deref()
+                    .unwrap_or("Nearby phone")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                let rx_result: Result<(PathBuf, PathBuf, usize), String> = async {
+                    if hs.key.is_some() {
+                        return Err("Incoming handshake was not decrypted by GATT layer.".into());
+                    }
+                    drop(hs);
+                    task_phase.store(1, Ordering::Relaxed);
+                    controller.publish(&signal).await;
+                    let session_id = ltk_core::random_hex_id().map_err(|e| e.to_string())?;
+                    let journal = JournalStore::new(&controller.paths.state_dir);
+                    let joined = join_p2p_go_session(
+                        NetworkSessionOptions {
+                            journal_store: journal,
+                            session_id: &session_id,
+                            config_allows_disconnect: cfg.allow_single_nic_disconnect,
+                            session_user_consent: cfg.allow_single_nic_disconnect,
+                            activation_timeout: Duration::from_secs(25),
+                            cancel: &token,
+                        },
+                        &ssid,
+                        &psk,
+                    )
+                    .await;
+                    ssid.zeroize();
+                    psk.zeroize();
+                    let mut session = joined.map_err(|e| e.to_string())?;
+                    let opts = ReceiveOptions {
+                        peer_ip: session.peer_go_ip,
+                        port,
+                        dest_dir: dest.clone(),
+                        max_total_bytes: cfg.max_total_bytes,
+                        tls_policy: TlsPeerPolicy::SessionIsolatedSelfSigned {
+                            approved_for_session: true,
+                        },
+                    };
+                    let offer_controller = controller.clone();
+                    let offer_signal = signal.clone();
+                    let offer_phase = task_phase.clone();
+                    let sender_fallback = sender_label.clone();
+                    let outcome = receive_from_p2p_sender_with_confirmation(
+                        &opts,
+                        &token,
+                        |offer| {
+                            let offer_sender = offer.sender_name.clone();
+                            let offer_name = offer.file_name.clone();
+                            let offer_count = offer.file_count;
+                            let offer_bytes = offer.total_bytes;
+                            let offer_controller = offer_controller.clone();
+                            let offer_signal = offer_signal.clone();
+                            let offer_phase = offer_phase.clone();
+                            let sender_fallback = sender_fallback.clone();
+                            async move {
+                                let (decision_tx, decision_rx) = oneshot::channel();
+                                let req_id = ltk_core::random_hex_id()
+                                    .unwrap_or_else(|_| "offer".to_string());
+                                let device_name: String = if offer_sender.trim().is_empty() {
+                                    sender_fallback
+                                } else {
+                                    offer_sender
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(64)
+                                        .collect()
+                                };
+                                let primary_file: String = offer_name
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(120)
+                                    .collect();
+                                {
+                                    let mut state = offer_controller.state.lock().await;
+                                    if state.closed {
+                                        return false;
+                                    }
+                                    state.incoming = Some(IncomingOfferState {
+                                        id: req_id,
+                                        device: device_name,
+                                        file_count: offer_count,
+                                        total_bytes: offer_bytes,
+                                        primary_file,
+                                        decision_tx: Some(decision_tx),
+                                    });
+                                }
+                                offer_phase.store(2, Ordering::Relaxed);
+                                offer_controller.publish(&offer_signal).await;
+                                let accepted = matches!(
+                                    tokio::time::timeout(OFFER_DECISION_TIMEOUT, decision_rx).await,
+                                    Ok(Ok(true))
+                                );
+                                {
+                                    let mut state = offer_controller.state.lock().await;
+                                    state.incoming = None;
+                                }
+                                if accepted {
+                                    offer_phase.store(3, Ordering::Relaxed);
+                                }
+                                offer_controller.publish(&offer_signal).await;
+                                accepted
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                    let teardown = session.teardown().await.map_err(|e| e.to_string());
+                    match (outcome, teardown) {
+                        (Ok(done), Ok(())) => {
+                            let first = done
+                                .files
+                                .first()
+                                .map(|f| f.final_path.clone())
+                                .unwrap_or_else(|| dest.clone());
+                            Ok((first, dest, done.files.len()))
+                        }
+                        (Err(err), Ok(())) => Err(err),
+                        (Ok(_), Err(te)) => Err(format!("Received files, but network restore failed: {te}")),
+                        (Err(err), Err(te)) => Err(format!("{err}; network restore failed: {te}")),
+                    }
+                }
+                .await;
+                let _ = stop_adv.await;
+                rx_result
+            }
+            .await;
+
+            let mut state = controller.state.lock().await;
+            state.incoming = None;
+            state.job = None;
+            match result {
+                Ok((file, dir, count)) => {
+                    state.last_received = Some((file, dir));
+                    state.result = Some(("received", format!("Received {count} file(s).")));
+                }
+                Err(msg) => {
+                    let kind = if token.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    state.result = Some((kind, msg));
+                }
+            }
+            drop(state);
+            controller.publish(&signal).await;
+        });
+        state.result = None;
+        state.job = Some(Job {
+            cancel,
+            cancelling: false,
+            direction: "in",
+            device: "Waiting for sender".into(),
+            phase,
+            progress: None,
+            started_at: Instant::now(),
+            handle,
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn hide(&self) -> fdo::Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(mut req) = state.incoming.take() {
+            if let Some(tx) = req.decision_tx.take() {
+                let _ = tx.send(false);
+            }
+        }
+        let Some(job) = state.job.as_mut().filter(|j| j.direction == "in") else {
+            return Ok(());
+        };
+        job.cancelling = true;
+        job.cancel.cancel();
+        Ok(())
+    }
+
+    pub(crate) async fn decide_incoming(&self, request_id: &str, accept: bool) -> fdo::Result<()> {
+        let mut state = self.state.lock().await;
+        let req = state
+            .incoming
+            .as_mut()
+            .filter(|r| r.id == request_id)
+            .ok_or_else(|| failed("incoming transfer request has expired"))?;
+        let tx = req
+            .decision_tx
+            .take()
+            .ok_or_else(|| failed("incoming transfer request was already answered"))?;
+        let _ = tx.send(accept);
+        state.incoming = None;
+        Ok(())
+    }
+
+    pub(crate) async fn open_received(&self, open_dir: bool) -> fdo::Result<()> {
+        let cfg = config(&self.paths.config_file())?;
+        let base_dir = expand_home_path(&cfg.download_dir);
+        let state = self.state.lock().await;
+        let target = match (open_dir, state.last_received.as_ref()) {
+            (true, Some((_, dir))) => dir.clone(),
+            (true, None) => base_dir.clone(),
+            (false, Some((file, _))) => file.clone(),
+            (false, None) => return Err(failed("no received file to open")),
+        };
+        drop(state);
+        validate_open_target(&base_dir, &target)?;
+        if Path::new("/usr/bin/xdg-open").is_file() {
+            let mut child = tokio::process::Command::new("/usr/bin/xdg-open")
+                .arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| failed(format!("cannot open target: {e}")))?;
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(())
+        } else {
+            Err(failed("xdg-open is not available"))
+        }
+    }
+
     pub(crate) async fn cancel(&self) -> fdo::Result<()> {
         let mut state = self.state.lock().await;
+        if let Some(mut req) = state.incoming.take() {
+            if let Some(tx) = req.decision_tx.take() {
+                let _ = tx.send(false);
+            }
+        }
         let job = state
             .job
             .as_mut()
@@ -455,6 +834,11 @@ impl NearbyDesktop {
     pub(crate) async fn shutdown(&self) {
         let mut state = self.state.lock().await;
         state.closed = true;
+        if let Some(mut req) = state.incoming.take() {
+            if let Some(tx) = req.decision_tx.take() {
+                let _ = tx.send(false);
+            }
+        }
         let job = state.job.take();
         drop(state);
         if let Some(job) = job {
@@ -462,6 +846,36 @@ impl NearbyDesktop {
             let _ = job.handle.await;
         }
     }
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn validate_open_target(base_dir: &Path, target: &Path) -> fdo::Result<()> {
+    let base_meta = std::fs::symlink_metadata(base_dir)
+        .map_err(|_| failed("download directory is unavailable"))?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(failed("download directory must not be a symlink"));
+    }
+    let target_meta =
+        std::fs::symlink_metadata(target).map_err(|_| failed("received file no longer exists"))?;
+    if target_meta.file_type().is_symlink() {
+        return Err(failed("refusing to open symlink target"));
+    }
+    let base_real =
+        std::fs::canonicalize(base_dir).map_err(|_| failed("cannot resolve download directory"))?;
+    let target_real =
+        std::fs::canonicalize(target).map_err(|_| failed("cannot resolve target path"))?;
+    if !target_real.starts_with(&base_real) {
+        return Err(failed("target path is outside the download directory"));
+    }
+    Ok(())
 }
 
 fn classify_scan_error(err: &ltk_nearby::NearbyError) -> &'static str {
@@ -748,5 +1162,49 @@ mod tests {
             ),
             ("failed", "Administrator authorization was cancelled.")
         );
+    }
+
+    #[tokio::test]
+    async fn incoming_request_accept_reject_and_open_target_safety() {
+        let root = std::env::temp_dir().join(format!(
+            "ltk-desktop-nearby-test-{}-{}",
+            std::process::id(),
+            ltk_core::random_hex_id().unwrap_or_else(|_| "0".into())
+        ));
+        let dl = root.join("downloads");
+        assert!(std::fs::create_dir_all(&dl).is_ok());
+        let file = dl.join("sample.txt");
+        assert!(std::fs::write(&file, b"ok").is_ok());
+        let outside = root.join("secret.txt");
+        assert!(std::fs::write(&outside, b"no").is_ok());
+        let link = dl.join("link.txt");
+        assert!(std::os::unix::fs::symlink(&outside, &link).is_ok());
+
+        assert!(validate_open_target(&dl, &file).is_ok());
+        assert!(validate_open_target(&dl, &dl).is_ok());
+        assert!(validate_open_target(&dl, &outside).is_err());
+        assert!(validate_open_target(&dl, &link).is_err());
+
+        let paths = AppPaths::from_root(&root);
+        let controller = NearbyDesktop::new(paths);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = controller.state.lock().await;
+            state.incoming = Some(IncomingOfferState {
+                id: "req-1".into(),
+                device: "vivo X100s".into(),
+                file_count: 2,
+                total_bytes: 1234,
+                primary_file: "photo.jpg".into(),
+                decision_tx: Some(tx),
+            });
+        }
+        assert!(controller.decide_incoming("wrong", true).await.is_err());
+        assert!(controller.decide_incoming("req-1", true).await.is_ok());
+        assert_eq!(rx.await.ok(), Some(true));
+        // Second decision for the same request must fail closed.
+        assert!(controller.decide_incoming("req-1", false).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

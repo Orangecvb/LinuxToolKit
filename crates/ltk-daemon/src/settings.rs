@@ -201,6 +201,24 @@ pub(crate) enum FontsCommand {
     },
     /// Prints managed GTK CSS and Fontconfig width status plus recorded config values.
     AdvancedStatus,
+    /// Lists external Fontconfig width rules, effective value, and takeover backups.
+    Conflicts,
+    /// Transactionally migrates a simple external Fontconfig width rule (requires `--confirm`).
+    TakeoverExternal {
+        /// Single filename inside `conf.d/` (e.g. `99-yahei-width.conf`).
+        file: String,
+        /// Explicit user confirmation flag.
+        #[arg(long)]
+        confirm: bool,
+        /// Optional expected SHA-256 hex digest of the external file.
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Restores a previously taken-over external Fontconfig width rule from backup.
+    RestoreExternal {
+        /// Original filename inside `conf.d/` (e.g. `99-yahei-width.conf`).
+        file: String,
+    },
     /// Removes both managed advanced font configurations without touching user content.
     ResetAdvanced,
 }
@@ -835,6 +853,120 @@ fn dispatch_fonts(
                     "config_width_families": cfg.width_families,
                     "config_letter_spacing_tenths_px": cfg.letter_spacing_tenths_px,
                     "managed": status,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        FontsCommand::Conflicts => {
+            let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
+            let profile = FontProfile::new(&paths, &cfg_path);
+            let status = profile.advanced_status().map_err(|e| e.to_string())?;
+            let config_home = if paths.portable {
+                paths.data_dir.join("font-xdg-config")
+            } else {
+                ltk_fonts::xdg_config_home().map_err(|e| e.to_string())?
+            };
+            let rules = ltk_fonts::inspect_external_matrix_rules(&config_home);
+            let effective = ltk_fonts::effective_width_percent(&status.fontconfig, &rules);
+            let takeovers = ltk_fonts::list_takeovers(&config_home).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "managed": status.fontconfig,
+                    "effective_width_percent": effective,
+                    "external_rules": rules,
+                    "takeovers": takeovers,
+                    "note": "External rules are never modified automatically. Only simple single-purpose matrix rules can be migrated with --confirm.",
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        FontsCommand::TakeoverExternal {
+            file,
+            confirm,
+            sha256,
+        } => {
+            if !confirm {
+                return Err(
+                    "taking over an external Fontconfig rule requires explicit --confirm".into(),
+                );
+            }
+            let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
+            let profile = FontProfile::new(&paths, &cfg_path);
+            let cfg = profile.settings().map_err(|e| e.to_string())?;
+            if !cfg.enabled {
+                return Err(ltk_fonts::FontError::Disabled.to_string());
+            }
+            let config_home = if paths.portable {
+                paths.data_dir.join("font-xdg-config")
+            } else {
+                ltk_fonts::xdg_config_home().map_err(|e| e.to_string())?
+            };
+            let result =
+                ltk_fonts::takeover_external_width_rule(&config_home, &file, sha256.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let store = ConfigStore::new(&cfg_path);
+            let mut full = store.load().map_err(|e| e.to_string())?.config;
+            full.fonts.width_percent = result.status.width_percent;
+            full.fonts.width_scope = result.status.scope;
+            full.fonts.width_families = result.status.families.clone();
+            if let Err(err) = store.save(&full) {
+                let _ = ltk_fonts::restore_external_width_rule(&config_home, &file);
+                return Err(format!(
+                    "failed to save config after takeover (original file restored): {err}"
+                ));
+            }
+            let cache_error = if !paths.portable {
+                ltk_fonts::refresh_fontconfig_cache()
+                    .err()
+                    .map(|e| e.to_string())
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "taken_over": true,
+                    "manifest": result.manifest,
+                    "fontconfig": result.status,
+                    "cache_error": cache_error,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        FontsCommand::RestoreExternal { file } => {
+            let (paths, cfg_path) = resolve_paths(override_config, global_portable)?;
+            let config_home = if paths.portable {
+                paths.data_dir.join("font-xdg-config")
+            } else {
+                ltk_fonts::xdg_config_home().map_err(|e| e.to_string())?
+            };
+            let restored = ltk_fonts::restore_external_width_rule(&config_home, &file)
+                .map_err(|e| e.to_string())?;
+            let store = ConfigStore::new(&cfg_path);
+            let mut full = store.load().map_err(|e| e.to_string())?.config;
+            full.fonts.width_percent = restored.status.width_percent;
+            full.fonts.width_scope = restored.status.scope;
+            full.fonts.width_families = restored.status.families.clone();
+            store.save(&full).map_err(|e| e.to_string())?;
+            let cache_error = if !paths.portable {
+                ltk_fonts::refresh_fontconfig_cache()
+                    .err()
+                    .map(|e| e.to_string())
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "restored": true,
+                    "file": restored.restored_file,
+                    "sha256": restored.sha256,
+                    "fontconfig": restored.status,
+                    "cache_error": cache_error,
                 }))
                 .map_err(|e| e.to_string())?
             );
