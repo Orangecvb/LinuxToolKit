@@ -50,7 +50,16 @@ bash scripts/try-hub-local.sh "$(realpath target/debug)"
 
 两个程序须在同一目录；也可直接传入现有产物目录的绝对路径。脚本不编译、不安装、不接管系统服务。默认使用全新临时配置；退出后清理本次数据和进程。要保留本次试用数据可加 `--keep`。没有授权目录时，搜索不会扫描主目录。
 
-剪贴板历史支持文字和 PNG 预览。“再次复制”还需要桌面提供可写的系统剪贴板：X11 后端的图片写回需要 `xclip`，纯 GNOME Wayland 缺少受支持协议时不能直接写回。安装 `xclip` **不等于**原生 Wayland 获得该能力。试用不会自动装工具或开始监听日常剪贴板；详见[剪贴板后端说明](docs/clipboard-architecture.md#能力与后端策略)。
+如果只替换了经过验证且与同一版本 Hub 兼容的临时守护程序工件，可显式指定真实的绝对路径以及来自可信交付记录的预期 SHA-256（不要临时用待运行文件自身的哈希代替预期值）：
+
+```bash
+bash scripts/try-hub-local.sh "$(realpath target/debug)" \
+    --daemon /absolute/path/to/ltk-daemon --daemon-sha256 "$VERIFIED_DAEMON_SHA256"
+```
+
+脚本拒绝符号链接、非规范路径或摘要不匹配的守护程序，不会覆盖现有构建物。该参数仅替换本次启动的便携守护进程及其启动探针；Hub 通过原目录调用的同版本命令行程序仍保持原样。放在 `/dev/shm` 等 tmpfs 中的临时工件通常在重启后消失，试用不等于生产安装。
+
+剪贴板历史支持文字和 PNG 预览。“再次复制”还需要桌面提供可写的系统剪贴板：X11 后端的图片写回需要 `xclip`，纯 GNOME Wayland 缺少受支持协议时不能直接写回。安装 `xclip` **不等于**原生 Wayland 获得该能力，不能强行改会话环境变量为 X11 绕过协议限制。只有确认为 X11 会话、用户另行确认安装时，Ubuntu 上才可按需执行 `sudo apt install xclip`；试用脚本不执行该命令。试用不会自动装工具或开始监听日常剪贴板；详见[剪贴板后端说明](docs/clipboard-architecture.md#能力与后端策略)。
 
 ## 常用命令
 
