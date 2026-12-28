@@ -23,6 +23,7 @@ sh hub-headless.sh /absolute/path/to/ltk-hub tree
 sh hub-headless.sh /absolute/path/to/ltk-hub assert
 sh hub-headless.sh /absolute/path/to/ltk-hub functions
 sh hub-headless.sh /absolute/path/to/ltk-hub clipboard /absolute/path/to/ltk-clipboard /absolute/path/to/ltk-daemon
+sh hub-headless.sh /absolute/path/to/ltk-hub todo /absolute/path/to/ltk-daemon
 ```
 
 All executable paths should correspond to the same source revision. The
@@ -39,6 +40,13 @@ and output together when using it as release evidence.
   It then toggles favorites and private mode, and moves the entry to the
   recycle bin, verifying each change through the CLI. A missing entry or a
   failure setting up the private daemon fails the case.
+
+- `todo` creates a disposable ordinary and recurring item through the
+  real daemon CLI, then uses the actual Hub to view, complete, enter a title,
+  add, and complete a second ordinary item. CLI readback verifies state,
+  the recurring item remains open, direct deletion is absent, and invalid
+  input is rejected without changes. No reminder, systemd or workflow
+  execution is requested.
 
 The temporary mounts hold all test data. The fixture binds test scripts and
 binaries read-only, gives the test private session and system D-Bus sockets,

@@ -83,7 +83,7 @@ def find(name, button=False, prefix=False, contains=False):
             matched = value.startswith(name) if prefix else (name in value if contains else name == value)
             if not matched or not obj.get_state_set().contains(Atspi.StateType.SHOWING):
                 continue
-            if button and (obj.get_role() != Atspi.Role.PUSH_BUTTON or obj.get_n_actions() < 1):
+            if button and (obj.get_role() != Atspi.Role.PUSH_BUTTON or obj.get_n_actions() < 1 or not obj.get_state_set().contains(Atspi.StateType.ENABLED)):
                 continue
             return obj
         except GLib.Error:
@@ -107,6 +107,73 @@ def click(button):
 
 home = "工具箱概览"
 until(lambda: find(home), home)
+if mode == "todo":
+    switch("自动化与待办", "添加待办", home)
+    click("刷新")
+    try:
+        until(lambda: find("fixture-seeded-todo-381", contains=True), "CLI seeded todo appears in Hub")
+    except RuntimeError:
+        print("TODO REFRESH NOT VERIFIED", flush=True)
+        dump(app())
+        raise
+    print("TODO UI REFRESH PASS: CLI seeded row appeared", flush=True)
+
+    def list_todos():
+        return json.loads(subprocess.check_output([
+            "/fixture/ltk-daemon", "--portable", str(Path.home() / "portable"), "todo", "list"
+        ], timeout=5))
+
+    def row_status(title, status):
+        return any(item["title"] == title and item["status"] == status for item in list_todos())
+
+    click("标记完成")
+    until(lambda: True if row_status("fixture-seeded-todo-381", "done") else None, "CLI confirms seeded completion")
+    until(lambda: find("已完成", contains=True), "seeded completed visible")
+    print("TODO UI COMPLETE PASS: seeded row completed via actual control, CLI readback", flush=True)
+    def title_entry():
+        for _, obj in nodes(app()):
+            try:
+                if obj.get_role() == Atspi.Role.ENTRY and obj.get_state_set().contains(Atspi.StateType.SHOWING):
+                    return obj
+            except GLib.Error:
+                continue
+        return None
+
+    entry = until(title_entry, "visible new todo title input")
+    if not entry.set_text_contents("fixture-hub-new-todo-382"):
+        raise RuntimeError("AT-SPI could not enter a synthetic title")
+    click("添加待办")
+    until(lambda: find("fixture-hub-new-todo-382", contains=True), "new title visible in real Hub")
+    if not row_status("fixture-hub-new-todo-382", "open"):
+        raise RuntimeError("new synthetic todo absent from CLI readback")
+    click("标记完成")
+    until(lambda: True if row_status("fixture-hub-new-todo-382", "done") else None, "CLI confirms new completion")
+    print("TODO UI ADD AND COMPLETE PASS: typed real entry, added, completed, CLI readback", flush=True)
+
+    until(lambda: find("周期待办、删除及其他操作请通过专用命令管理", contains=True),
+          "visible narrow-specialized deletion guidance")
+    until(lambda: True if not find("标记完成", True) else None, "completion controls gone after completing ordinary items")
+    if find("删除", True):
+        raise RuntimeError("unexpected direct irreversible delete in Hub")
+    if not row_status("fixture-recurring-todo-383", "open"):
+        raise RuntimeError("recurring item modified by ordinary completion")
+    if len(list_todos()) != 3:
+        raise RuntimeError("unexpected todo creation or deletion")
+    print("TODO UI NONDESTRUCTIVE GUARD PASS: no direct deletion, guidance visible, all three records retained; recurring item untouched", flush=True)
+    baseline = list_todos()
+    for invalid in (" " * 256 + "x", "   "):
+        click("刷新")
+        until(lambda: find("共 3 条待办。", prefix=True), "refreshed valid baseline before invalid mutation")
+        entry = until(title_entry, "visible new todo title input")
+        if not entry.set_text_contents(invalid):
+            raise RuntimeError("AT-SPI could not enter invalid synthetic title")
+        click("添加待办")
+        until(lambda: find("待办标题不能为空或超过 256 字节。"), "explicit input validation feedback")
+        if list_todos() != baseline:
+            raise RuntimeError("invalid title changed persisted todos")
+    print("TODO UI VALIDATION PASS: rejects blank and oversized raw padded title without persistence", flush=True)
+    sys.exit(0)
+
 if mode == "functions":
     switch("设置与诊断", "立即备份", home)
     click("保存设置")

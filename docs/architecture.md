@@ -141,6 +141,8 @@ Rust CLI 通过会话 D-Bus 查询 `org.gnome.Shell` 的当前拥有者，再向
 
 ## 自动化与任务管理
 
+Hub 的「自动化与待办」页显示当前配置的本地待办和工作流数量；支持新增待办及显式标记未完成的非周期待办（`ltk-daemon todo complete-once`），不运行工作流。周期任务与删除仍使用专用命令。待办 CLI 和工作流写回使用同一事务锁，锁冲突时拒绝操作；旧版本程序与并发备份恢复不参与此锁。独立配置使用 `--portable`，不支持仅用 `--config` 切换待办数据。
+
 `ltk-automation`（Cargo 特性 `lua` 默认启用，可单独关闭）提供纯 Rust、零 `unsafe`、无新增外部依赖的本地工作流引擎与待办系统，经 `ltk-daemon` 子命令暴露：
 
 ```bash

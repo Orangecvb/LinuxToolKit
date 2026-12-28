@@ -22,18 +22,20 @@ mod desktop_controls;
 mod fonts;
 #[path = "hub/search.rs"]
 mod search;
+#[path = "hub/todo.rs"]
+mod todo;
 
 mod bindings {
     #![allow(missing_docs)]
     slint::slint! {
         #[edition = "1.19"]
-        import { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData } from "hub.slint";
-        export { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData }
+        import { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData } from "hub.slint";
+        export { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData, TodoRowData }
     }
 }
 use bindings::{
     ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData,
-    ShortcutRowData,
+    ShortcutRowData, TodoRowData,
 };
 
 #[derive(Clone)]
@@ -433,6 +435,25 @@ fn run() -> Result<(), String> {
     fonts::wire(&window, (*paths_rc).clone(), config_path);
     search::wire(&window, paths_rc.socket_path());
     clipboard::wire(&window, paths_rc.socket_path());
+    todo::wire(&window, &commands);
+    {
+        let weak = window.as_weak();
+        window.on_tab_changed(move |tab| {
+            if let Some(win) = weak.upgrade() {
+                if tab == 3 {
+                    win.invoke_clip_refresh();
+                } else {
+                    clipboard::leave(&win);
+                }
+                if tab == 7 {
+                    win.invoke_auto_refresh();
+                }
+            }
+        });
+    }
+    if window.get_active_tab() == 7 {
+        window.invoke_auto_refresh();
+    }
 
     // Search & category filter callbacks
     {

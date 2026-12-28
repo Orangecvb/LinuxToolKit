@@ -4,6 +4,7 @@ if [ "$1" = boot ]; then
     umask 077
     test "$(id -u)" != 0
     sha256sum /fixture/ltk-hub
+    if [ "$2" = todo ]; then sha256sum /fixture/ltk-daemon; fi
     if [ "$2" = clipboard ]; then sha256sum /fixture/ltk-clipboard /fixture/ltk-daemon; fi
     # Keep all user and system buses inside this filesystem namespace.
     test -z "$(find /home -mindepth 1 -maxdepth 1 -print -quit)"
@@ -57,6 +58,12 @@ if [ "$2" = clipboard ]; then
     /fixture/ltk-clipboard --daemon-socket "$socket" record-text "fixture-hub-history-127"
     /fixture/ltk-clipboard --daemon-socket "$socket" list fixture-hub-history-127 >/tmp/fixture-clipboard.json
     grep -F fixture-hub-history-127 /tmp/fixture-clipboard.json
+fi
+if [ "$2" = todo ]; then
+    /fixture/ltk-daemon --portable "$HOME/portable" todo add "fixture-seeded-todo-381"
+    /fixture/ltk-daemon --portable "$HOME/portable" todo add "fixture-recurring-todo-383" --due 2030-01-01T00:00:00+00:00 --repeat daily:1
+    /fixture/ltk-daemon --portable "$HOME/portable" todo list >/tmp/fixture-todos.json
+    grep -F fixture-seeded-todo-381 /tmp/fixture-todos.json
 fi
 /fixture/ltk-hub --portable "$HOME/portable" --tab 0 >/tmp/hub.log 2>&1 &
 hub_pid=$!

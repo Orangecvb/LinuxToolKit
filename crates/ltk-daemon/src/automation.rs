@@ -7,7 +7,7 @@ use ltk_automation::{
     ConflictPolicy, JournalStore, PermissionGrant, Priority, RecurrenceRule, SandboxLimits,
     TodoItem, TodoQuery, TodoStatus, TodoStore, WorkflowDefinition, WorkflowStore,
 };
-use ltk_core::{AppPaths, CancellationSource};
+use ltk_core::{AppPaths, CancellationSource, SingleInstanceLock};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -156,6 +156,11 @@ pub(crate) enum TodoCommand {
         /// Todo ID.
         id: String,
     },
+    /// Marks only an active non-recurring todo complete; refuses stale or recurring tasks.
+    CompleteOnce {
+        /// Todo ID.
+        id: String,
+    },
     /// Deletes a todo by ID.
     Delete {
         /// Todo ID.
@@ -301,9 +306,16 @@ pub(crate) async fn dispatch_automation(
             let journal = run_workflow(&wf, &init, &grant, &cancel)
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut existing_todos = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
-            persist_created_todos(&p.todos_file, &mut existing_todos, &journal.created_todos)?;
+            // Preserve the completed workflow journal even if todo writeback is busy.
             journal_store.save(&journal).map_err(|e| e.to_string())?;
+            if !journal.created_todos.is_empty() {
+                let _todo_lock = lock_todos(&p).map_err(|err| {
+                    format!("workflow journal saved; created todos not applied: {err}")
+                })?;
+                let mut existing_todos =
+                    TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
+                persist_created_todos(&p.todos_file, &mut existing_todos, &journal.created_todos)?;
+            }
             print_json(&journal)
         }
         AutomationCommand::Resume {
@@ -331,9 +343,16 @@ pub(crate) async fn dispatch_automation(
             let updated = resume_workflow(&wf, prev, &grant, &cancel)
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut existing_todos = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
-            persist_created_todos(&p.todos_file, &mut existing_todos, &updated.created_todos)?;
+            // Preserve the completed workflow journal even if todo writeback is busy.
             journal_store.save(&updated).map_err(|e| e.to_string())?;
+            if !updated.created_todos.is_empty() {
+                let _todo_lock = lock_todos(&p).map_err(|err| {
+                    format!("workflow journal saved; created todos not applied: {err}")
+                })?;
+                let mut existing_todos =
+                    TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
+                persist_created_todos(&p.todos_file, &mut existing_todos, &updated.created_todos)?;
+            }
             print_json(&updated)
         }
         AutomationCommand::Runs => {
@@ -365,12 +384,29 @@ pub(crate) async fn dispatch_automation(
     }
 }
 
+fn lock_todos(paths: &AutomationPaths) -> Result<SingleInstanceLock, String> {
+    SingleInstanceLock::acquire(paths.todos_file.with_extension("lock"))
+        .map_err(|_| "todo store unavailable or busy; refresh before retrying".to_string())
+}
+
 pub(crate) async fn dispatch_todo(
     command: TodoCommand,
     override_config: Option<&std::path::Path>,
     portable: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let p = paths(override_config, portable)?;
+    let _todo_lock = if matches!(
+        &command,
+        TodoCommand::Add { .. }
+            | TodoCommand::Complete { .. }
+            | TodoCommand::CompleteOnce { .. }
+            | TodoCommand::Delete { .. }
+            | TodoCommand::Import { .. }
+    ) {
+        Some(lock_todos(&p)?)
+    } else {
+        None
+    };
     let mut store = TodoStore::load(&p.todos_file).map_err(|e| e.to_string())?;
 
     match command {
@@ -419,6 +455,17 @@ pub(crate) async fn dispatch_todo(
             print_json(&store.search(&q).map_err(|e| e.to_string())?)
         }
         TodoCommand::Complete { id } => {
+            let updated = store.complete(&id).map_err(|e| e.to_string())?;
+            store.save(&p.todos_file).map_err(|e| e.to_string())?;
+            print_json(&updated)
+        }
+        TodoCommand::CompleteOnce { id } => {
+            match store.get(&id) {
+                Some(item)
+                    if item.recurrence.is_none()
+                        && matches!(item.status, TodoStatus::Open | TodoStatus::InProgress) => {}
+                _ => return Err("todo is not an active non-recurring task".into()),
+            }
             let updated = store.complete(&id).map_err(|e| e.to_string())?;
             store.save(&p.todos_file).map_err(|e| e.to_string())?;
             print_json(&updated)

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-[ "$#" = 2 ] || [ "$#" = 4 ] || { echo 'usage: sh hub-headless.sh /absolute/hub tree|assert|functions OR /absolute/hub clipboard /absolute/clipboard /absolute/daemon' >&2; exit 64; }
+[ "$#" = 2 ] || [ "$#" = 3 ] || [ "$#" = 4 ] || { echo 'usage: sh hub-headless.sh /absolute/hub tree|assert|functions OR /absolute/hub clipboard /absolute/clipboard /absolute/daemon OR /absolute/hub todo /absolute/daemon' >&2; exit 64; }
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 hub=$(realpath -e -- "$1")
 mode=$2
@@ -8,6 +8,13 @@ mode=$2
 sha256sum "$hub"
 case "$mode" in
     tree|assert|functions) [ "$#" = 2 ] || exit 64; set -- ;;
+    todo)
+        [ "$#" = 3 ] || exit 64
+        daemon=$(realpath -e -- "$3")
+        [ -x "$daemon" ]
+        sha256sum "$daemon"
+        set -- --ro-bind "$daemon" /fixture/ltk-daemon
+        ;;
     clipboard)
         [ "$#" = 4 ] || exit 64
         clip=$(realpath -e -- "$3")

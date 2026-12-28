@@ -120,6 +120,11 @@ async fn refresh(
     })
 }
 
+pub(super) fn leave(window: &HubWindow) {
+    clear_rows(window);
+    window.set_clip_private_known(false);
+}
+
 fn clear_rows(window: &HubWindow) {
     window.set_clip_rows(ModelRc::new(VecModel::<ClipRowData>::default()));
     window.set_clip_has_previous(false);
@@ -278,17 +283,6 @@ pub(super) fn wire(window: &HubWindow, socket: PathBuf) {
         }
     });
 
-    let weak = window.as_weak();
-    window.on_tab_changed(move |tab| {
-        if let Some(window) = weak.upgrade() {
-            if tab == CLIPBOARD_TAB {
-                dispatch(&window, socket.clone(), 0, None);
-            } else {
-                clear_rows(&window);
-                window.set_clip_private_known(false);
-            }
-        }
-    });
     if window.get_active_tab() == CLIPBOARD_TAB {
         window.invoke_clip_refresh();
     }
