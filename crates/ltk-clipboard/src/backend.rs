@@ -128,8 +128,21 @@ fn run_with_timeout_limit(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Some selection owners (notably xclip) keep a background process alive
+        // after consuming stdin and returning a successful exit status. Those
+        // descendants can retain stdout/stderr, so collecting write-side output
+        // would hang waiting for EOF even after the input and parent exit.
+        // Write commands never consume output; keep read-side diagnostics intact.
+        .stdout(if stdin_bytes.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if stdin_bytes.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .spawn()
         .map_err(|e| ClipboardError::BackendUnavailable(format!("{prog} spawn failed: {e}")))?;
 
@@ -597,6 +610,77 @@ mod tests {
             can_direct_io: false,
             warning: None,
         })
+    }
+
+    #[test]
+    fn write_helper_returns_before_background_owner_releases_output() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ltk-clipboard-owner-{}",
+            ltk_core::random_hex_id().unwrap_or_else(|err| panic!("{err}"))
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let finished = dir.join("finished");
+        let name = finished.to_str().unwrap_or_else(|| panic!("invalid fixture path"));
+
+        // Simulate a helper that consumes all input, exits, but leaves its
+        // bounded-lived background selection owner with inherited stdio.
+        // The marker is written just before that background shell exits.
+        let start = Instant::now();
+        let result = run_with_timeout_limit(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"cat >/dev/null || exit 1; (sleep 4; printf done > "$1") & exit 0"#,
+                "owner-fixture",
+                name,
+            ],
+            Some(b"synthetic selection"),
+            1024,
+        );
+        let returned_before_owner = !finished.exists();
+        // Never intentionally leave a long-lived test owner. The child has a
+        // fixed lifetime and is given time to finish before cleanup/assertions.
+        let deadline = start + Duration::from_secs(12);
+        let owner_finished = loop {
+            if std::fs::read_to_string(&finished).is_ok_and(|v| v == "done") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(owner_finished, "bounded background fixture did not finish");
+        assert!(returned_before_owner, "write helper waited for inherited output EOF");
+        assert!(matches!(result, Ok(bytes) if bytes.is_empty()));
+    }
+
+    #[test]
+    fn write_helper_rejects_nonzero_and_incomplete_input() {
+        let nonzero = run_with_timeout_limit(
+            "/bin/sh",
+            &["-c", "cat >/dev/null; exit 7"],
+            Some(b"synthetic selection"),
+            1024,
+        );
+        assert!(matches!(nonzero, Err(ClipboardError::BackendUnavailable(message)) if message.contains("status") && message.contains('7')));
+
+        // A helper exiting without reading cannot accept this payload into its
+        // finite stdin pipe. Even exit status 0 must not report success.
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let incomplete = run_with_timeout_limit(
+            "/bin/sh", &["-c", "exit 0"], Some(&input), 1024,
+        );
+        assert!(matches!(incomplete, Err(ClipboardError::BackendUnavailable(message)) if message.contains("input write failed")));
+
+        // Reading still collects real output and rejects oversized output.
+        assert!(matches!(run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 4), Ok(bytes) if bytes == b"read"));
+        assert!(matches!(run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 3), Err(ClipboardError::InvalidInput(_))));
     }
 
     #[test]
