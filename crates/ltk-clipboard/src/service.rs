@@ -598,8 +598,35 @@ impl ClipboardService {
         Ok(evicted)
     }
 
+    /// Immediately evicts expired sensitive items regardless of `cleanup_interval_secs`.
+    fn expire_sensitive_now(&self) -> Result<()> {
+        if self.policy.sensitive_ttl_secs == 0 {
+            return Ok(());
+        }
+        let now = unix_now_secs();
+        let evicted = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
+            if !guard.history.has_expired_sensitive(&self.policy, now) {
+                return Ok(());
+            }
+            guard.history.enforce_limits(&self.policy, now)
+        };
+        if evicted > 0 {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     /// Executes an RPC request and returns a structured RPC response.
     pub fn handle_request(&self, req: ClipboardRpcRequest) -> ClipboardRpcResponse {
+        if let Err(err) = self.expire_sensitive_now() {
+            if let Ok(mut guard) = self.inner.write() {
+                guard.last_error = Some(err.to_string());
+            }
+        }
         if let Err(err) = self.maybe_cleanup() {
             if let Ok(mut guard) = self.inner.write() {
                 guard.last_error = Some(err.to_string());
@@ -715,12 +742,20 @@ impl ClipboardService {
                 self.record_payload(payload, source_app, None)
             }
             ClipboardRpcRequest::CaptureFromBackend { source_app } => {
-                let text = self.backend.read_text()?;
+                // Fail closed when MIME target probing fails or overflows to prevent
+                // capturing password-manager secrets without hint inspection.
+                let types = self.backend.list_mime_types()?;
+                let mime_hint = crate::backend::detect_password_hint_mime(&types);
+                let text = if mime_hint.is_some() {
+                    String::new()
+                } else {
+                    self.backend.read_text()?
+                };
                 let payload = ClipboardPayload::Text {
                     text,
                     mime: "text/plain;charset=utf-8".to_string(),
                 };
-                self.record_payload(payload, source_app, None)
+                self.record_payload(payload, source_app, mime_hint)
             }
             ClipboardRpcRequest::CopyBack {
                 id,
@@ -731,7 +766,14 @@ impl ClipboardService {
                         "private mode hides clipboard history".to_string(),
                     ));
                 }
-                let text = {
+                enum CopyTarget {
+                    Text(Zeroizing<String>),
+                    FileRefs {
+                        uris: Vec<String>,
+                        fallback: Zeroizing<String>,
+                    },
+                }
+                let target = {
                     let guard = self
                         .inner
                         .read()
@@ -750,13 +792,19 @@ impl ClipboardService {
                             "item {id} is marked sensitive; pass allow_sensitive=true to copy back"
                         )));
                     }
-                    let raw = match &item.payload {
-                        ClipboardPayload::Text { text, .. } => text.clone(),
+                    match &item.payload {
+                        ClipboardPayload::Text { text, .. } => {
+                            CopyTarget::Text(Zeroizing::new(text.clone()))
+                        }
                         ClipboardPayload::FileRefs { paths, uris } => {
-                            if !uris.is_empty() {
+                            let fallback = if !uris.is_empty() {
                                 uris.join("\n")
                             } else {
                                 paths.join("\n")
+                            };
+                            CopyTarget::FileRefs {
+                                uris: uris.clone(),
+                                fallback: Zeroizing::new(fallback),
                             }
                         }
                         ClipboardPayload::Image { .. } => {
@@ -764,13 +812,42 @@ impl ClipboardService {
                                 "direct text copy-back does not support image payloads".to_string(),
                             ));
                         }
-                    };
-                    Zeroizing::new(raw)
+                    }
                 };
-                self.backend.write_text(&text)?;
-                Ok(ClipboardRpcResponse::Ok {
-                    message: format!("copied item {id} back to clipboard"),
-                })
+                match target {
+                    CopyTarget::Text(text) => {
+                        self.backend.write_text(&text)?;
+                        Ok(ClipboardRpcResponse::Ok {
+                            message: format!("copied item {id} back to clipboard"),
+                        })
+                    }
+                    CopyTarget::FileRefs { uris, fallback } => {
+                        if !uris.is_empty() {
+                            match self.backend.write_uri_list(&uris) {
+                                Ok(()) => {
+                                    return Ok(ClipboardRpcResponse::Ok {
+                                        message: format!("copied item {id} back as text/uri-list"),
+                                    });
+                                }
+                                Err(err @ ClipboardError::BackendUnavailable(_)) => {
+                                    self.backend.write_text(&fallback)?;
+                                    return Ok(ClipboardRpcResponse::Ok {
+                                        message: format!(
+                                            "copied item {id} back as plain text fallback ({err})"
+                                        ),
+                                    });
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        self.backend.write_text(&fallback)?;
+                        Ok(ClipboardRpcResponse::Ok {
+                            message: format!(
+                                "copied item {id} back as plain text fallback (no file:// URIs)"
+                            ),
+                        })
+                    }
+                }
             }
             ClipboardRpcRequest::Search { query } => {
                 if self.privacy.is_private_mode() {

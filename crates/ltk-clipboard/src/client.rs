@@ -117,7 +117,9 @@ pub(crate) async fn run_panel(launch: crate::PanelLaunch) -> Result<(), String> 
         }
         ClipboardClient::daemon(socket)?
     } else {
-        let dir = launch.state_dir.unwrap_or_else(|| paths.state_dir.clone());
+        let dir = launch
+            .state_dir
+            .unwrap_or_else(|| paths.state_dir.join("clipboard"));
         let service =
             ClipboardService::open(&dir, policy.clone()).map_err(|err| err.to_string())?;
         ClipboardClient::local(service)?

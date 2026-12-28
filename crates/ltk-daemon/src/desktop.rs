@@ -41,6 +41,46 @@ pub(crate) enum Command {
     InstallService,
     /// Stops and removes the per-user systemd service installed by `install-service`.
     UninstallService,
+    /// Lists configured gesture, shortcut, and mouse-button input rules.
+    Rules,
+    /// Adds a validated input rule to desktop.json atomically.
+    AddRule {
+        /// Action: `tile_left`, `tile_right`, `previous_workspace`, `next_workspace`, `primary_click`, `middle_click`, `media_play_pause`.
+        #[arg(long)]
+        action: String,
+        /// Optional GNOME application ID scope (e.g. `org.gnome.TextEditor.desktop`).
+        #[arg(long)]
+        application: Option<String>,
+        /// Touchpad swipe finger count (`3` or `4`).
+        #[arg(long)]
+        swipe_fingers: Option<u8>,
+        /// Touchpad swipe direction (`left`, `right`, `up`, `down`).
+        #[arg(long)]
+        swipe_direction: Option<String>,
+        /// Shortcut accelerator (e.g. `<Super><Shift>F9`).
+        #[arg(long)]
+        shortcut: Option<String>,
+        /// Extra mouse button (`8` or `9`).
+        #[arg(long)]
+        button: Option<u8>,
+    },
+    /// Removes an input rule by zero-based index.
+    RemoveRule {
+        /// Zero-based rule index from `desktop rules`.
+        index: usize,
+    },
+    /// Updates tray icon appearance bounds (`icon_size`, `spacing`, `columns`) atomically.
+    SetTray {
+        /// Icon size in pixels (`12..=32`).
+        #[arg(long)]
+        icon_size: Option<u32>,
+        /// Horizontal spacing in pixels (`0..=24`).
+        #[arg(long)]
+        spacing: Option<u32>,
+        /// Overflow grid columns (`1..=8`).
+        #[arg(long)]
+        columns: Option<u32>,
+    },
 }
 
 const SERVICE_UNIT_NAME: &str = "ltk-desktop.service";
@@ -827,6 +867,129 @@ pub(crate) async fn dispatch(
             println!(
                 "{}",
                 serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?
+            );
+        }
+        Command::Rules => {
+            let indexed: Vec<serde_json::Value> = settings
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(i, rule)| {
+                    serde_json::json!({
+                        "index": i,
+                        "rule": rule,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&indexed).map_err(|e| e.to_string())?
+            );
+        }
+        Command::AddRule {
+            action,
+            application,
+            swipe_fingers,
+            swipe_direction,
+            shortcut,
+            button,
+        } => {
+            let parsed_action = match action.as_str() {
+                "tile_left" => Action::TileLeft,
+                "tile_right" => Action::TileRight,
+                "previous_workspace" => Action::PreviousWorkspace,
+                "next_workspace" => Action::NextWorkspace,
+                "primary_click" => Action::PrimaryClick,
+                "middle_click" => Action::MiddleClick,
+                "media_play_pause" => Action::MediaPlayPause,
+                _ => return Err(format!("unknown action: {action}")),
+            };
+            let trigger_kinds = usize::from(swipe_fingers.is_some() || swipe_direction.is_some())
+                + usize::from(shortcut.is_some())
+                + usize::from(button.is_some());
+            if trigger_kinds != 1 {
+                return Err("specify exactly one trigger: swipe, shortcut, or button".into());
+            }
+            let trigger = if let Some(fingers) = swipe_fingers {
+                let dir_str = swipe_direction
+                    .as_deref()
+                    .ok_or_else(|| "missing --swipe-direction".to_string())?;
+                let direction = match dir_str {
+                    "left" => Direction::Left,
+                    "right" => Direction::Right,
+                    "up" => Direction::Up,
+                    "down" => Direction::Down,
+                    _ => return Err(format!("unknown swipe direction: {dir_str}")),
+                };
+                Trigger::Swipe { fingers, direction }
+            } else if swipe_direction.is_some() {
+                return Err("--swipe-direction requires --swipe-fingers".into());
+            } else if let Some(accelerator) = shortcut {
+                Trigger::Shortcut { accelerator }
+            } else if let Some(btn) = button {
+                Trigger::Button { button: btn }
+            } else {
+                return Err("missing trigger".into());
+            };
+            let mut updated = settings;
+            updated.rules.push(Rule {
+                trigger,
+                application,
+                action: parsed_action,
+            });
+            updated.validate()?;
+            let raw = serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?;
+            write_atomic_private(&config, &raw).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::json!({ "added": true, "count": updated.rules.len() })
+            );
+        }
+        Command::RemoveRule { index } => {
+            let mut updated = settings;
+            if index >= updated.rules.len() {
+                return Err(format!(
+                    "rule index {index} out of range ({} rules)",
+                    updated.rules.len()
+                ));
+            }
+            updated.rules.remove(index);
+            updated.validate()?;
+            let raw = serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?;
+            write_atomic_private(&config, &raw).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::json!({ "removed": index, "count": updated.rules.len() })
+            );
+        }
+        Command::SetTray {
+            icon_size,
+            spacing,
+            columns,
+        } => {
+            if icon_size.is_none() && spacing.is_none() && columns.is_none() {
+                return Err("specify at least one of --icon-size, --spacing, --columns".into());
+            }
+            let mut updated = settings;
+            if let Some(sz) = icon_size {
+                updated.icon_size = sz;
+            }
+            if let Some(sp) = spacing {
+                updated.spacing = sp;
+            }
+            if let Some(col) = columns {
+                updated.columns = col;
+            }
+            updated.validate()?;
+            let raw = serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?;
+            write_atomic_private(&config, &raw).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "icon_size": updated.icon_size,
+                    "spacing": updated.spacing,
+                    "columns": updated.columns,
+                })
             );
         }
         Command::Run {

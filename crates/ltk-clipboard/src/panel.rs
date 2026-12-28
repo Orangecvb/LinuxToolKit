@@ -785,6 +785,18 @@ pub(crate) fn run(client: ClipboardClient, no_tray: bool) -> Result<(), String> 
         }
         slint::CloseRequestResponse::HideWindow
     });
+    let visible_esc = visible.clone();
+    let ui_esc = ui.as_weak();
+    ui.on_close_panel(move || {
+        if no_tray_close {
+            let _ = slint::quit_event_loop();
+        } else {
+            visible_esc.store(false, Ordering::Release);
+            if let Some(ui) = ui_esc.upgrade() {
+                let _ = ui.hide();
+            }
+        }
+    });
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<PanelCommand>();
     if let Some(tray) = &tray {

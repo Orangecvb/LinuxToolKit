@@ -182,6 +182,8 @@ impl PrivacyGuard {
         let lower = mime.to_lowercase();
         lower.contains("passwordmanagerhint")
             || lower.contains("x-kde-passwordmanager")
+            || lower.contains("org.gnome.keyring")
+            || lower.contains("application/x-password")
             || lower.contains("sensitive")
             || lower.contains("secret")
             || lower.contains("concealed")

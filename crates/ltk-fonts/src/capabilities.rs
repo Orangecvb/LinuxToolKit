@@ -136,6 +136,24 @@ pub fn probe_capabilities() -> FontCapabilities {
     } else {
         "unavailable: Fontconfig/Pango not detected.".to_string()
     };
+    let kde_report = crate::kde::probe_kde_fonts(None);
+    let (kde_font_family, kde_notes) = if kde_report.present {
+        (
+            "read-only detected (kdeglobals present; write sync unsupported)".to_string(),
+            "Read-only kdeglobals detection enabled; LinuxToolKit never writes kdeglobals and KDE live sync is unsupported.".to_string(),
+        )
+    } else if kde_report.error.is_some() {
+        (
+            "read-only probe failed (kdeglobals unreadable/rejected; write sync unsupported)"
+                .to_string(),
+            "Read-only kdeglobals probe encountered an error; LinuxToolKit never writes kdeglobals and KDE live sync is unsupported.".to_string(),
+        )
+    } else {
+        (
+            "read-only detection (kdeglobals not present; write sync unsupported)".to_string(),
+            "Read-only kdeglobals detection enabled; no kdeglobals found. LinuxToolKit never writes kdeglobals and KDE live sync is unsupported.".to_string(),
+        )
+    };
     let backends = vec![
         BackendSupport {
             backend: "gnome-shell".into(),
@@ -185,10 +203,10 @@ pub fn probe_capabilities() -> FontCapabilities {
         },
         BackendSupport {
             backend: "kde-x11".into(),
-            font_family: if is_gnome_session { "untested in this GNOME session".into() } else { "untested".into() },
+            font_family: kde_font_family,
             letter_spacing: "not supported (GNOME-only managed block)".into(),
             width_compression: "fontconfig matrix (untested on KDE/X11)".into(),
-            notes: "KDE uses kdeglobals fonts; not modified by this module.".into(),
+            notes: kde_notes,
         },
     ];
     FontCapabilities {

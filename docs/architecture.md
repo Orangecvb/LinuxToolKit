@@ -20,7 +20,7 @@
 ## 配置格式与迁移
 
 - 文件：`$XDG_CONFIG_HOME/linuxtoolkit/config.toml`（当前 `schema_version = 3`），支持 `--portable <abs_dir>` / `LTK_PORTABLE_DIR` 隔离便携模式。
-- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）、`[clipboard]`、`[tray]`（默认 `sync_enabled = false`）、`[nearby]`（默认 `enabled = false`、`visible = false`、`auto_accept = false`、`allow_single_nic_disconnect = false`、`allow_legacy_compat_mode = false`）、`[fonts]`（默认 `enabled = false`、`width_percent = 100`、`letter_spacing_tenths_px = 0`）、`[shortcuts]`（语法校验与冲突检测）及 `[modules.*]`。
+- 含 `[general]`、`[privacy]`、`[search]`（`authorized_roots`、`enable_fulltext`）、`[clipboard]`、`[tray]`（默认 `sync_enabled = false`）、`[nearby]`（默认 `enabled = false`、`visible = false`、`auto_accept = false`、`allow_single_nic_disconnect = false`、`allow_legacy_compat_mode = false`）、`[fonts]`（默认 `enabled = false`、`width_percent = 100`、`letter_spacing_tenths_px = 0`）、`[touchpad]`（默认 `enabled = false`、`scroll_sensitivity_pct = 100`、`gesture_sensitivity_pct = 100`、`inertia_enabled = false`、`palm_suppression = true`）、`[automation]`（默认 `enabled = false`、`allow_notifications = true`、`lua_timeout_ms = 2000`）、`[shortcuts]`（语法校验与冲突检测）及 `[modules.*]`。
 - 读取采用 `O_NOFOLLOW` + `O_NONBLOCK` + post-open `fstat` 与上限读取。旧版（v1/v2）先生成带 SHA-256 短哈希的 `config.v{1,2}.<hash>.bak.toml` 备份，再无损迁移写入 v3；损坏、符号链接或未来版本拒绝覆盖原文件。
 - 统一备份/恢复与卸载清理通过 `ltk-daemon settings` 暴露：`show`、`compat`、`module`、`shortcut`、`set-general`、`backup`、`restore --conflict {skip|overwrite|keep_both|fail}`、`delete-data --mode {keep_all|delete_cache|delete_data_keep_config|delete_all} [--confirm]`、`tray-export`、`tray-import`（复用 `desktop::Settings` 完整校验并备份旧文件）以及 `fonts ...`（系统字体管理，见下节）。备份恢复强制白名单相对路径、逐级非符号链接校验与失败回滚。
 
@@ -68,8 +68,17 @@ ltk-daemon settings fonts reset-advanced
 - `core.health`：实时健康遥测模块，统计运行时间与已服务 IPC 请求数。
 - `search.index`（依赖 `core.health`）：接入真实 `ltk_search::LiveSearchService`（紧凑元数据索引 + 持久化 Tantivy 全文索引 + `inotify` 后台合并监听），停止模块即销毁监听线程并落盘。
 - `clipboard.manager`（依赖 `core.health`）：剪贴板历史、文本扩展与 `ChaCha20-Poly1305` 本地加密存储，停止模块即取消清理任务并释放写锁。
-- `nearby.mta`（依赖 `core.health`）：跨品牌 MTA 原生互传核心与能力状态。
-- `fonts.manager`：系统字体管理配置与受控写权限开关（不运行后台写入器）。
+- `nearby.mta`（依赖 `core.health`）：跨品牌 MTA 原生互传核心与能力状态（已完成并处于维护状态）。
+- `fonts.manager`：系统字体管理配置、只读 `kdeglobals` 探测与受控写权限开关（不运行后台写入器）。
+- `image.tools`、`tray.enhanced`、`desktop.windows`、`input.gestures`、`automation.engine`：零常驻线程的轻量级模块描述符，用于统一注册、启停状态与健康报告。
+
+## 统一图形中心（`ltk-ui` / `ltk-hub`）
+
+启用 `ltk-ui/desktop-gui` 后构建 `ltk-hub`（默认 `renderer-software` 软件渲染，桌面入口 `org.linuxtoolkit.Hub.desktop`），提供首页概览、模块中心（分类与关键词搜索、原子启停开关、权限说明、固定白名单动作启动）、统一设置与备份、以及诊断与桌面兼容矩阵。所有外部动作均限定为编译期白名单 `ltk-*` 二进制与固定参数，不执行任意 shell 命令。
+
+## 触摸板探测与手势设置
+
+`ltk_platform::touchpad` 通过只读 `/sys/class/input/event*/device/*` 元数据识别触摸板设备（不打开 `/dev/input/event*`、不记录键盘输入、无需 root），提供纯 Rust 惯性衰减/方向锁定/误触边界模型与可回滚的 GNOME `org.gnome.desktop.peripherals.touchpad` 适配器。`ltk-daemon touchpad {probe,show,apply,snapshot,restore}` 支持探测、调整与快照恢复；`ltk-daemon desktop {rules,add-rule,remove-rule,set-tray}` 用于原子管理 `desktop.json` 手势规则与托盘尺寸参数；`ltk-daemon diagnostics` 输出统一环境、兼容矩阵、触摸板、KDE 字体探测与模块状态。
 
 ## 单实例与工作进程监督
 

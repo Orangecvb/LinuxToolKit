@@ -54,6 +54,7 @@ slint::slint! {
         callback toggle-private();
         callback import-history();
         callback export-history();
+        callback close-panel();
 
         public function focus-edit() {
             text-edit.focus();
@@ -64,8 +65,26 @@ slint::slint! {
         public function focus-label() {
             label-field.focus();
         }
+        public function focus-search() {
+            search-field.focus();
+        }
 
-        VerticalLayout {
+        FocusScope {
+            width: 100%;
+            height: 100%;
+            capture-key-pressed(event) => {
+                if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                    search-field.focus();
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.close-panel();
+                    return accept;
+                }
+                return reject;
+            }
+
+            VerticalLayout {
             padding: 16px;
             spacing: 10px;
 
@@ -81,7 +100,7 @@ slint::slint! {
 
             HorizontalLayout {
                 spacing: 8px;
-                LineEdit {
+                search-field := LineEdit {
                     text <=> root.search-text;
                     placeholder-text: "搜索文本、标签、来源（子串或正则）";
                     accepted => { root.search(); }
@@ -178,6 +197,7 @@ slint::slint! {
             }
 
             Text { text: root.status; color: Palette.foreground; font-size: 13px; wrap: word-wrap; }
+            }
         }
     }
 

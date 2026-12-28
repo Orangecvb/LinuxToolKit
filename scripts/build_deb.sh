@@ -21,17 +21,19 @@ fi
 PKG_NAME="linuxtoolkit"
 DEB_NAME="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
-for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin target/release/ltk-font-settings target/release/ltk-search target/release/ltk-clipboard target/release/ltk-image; do
+for bin in target/release/ltk-daemon target/release/ltk-worker target/release/ltk-nearby-helper target/release/ltk-nearby-admin target/release/ltk-font-settings target/release/ltk-hub target/release/ltk-search target/release/ltk-clipboard target/release/ltk-image; do
   if [ ! -f "$bin" ] || [ ! -x "$bin" ] || [ -L "$bin" ]; then
-    echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline --features ltk-fonts/desktop-gui first)" >&2
+    echo "missing or non-regular release binary: $bin (run cargo build --workspace --release --offline --features ltk-fonts/desktop-gui,ltk-ui/desktop-gui first)" >&2
     exit 1
   fi
 done
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate desktop/org.linuxtoolkit.FontSettings.desktop
+  desktop-file-validate desktop/org.linuxtoolkit.Hub.desktop
 fi
 for required in LICENSE README.md docs/architecture.md \
   desktop/org.linuxtoolkit.FontSettings.desktop \
+  desktop/org.linuxtoolkit.Hub.desktop \
   desktop/polkit/50-linuxtoolkit-nearby-helper.rules \
   desktop/systemd/ltk-nearby-recover.service \
   desktop/systemd/ltk-nearby-recover.timer \
@@ -92,10 +94,12 @@ mkdir -p \
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
 install -m 0755 target/release/ltk-font-settings "${STAGE}/usr/bin/ltk-font-settings"
+install -m 0755 target/release/ltk-hub "${STAGE}/usr/bin/ltk-hub"
 install -m 0755 target/release/ltk-search "${STAGE}/usr/bin/ltk-search"
 install -m 0755 target/release/ltk-clipboard "${STAGE}/usr/bin/ltk-clipboard"
 install -m 0755 target/release/ltk-image "${STAGE}/usr/bin/ltk-image"
 install -m 0644 desktop/org.linuxtoolkit.FontSettings.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.FontSettings.desktop"
+install -m 0644 desktop/org.linuxtoolkit.Hub.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.Hub.desktop"
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
 install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
 install -m 0755 target/release/ltk-nearby-admin "${STAGE}/usr/bin/ltk-nearby-admin"

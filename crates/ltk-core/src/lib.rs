@@ -19,9 +19,9 @@ pub use backup::{
     BackupManifest, DataRemovalMode, DataRemovalPlan, RestoreConflictPolicy, RestoreReport,
 };
 pub use config::{
-    validate_accelerator, AppConfig, ClipboardConfig, ConfigStore, GeneralConfig,
+    validate_accelerator, AppConfig, AutomationConfig, ClipboardConfig, ConfigStore, GeneralConfig,
     IndependentNicPreference, KeepNetworkAuthorization, ModuleConfig, NearbyConfig, PrivacyConfig,
-    TransferPolicyMode, TrayConfig, TrustedDevice, CURRENT_SCHEMA_VERSION,
+    TouchpadConfig, TransferPolicyMode, TrayConfig, TrustedDevice, CURRENT_SCHEMA_VERSION,
 };
 pub use error::{CoreError, Result};
 pub use module::{

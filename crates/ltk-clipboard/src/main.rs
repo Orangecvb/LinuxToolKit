@@ -342,7 +342,15 @@ async fn run(cli: Cli) -> Result<(), String> {
         .await;
     }
 
-    let req = build_rpc_request(cli.command)?;
+    let max_bytes = match &cli.command {
+        Cmd::RecordImage { .. } => AppPaths::resolve()
+            .ok()
+            .and_then(|paths| load_policy(&paths).ok())
+            .map(|policy| policy.max_item_bytes)
+            .unwrap_or_else(|| ClipboardPolicy::default().max_item_bytes),
+        _ => ClipboardPolicy::default().max_item_bytes,
+    };
+    let req = build_rpc_request(cli.command, max_bytes)?;
 
     let sock_opt = if cli.standalone {
         None
@@ -377,7 +385,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
     } else {
         let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
-        let state_dir = cli.state_dir.unwrap_or_else(|| paths.state_dir.clone());
+        let state_dir = cli
+            .state_dir
+            .unwrap_or_else(|| paths.state_dir.join("clipboard"));
         let policy = load_policy(&paths)?;
         let svc = ClipboardService::open(&state_dir, policy).map_err(|e| e.to_string())?;
         svc.handle_request(req)
@@ -452,7 +462,7 @@ async fn run_panel(launch: PanelLaunch) -> Result<(), String> {
     }
 }
 
-fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
+fn build_rpc_request(cmd: Cmd, max_item_bytes: usize) -> Result<ClipboardRpcRequest, String> {
     Ok(match cmd {
         Cmd::Probe => ClipboardRpcRequest::Probe,
         Cmd::Health => ClipboardRpcRequest::Health,
@@ -486,12 +496,11 @@ fn build_rpc_request(cmd: Cmd) -> Result<ClipboardRpcRequest, String> {
                     path.display()
                 ));
             }
-            let max_bytes = ClipboardPolicy::default().max_item_bytes;
-            if meta.len() as usize > max_bytes {
+            if meta.len() as usize > max_item_bytes {
                 return Err(format!(
                     "image file {} bytes exceeds max_item_bytes {}",
                     meta.len(),
-                    max_bytes
+                    max_item_bytes
                 ));
             }
             let bytes =

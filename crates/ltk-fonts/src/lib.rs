@@ -17,6 +17,7 @@ pub mod exec;
 pub mod gnome;
 pub mod gnome_watch;
 pub mod import;
+pub mod kde;
 pub mod module;
 pub mod profile;
 
@@ -43,6 +44,9 @@ pub use gnome::{
 pub use import::{
     FontStore, ImportManifest, ImportResult, ImportedFont, FONT_EXTENSIONS, MAX_FONT_IMPORT_BYTES,
     MAX_IMPORTED_FONTS,
+};
+pub use kde::{
+    parse_qfont, probe_kde_fonts, KdeFontReport, KdeFontSpec, KDE_FONT_KEYS, MAX_KDEGLOBALS_BYTES,
 };
 pub use module::{FontsModule, FONTS_MODULE_ID};
 pub use profile::{FontProfile, WidthRequest};

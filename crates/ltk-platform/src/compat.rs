@@ -202,6 +202,18 @@ pub fn build_compatibility_report(
         MatrixSupport::Untested
     };
 
+    let touchpad_report = crate::touchpad::probe_touchpad_report();
+    let touchpad_gnome_status = if is_gnome_wayland
+        && touchpad_report.gnome_schema_available
+        && touchpad_report.gnome_settings.is_some()
+    {
+        MatrixSupport::VerifiedLive
+    } else if is_gnome_wayland {
+        MatrixSupport::Degraded
+    } else {
+        MatrixSupport::Untested
+    };
+
     let matrix = vec![
         CompatibilityEntry {
             feature: "window_tiling_and_workspaces".into(),
@@ -305,7 +317,15 @@ pub fn build_compatibility_report(
             },
             kde_wayland: MatrixSupport::Untested,
             x11: MatrixSupport::Untested,
-            degradation_note: "Multi-vendor MTA protocol state machine, probe, and recovery journal implemented; phone TLS/WSS wire interoperability awaits live device & TLS crate acceptance".into(),
+            degradation_note: "MTA native sharing is complete and in maintenance mode (C004/C008/C008-R02 implemented; 5 GHz keep-network receive & BLE split-adv fallback active; 5 GHz GO send blocked by kernel NO_IR)".into(),
+        },
+        CompatibilityEntry {
+            feature: "touchpad_settings".into(),
+            permission_note: "Read-only sysfs metadata & reversible gsettings org.gnome.desktop.peripherals.touchpad (no evdev open or root)".into(),
+            gnome_wayland: touchpad_gnome_status,
+            kde_wayland: MatrixSupport::Untested,
+            x11: MatrixSupport::Untested,
+            degradation_note: "Pure-Rust inertia and gesture kinematics models stay opt-in; never opens /dev/input/event*".into(),
         },
     ];
 

@@ -5,6 +5,7 @@ mod desktop;
 mod desktop_nearby;
 mod nearby;
 mod settings;
+mod touchpad;
 mod tray;
 mod tray_render;
 mod tray_watcher;
@@ -161,6 +162,53 @@ enum CliCommand {
         #[command(subcommand)]
         command: nearby::Command,
     },
+    /// Read-only touchpad hardware discovery and reversible GNOME touchpad settings.
+    Touchpad {
+        #[command(subcommand)]
+        command: touchpad::Command,
+    },
+    /// Prints unified diagnostics (platform, compat matrix, touchpad, extension, modules).
+    Diagnostics,
+}
+
+/// Lightweight, zero-background-thread module descriptor for on-demand/bridge subsystems.
+struct StaticDescriptorModule {
+    id: &'static str,
+    display_name: &'static str,
+    dependencies: &'static [&'static str],
+    permissions: &'static [&'static str],
+    status_message: &'static str,
+}
+
+impl Module for StaticDescriptorModule {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: self.id.to_string(),
+            display_name: self.display_name.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            dependencies: self.dependencies.iter().map(|s| (*s).to_string()).collect(),
+            permissions: self.permissions.iter().map(|s| (*s).to_string()).collect(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    fn start(&self, _cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, ltk_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn health(&self) -> BoxFuture<'_, ModuleHealth> {
+        let msg = self.status_message.to_string();
+        Box::pin(async move {
+            ModuleHealth {
+                ok: true,
+                message: msg,
+            }
+        })
+    }
 }
 
 /// Real health telemetry module tracking daemon uptime and served IPC requests.
@@ -536,6 +584,8 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 | CliCommand::Todo { .. }
                 | CliCommand::Settings { .. }
                 | CliCommand::Nearby { .. }
+                | CliCommand::Touchpad { .. }
+                | CliCommand::Diagnostics
                 | CliCommand::ProbePlatform
         )
     {
@@ -571,6 +621,60 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         }
         CliCommand::Nearby { command } => {
             return nearby::dispatch(command, cfg_path.as_ref(), portable_opt.as_ref()).await;
+        }
+        CliCommand::Touchpad { command } => {
+            return touchpad::dispatch(command, cfg_path.as_ref(), portable_opt.as_ref());
+        }
+        CliCommand::Diagnostics => {
+            let paths = AppPaths::resolve_with_portable(portable_opt.as_deref())
+                .map_err(|e| e.to_string())?;
+            let config_path = cfg_path.unwrap_or_else(|| paths.config_file());
+            let loaded = ConfigStore::new(&config_path)
+                .load()
+                .map_err(|e| e.to_string())?;
+            let caps = probe_linux_capabilities();
+            let bundled = {
+                let candidate = PathBuf::from(
+                    "/usr/share/linuxtoolkit/gnome-extension/linuxtoolkit@linuxtoolkit.local",
+                );
+                candidate.is_dir().then_some(candidate)
+            };
+            let compat = ltk_platform::build_compatibility_report(&caps, bundled.as_deref());
+            let touchpad = ltk_platform::probe_touchpad_report();
+            let kde_fonts = ltk_fonts::probe_kde_fonts(None);
+            let cfg = &loaded.config;
+            let mod_enabled = |id: &str, legacy: bool| -> bool {
+                cfg.modules.get(id).map(|m| m.enabled).unwrap_or(legacy)
+            };
+            let payload = serde_json::json!({
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "schema_version": cfg.schema_version,
+                "portable": paths.portable,
+                "general": cfg.general,
+                "modules_config": {
+                    "search.index": mod_enabled("search.index", false),
+                    "clipboard.manager": mod_enabled("clipboard.manager", false),
+                    "image.tools": mod_enabled("image.tools", false),
+                    "fonts.manager": mod_enabled("fonts.manager", cfg.fonts.enabled),
+                    "tray.enhanced": mod_enabled("tray.enhanced", cfg.tray.enabled),
+                    "desktop.windows": mod_enabled("desktop.windows", false),
+                    "input.gestures": mod_enabled("input.gestures", cfg.touchpad.enabled),
+                    "automation.engine": mod_enabled("automation.engine", cfg.automation.enabled),
+                    "nearby.mta": mod_enabled("nearby.mta", cfg.nearby.enabled),
+                },
+                "nearby_maintenance": {
+                    "status": "maintenance",
+                    "note": "C004/C008/C008-R02 completed; moved to maintenance mode; does not block toolkit development"
+                },
+                "platform": caps,
+                "compatibility": compat,
+                "touchpad": touchpad,
+                "kde_fonts": kde_fonts,
+                "ui_selection": current_ui_selection(),
+            });
+            let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            println!("{text}");
+            return Ok(());
         }
         _ => {}
     }
@@ -672,7 +776,9 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         | CliCommand::Automation { .. }
         | CliCommand::Todo { .. }
         | CliCommand::Settings { .. }
-        | CliCommand::Nearby { .. } => Ok(()),
+        | CliCommand::Nearby { .. }
+        | CliCommand::Touchpad { .. }
+        | CliCommand::Diagnostics => Ok(()),
     }
 }
 
@@ -746,6 +852,47 @@ async fn run_daemon(
     registry
         .register(Arc::new(ltk_fonts::FontsModule))
         .map_err(|e| e.to_string())?;
+    for module in [
+        StaticDescriptorModule {
+            id: "image.tools",
+            display_name: "Screenshot, Preview, OCR & Translation (on-demand)",
+            dependencies: &["core.health"],
+            permissions: &["portal:screenshot", "portal:screencast"],
+            status_message: "on-demand utility (ltk-image)",
+        },
+        StaticDescriptorModule {
+            id: "tray.enhanced",
+            display_name: "System Tray Enhancement (SNI/AppIndicator)",
+            dependencies: &["core.health"],
+            permissions: &["dbus:session:StatusNotifier"],
+            status_message: "managed by ltk-daemon desktop/tray",
+        },
+        StaticDescriptorModule {
+            id: "desktop.windows",
+            display_name: "Window Tiling & Shortcuts (GNOME bridge)",
+            dependencies: &["core.health"],
+            permissions: &["dbus:session:org.gnome.Shell"],
+            status_message: "optional GNOME 46 bridge extension",
+        },
+        StaticDescriptorModule {
+            id: "input.gestures",
+            display_name: "Touchpad & Gesture Enhancement",
+            dependencies: &["core.health"],
+            permissions: &["gsettings:touchpad", "sysfs:read-only"],
+            status_message: "opt-in reversible settings & gesture rules",
+        },
+        StaticDescriptorModule {
+            id: "automation.engine",
+            display_name: "Workflow Automation & Todos (on-demand)",
+            dependencies: &["core.health"],
+            permissions: &["filesystem:explicit-grant", "lua:sandbox"],
+            status_message: "on-demand DAG runner & local todos",
+        },
+    ] {
+        registry
+            .register(Arc::new(module))
+            .map_err(|e| e.to_string())?;
+    }
     registry
         .validate_dependencies()
         .map_err(|e| e.to_string())?;

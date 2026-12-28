@@ -14,6 +14,8 @@ pub const DEFAULT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Default retention for recycle-bin items (7 days).
 pub const DEFAULT_RECYCLE_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default auto-expiry TTL for sensitive items (5 minutes).
+pub const DEFAULT_SENSITIVE_TTL_SECS: u64 = 300;
 /// Default maximum snippet count.
 pub const DEFAULT_MAX_SNIPPETS: usize = 500;
 /// Default maximum snippet template length (64 KiB).
@@ -334,6 +336,9 @@ pub struct ClipboardPolicy {
     pub retention_secs: u64,
     /// Retention window for recycle-bin items in seconds.
     pub recycle_retention_secs: u64,
+    /// Auto-expiry TTL for sensitive items in seconds (`0` disables TTL expiry).
+    #[serde(default = "default_sensitive_ttl_secs")]
+    pub sensitive_ttl_secs: u64,
     /// Maximum number of stored text-expansion snippets.
     pub max_snippets: usize,
     /// Maximum single snippet template byte length.
@@ -373,6 +378,7 @@ impl Default for ClipboardPolicy {
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             retention_secs: DEFAULT_RETENTION_SECS,
             recycle_retention_secs: DEFAULT_RECYCLE_RETENTION_SECS,
+            sensitive_ttl_secs: DEFAULT_SENSITIVE_TTL_SECS,
             max_snippets: DEFAULT_MAX_SNIPPETS,
             max_snippet_bytes: DEFAULT_MAX_SNIPPET_BYTES,
             excluded_apps: privacy.excluded_apps,
@@ -414,6 +420,7 @@ impl ClipboardPolicy {
                 .recycle_retention_days
                 .clamp(1, 365)
                 .saturating_mul(86_400),
+            sensitive_ttl_secs: DEFAULT_SENSITIVE_TTL_SECS,
             max_snippets: DEFAULT_MAX_SNIPPETS,
             max_snippet_bytes: DEFAULT_MAX_SNIPPET_BYTES,
             excluded_apps: excluded,
@@ -433,6 +440,10 @@ impl ClipboardPolicy {
             shortcut_private: clean_shortcut(&cfg.shortcut_private, DEFAULT_SHORTCUT_PRIVATE),
         }
     }
+}
+
+fn default_sensitive_ttl_secs() -> u64 {
+    DEFAULT_SENSITIVE_TTL_SECS
 }
 
 /// Selected Linux clipboard backend classification.

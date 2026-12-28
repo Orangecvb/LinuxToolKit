@@ -394,13 +394,19 @@ impl GtkCssManager {
         }
         let status = GtkCssStatus {
             letter_spacing_tenths_px: spacing.into_iter().flatten().next().unwrap_or(0),
-            gtk3_present: self.gtk3_path().exists(),
-            gtk4_present: self.gtk4_path().exists(),
+            gtk3_present: regular_file_exists_nofollow(&self.gtk3_path()),
+            gtk4_present: regular_file_exists_nofollow(&self.gtk4_path()),
             gtk4_legacy_selector,
             conflict: structural_conflict || spacing[0] != spacing[1],
         };
         Ok((status, structural_conflict))
     }
+}
+
+fn regular_file_exists_nofollow(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
 }
 
 fn format_px(tenths: u16) -> String {
@@ -1071,6 +1077,65 @@ pub fn inspect_external_matrix_rules(config_home: &Path) -> Vec<ExternalMatrixRu
     rules
 }
 
+fn xml_open_tag(input: &str) -> Option<&str> {
+    if !input.starts_with('<') {
+        return None;
+    }
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in input.char_indices().skip(1) {
+        match in_quote {
+            Some(q) if ch == q => in_quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
+            None if ch == '>' => return Some(&input[..=idx]),
+            None => {}
+        }
+    }
+    None
+}
+
+fn xml_parse_open_tag(tag: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    let inner = tag.strip_prefix('<')?.strip_suffix('>')?;
+    let inner = inner.strip_suffix('/').unwrap_or(inner).trim_start();
+    let name_end = inner
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(inner.len());
+    let name = &inner[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    let mut rest = &inner[name_end..];
+    let mut attrs = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let eq = rest.find('=')?;
+        let key = rest[..eq].trim();
+        if key.is_empty() || key.contains(|c: char| c.is_ascii_whitespace()) {
+            return None;
+        }
+        let after_eq = rest[eq + 1..].trim_start();
+        let quote = after_eq.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let val_start = quote.len_utf8();
+        let val_end = after_eq[val_start..].find(quote)? + val_start;
+        attrs.push((key, &after_eq[val_start..val_end]));
+        rest = &after_eq[val_end + quote.len_utf8()..];
+    }
+    Some((name, attrs))
+}
+
+fn xml_attr<'a>(attrs: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, val)| *val)
+}
+
 fn classify_external_matrix_rule(
     file: &str,
     stripped_xml: &str,
@@ -1100,8 +1165,7 @@ fn classify_external_matrix_rule(
     {
         return complex("contains non-width Fontconfig directives; manual review required");
     }
-    let normalized = stripped_xml.replace('\'', "\"");
-    let mut rest = normalized.as_str();
+    let mut rest = stripped_xml;
     let mut percent: Option<u8> = None;
     let mut families = Vec::new();
     let mut match_count = 0usize;
@@ -1112,10 +1176,30 @@ fn classify_external_matrix_rule(
             return complex("malformed <match> element");
         };
         let block = &after[..end_rel + "</match>".len()];
-        if !block.contains("target=\"font\"")
-            || !block.contains("name=\"matrix\"")
-            || !block.contains("mode=\"assign\"")
-            || block.matches("<edit").count() != 1
+        let Some(match_tag) = xml_open_tag(block) else {
+            return complex("malformed <match> opening tag");
+        };
+        let Some((match_name, match_attrs)) = xml_parse_open_tag(match_tag) else {
+            return complex("malformed <match> attributes");
+        };
+        if match_name != "match" || xml_attr(&match_attrs, "target") != Some("font") {
+            return complex("unsupported match target or edit directive");
+        }
+        if block.matches("<edit").count() != 1 {
+            return complex("unsupported match target or edit directive");
+        }
+        let Some(edit_start) = block.find("<edit") else {
+            return complex("unsupported match target or edit directive");
+        };
+        let Some(edit_tag) = xml_open_tag(&block[edit_start..]) else {
+            return complex("malformed <edit> opening tag");
+        };
+        let Some((edit_name, edit_attrs)) = xml_parse_open_tag(edit_tag) else {
+            return complex("malformed <edit> attributes");
+        };
+        if edit_name != "edit"
+            || xml_attr(&edit_attrs, "name") != Some("matrix")
+            || xml_attr(&edit_attrs, "mode") != Some("assign")
         {
             return complex("unsupported match target or edit directive");
         }
@@ -1141,12 +1225,19 @@ fn classify_external_matrix_rule(
                 return complex("unterminated <test> block");
             };
             let tblock = &block[ts..ts + te];
-            if !tblock.contains("name=\"family\"")
-                || !tblock.contains("compare=\"eq\"")
-                || tblock.contains("qual=")
-                || tblock.contains("ignore_case=")
-                || tblock.contains("mode=")
-                || tblock.contains("target=")
+            let Some(test_tag) = xml_open_tag(tblock) else {
+                return complex("malformed <test> opening tag");
+            };
+            let Some((test_name, test_attrs)) = xml_parse_open_tag(test_tag) else {
+                return complex("malformed <test> attributes");
+            };
+            let has_unsupported_attr = test_attrs
+                .iter()
+                .any(|(k, _)| matches!(*k, "qual" | "ignore_case" | "mode" | "target"));
+            if test_name != "test"
+                || xml_attr(&test_attrs, "name") != Some("family")
+                || xml_attr(&test_attrs, "compare") != Some("eq")
+                || has_unsupported_attr
                 || tblock.matches("<string>").count() != 1
             {
                 return complex("unsupported <test> condition (only family == string supported)");
@@ -1202,22 +1293,50 @@ fn classify_external_matrix_rule(
     }
 }
 
-/// Computes the effective horizontal width percentage in Fontconfig filename sort order.
+/// Computes the effective horizontal width percentage in Fontconfig filename sort order,
+/// respecting `Global` vs `Families` rule scopes.
 pub fn effective_width_percent(
     managed: &WidthStatus,
     external_rules: &[ExternalMatrixRule],
 ) -> Option<u8> {
-    let mut entries: Vec<(&str, Option<u8>)> = Vec::new();
-    if managed.config_present && !managed.conflict {
-        entries.push((FONTCONFIG_WIDTH_FILE, Some(managed.width_percent)));
+    let mut sorted: Vec<&ExternalMatrixRule> = external_rules
+        .iter()
+        .filter(|rule| rule.width_percent.is_some())
+        .collect();
+    sorted.sort_by(|a, b| a.file.cmp(&b.file));
+
+    if !managed.config_present || managed.conflict {
+        return sorted
+            .into_iter()
+            .rfind(|rule| rule.kind == ExternalRuleKind::SimpleGlobalWidth)
+            .and_then(|rule| rule.width_percent);
     }
-    for rule in external_rules {
-        if rule.width_percent.is_some() {
-            entries.push((rule.file.as_str(), rule.width_percent));
+
+    let mut effective = managed.width_percent;
+    for rule in sorted {
+        if rule.file.as_str() <= FONTCONFIG_WIDTH_FILE {
+            continue;
+        }
+        let Some(pct) = rule.width_percent else {
+            continue;
+        };
+        match (managed.scope, rule.kind) {
+            (_, ExternalRuleKind::SimpleGlobalWidth) => {
+                effective = pct;
+            }
+            (FontsWidthScope::Families, ExternalRuleKind::SimpleFamilyWidth)
+                if !managed.families.is_empty()
+                    && managed
+                        .families
+                        .iter()
+                        .all(|mf| rule.families.iter().any(|rf| rf.eq_ignore_ascii_case(mf))) =>
+            {
+                effective = pct;
+            }
+            _ => {}
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    entries.last().and_then(|(_, pct)| *pct)
+    Some(effective)
 }
 
 fn validate_conf_filename(filename: &str) -> Result<()> {
@@ -1470,29 +1589,45 @@ pub fn restore_external_width_rule(
             "cannot restore '{filename}': a file already exists at that path"
         )));
     }
-    write_atomic(&target_path, &original_bytes, 0o644)?;
-    let check_bytes = read_optional_regular(&target_path)?
-        .ok_or_else(|| FontError::Io("restored file verification failed".into()))?;
-    if ltk_core::sha256_hex(&check_bytes) != manifest.original_sha256 {
-        return Err(FontError::Io("restored file SHA-256 mismatch".into()));
-    }
-    let manager = FontconfigWidthManager::new(config_home.to_path_buf());
-    if !manifest.had_previous_managed {
-        if let Ok(cur) = manager.status() {
-            if cur.config_present
-                && !cur.conflict
-                && cur.width_percent == manifest.migrated_percent
-                && cur.scope == manifest.migrated_scope
-                && cur.families == manifest.migrated_families
-            {
-                let _ = manager.apply(100);
-            }
-        }
+    let prev_managed_plan = if !manifest.had_previous_managed {
+        None
     } else if let (Some(prev_pct), Some(prev_scope)) = (
         manifest.previous_managed_percent,
         manifest.previous_managed_scope,
     ) {
-        let _ = manager.apply_scoped(prev_pct, prev_scope, &manifest.previous_managed_families);
+        Some((prev_pct, prev_scope))
+    } else {
+        return Err(FontError::Conflict(
+            "takeover manifest missing previous managed state".into(),
+        ));
+    };
+    let manager = FontconfigWidthManager::new(config_home.to_path_buf());
+    let cur = manager.status()?;
+    let matches_migrated = cur.config_present
+        && !cur.conflict
+        && cur.width_percent == manifest.migrated_percent
+        && cur.scope == manifest.migrated_scope
+        && cur.families == manifest.migrated_families;
+
+    write_atomic(&target_path, &original_bytes, 0o644)?;
+    let check_bytes = read_optional_regular(&target_path)?
+        .ok_or_else(|| FontError::Io("restored file verification failed".into()))?;
+    if ltk_core::sha256_hex(&check_bytes) != manifest.original_sha256 {
+        let _ = fs::remove_file(&target_path);
+        return Err(FontError::Io("restored file SHA-256 mismatch".into()));
+    }
+    let restore_managed_res = if !matches_migrated {
+        Ok(())
+    } else if let Some((prev_pct, prev_scope)) = prev_managed_plan {
+        manager
+            .apply_scoped(prev_pct, prev_scope, &manifest.previous_managed_families)
+            .map(|_| ())
+    } else {
+        manager.apply(100).map(|_| ())
+    };
+    if let Err(err) = restore_managed_res {
+        let _ = fs::remove_file(&target_path);
+        return Err(err);
     }
     let _ = fs::remove_file(&backup_full);
     let _ = fs::remove_file(&mpath);
@@ -1943,6 +2078,201 @@ mod tests {
         assert!(restore_external_width_rule(&home, "99-evil.conf").is_err());
         assert!(outside_secret.exists());
         assert!(!conf_dir.join("99-evil.conf").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn classify_preserves_apostrophes_and_handles_single_quoted_attrs() {
+        let xml = r#"<fontconfig>
+  <match target='font'>
+    <test name='family' compare='eq'>
+      <string>O'Reilly Sans</string>
+    </test>
+    <edit name='matrix' mode='assign'>
+      <matrix>
+        <double>0.85</double><double>0</double>
+        <double>0</double><double>1</double>
+      </matrix>
+    </edit>
+  </match>
+</fontconfig>"#;
+        let rule = classify_external_matrix_rule("99-oreilly.conf", xml, "abc".into(), true);
+        assert_eq!(rule.kind, ExternalRuleKind::SimpleFamilyWidth);
+        assert_eq!(rule.width_percent, Some(85));
+        assert_eq!(rule.families, vec!["O'Reilly Sans".to_string()]);
+    }
+
+    #[test]
+    fn effective_width_percent_respects_scopes() {
+        let yahei_ext = ExternalMatrixRule {
+            file: "99-yahei-width.conf".into(),
+            kind: ExternalRuleKind::SimpleFamilyWidth,
+            width_percent: Some(90),
+            families: vec!["Microsoft YaHei".into()],
+            sha256: "a".into(),
+            overrides_managed: true,
+            reason: None,
+        };
+        let global_ext = ExternalMatrixRule {
+            file: "99-global-width.conf".into(),
+            kind: ExternalRuleKind::SimpleGlobalWidth,
+            width_percent: Some(92),
+            families: Vec::new(),
+            sha256: "b".into(),
+            overrides_managed: true,
+            reason: None,
+        };
+
+        let global_managed = WidthStatus {
+            width_percent: 85,
+            scope: FontsWidthScope::Global,
+            families: Vec::new(),
+            config_present: true,
+            conflict: false,
+            external_matrix_rules: vec!["99-yahei-width.conf".into()],
+        };
+        assert_eq!(
+            effective_width_percent(&global_managed, std::slice::from_ref(&yahei_ext)),
+            Some(85)
+        );
+        assert_eq!(
+            effective_width_percent(&global_managed, &[yahei_ext.clone(), global_ext.clone()]),
+            Some(92)
+        );
+
+        let ubuntu_managed = WidthStatus {
+            width_percent: 85,
+            scope: FontsWidthScope::Families,
+            families: vec!["Ubuntu".into()],
+            config_present: true,
+            conflict: false,
+            external_matrix_rules: vec!["99-yahei-width.conf".into()],
+        };
+        assert_eq!(
+            effective_width_percent(&ubuntu_managed, std::slice::from_ref(&yahei_ext)),
+            Some(85)
+        );
+        assert_eq!(
+            effective_width_percent(&ubuntu_managed, std::slice::from_ref(&global_ext)),
+            Some(92)
+        );
+
+        let yahei_managed = WidthStatus {
+            width_percent: 85,
+            scope: FontsWidthScope::Families,
+            families: vec!["microsoft yahei".into()],
+            config_present: true,
+            conflict: false,
+            external_matrix_rules: vec!["99-yahei-width.conf".into()],
+        };
+        assert_eq!(
+            effective_width_percent(&yahei_managed, std::slice::from_ref(&yahei_ext)),
+            Some(90)
+        );
+
+        let absent = WidthStatus {
+            width_percent: 100,
+            scope: FontsWidthScope::Global,
+            families: Vec::new(),
+            config_present: false,
+            conflict: false,
+            external_matrix_rules: Vec::new(),
+        };
+        assert_eq!(
+            effective_width_percent(&absent, std::slice::from_ref(&yahei_ext)),
+            None
+        );
+        assert_eq!(effective_width_percent(&absent, &[global_ext]), Some(92));
+    }
+
+    #[test]
+    fn restore_skips_overwriting_drifted_managed_file_and_restores_when_unchanged() {
+        let home = temp_home("width-restore-drift");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+
+        let manager = FontconfigWidthManager::new(home.clone());
+        assert!(manager
+            .apply_scoped(80, FontsWidthScope::Families, &["Ubuntu".to_string()])
+            .is_ok());
+
+        let yahei_xml = r#"<fontconfig><match target="font"><test name="family" compare="eq"><string>Microsoft YaHei</string></test><edit name="matrix" mode="assign"><matrix><double>0.90</double><double>0</double><double>0</double><double>1.00</double></matrix></edit></match></fontconfig>"#;
+        let yahei = conf_dir.join("99-yahei-width.conf");
+        assert!(fs::write(&yahei, yahei_xml).is_ok());
+        assert!(takeover_external_width_rule(&home, "99-yahei-width.conf", None).is_ok());
+
+        // Drift: user changes the managed file after takeover.
+        assert!(manager.apply(75).is_ok());
+        let restored = match restore_external_width_rule(&home, "99-yahei-width.conf") {
+            Ok(res) => res,
+            Err(e) => panic!("restore failed: {e}"),
+        };
+        assert_eq!(restored.status.width_percent, 75);
+        assert_eq!(restored.status.scope, FontsWidthScope::Global);
+        assert_eq!(fs::read_to_string(&yahei).unwrap_or_default(), yahei_xml);
+        assert!(list_takeovers(&home).unwrap_or_default().is_empty());
+
+        // Clean round-trip without drift restores the previous managed 80% Ubuntu rule.
+        assert!(manager
+            .apply_scoped(80, FontsWidthScope::Families, &["Ubuntu".to_string()])
+            .is_ok());
+        assert!(takeover_external_width_rule(&home, "99-yahei-width.conf", None).is_ok());
+        let restored_clean = match restore_external_width_rule(&home, "99-yahei-width.conf") {
+            Ok(res) => res,
+            Err(e) => panic!("clean restore failed: {e}"),
+        };
+        assert_eq!(restored_clean.status.width_percent, 80);
+        assert_eq!(restored_clean.status.scope, FontsWidthScope::Families);
+        assert_eq!(restored_clean.status.families, vec!["Ubuntu".to_string()]);
+        assert!(list_takeovers(&home).unwrap_or_default().is_empty());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restore_keeps_backup_and_manifest_on_corrupt_previous_state() {
+        let home = temp_home("width-restore-corrupt");
+        let conf_dir = home.join("fontconfig").join("conf.d");
+        assert!(fs::create_dir_all(&conf_dir).is_ok());
+        let yahei_xml = r#"<fontconfig><match target="font"><test name="family" compare="eq"><string>Microsoft YaHei</string></test><edit name="matrix" mode="assign"><matrix><double>0.90</double><double>0</double><double>0</double><double>1.00</double></matrix></edit></match></fontconfig>"#;
+        let yahei = conf_dir.join("99-yahei-width.conf");
+        assert!(fs::write(&yahei, yahei_xml).is_ok());
+        let taken = match takeover_external_width_rule(&home, "99-yahei-width.conf", None) {
+            Ok(res) => res,
+            Err(e) => panic!("takeover failed: {e}"),
+        };
+        let mut bad_manifest = taken.manifest;
+        bad_manifest.had_previous_managed = true;
+        bad_manifest.previous_managed_percent = None;
+        bad_manifest.previous_managed_scope = None;
+        let mpath = manifest_path(&home, "99-yahei-width.conf");
+        assert!(fs::write(
+            &mpath,
+            serde_json::to_vec(&bad_manifest).unwrap_or_default()
+        )
+        .is_ok());
+
+        assert!(restore_external_width_rule(&home, "99-yahei-width.conf").is_err());
+        assert!(!yahei.exists());
+        assert!(mpath.exists());
+        assert!(takeover_dir(&home)
+            .join("99-yahei-width.conf.orig")
+            .exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gtk_status_does_not_follow_symlinks() {
+        let home = temp_home("gtk-symlink");
+        let target = home.join("real.css");
+        assert!(fs::write(&target, b"/* user css */").is_ok());
+        let gtk3_dir = home.join("gtk-3.0");
+        assert!(fs::create_dir_all(&gtk3_dir).is_ok());
+        assert!(std::os::unix::fs::symlink(&target, gtk3_dir.join("gtk.css")).is_ok());
+        let manager = GtkCssManager::new(home.clone());
+        // read_optional_regular refuses symlinks before constructing status.
+        assert!(manager.status().is_err());
+        assert!(!regular_file_exists_nofollow(&gtk3_dir.join("gtk.css")));
+        assert!(regular_file_exists_nofollow(&target));
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -1,9 +1,16 @@
 //! Platform abstraction traits and live Linux/GNOME Wayland capability probing.
 
 pub mod compat;
+pub mod touchpad;
 pub use compat::{
     build_compatibility_report, probe_gnome_extension, read_extension_version, CompatibilityEntry,
     CompatibilityReport, ExtensionVersionStatus, MatrixSupport,
+};
+pub use touchpad::{
+    apply_gnome_touchpad_patch, is_touchpad_name, probe_touchpad_devices, probe_touchpad_report,
+    read_gnome_touchpad_settings, GestureSensitivityConfig, GnomeTouchpadSettings,
+    ScrollInertiaConfig, TouchpadDeviceInfo, TouchpadProbeReport, TouchpadSettingsPatch,
+    GNOME_TOUCHPAD_SCHEMA, MAX_TOUCHPAD_DEVICES,
 };
 
 use serde::{Deserialize, Serialize};

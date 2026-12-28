@@ -5,19 +5,34 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+description = "Unified Slint desktop hub, module catalog, and UI shell abstraction for LinuxToolKit"
 publish.workspace = true
 
 [features]
 default = []
-desktop-gui = ["dep:slint", "dep:ksni"]
+desktop-gui = ["dep:slint", "dep:ksni", "dep:clap"]
 gpu-renderer = ["desktop-gui", "slint/renderer-femtovg"]
 
 [dependencies]
+ltk-core.workspace = true
 ltk-platform.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 slint = { workspace = true, optional = true }
 ksni = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[[bin]]
+name = "ltk-hub"
+path = "src/bin/hub.rs"
+required-features = ["desktop-gui"]

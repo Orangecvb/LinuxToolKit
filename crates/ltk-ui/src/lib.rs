@@ -1,5 +1,7 @@
 //! UI shell abstraction layer decoupling core/daemon from the chosen Rust GUI toolkit.
 
+pub mod catalog;
+
 use ltk_platform::PlatformCapabilities;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

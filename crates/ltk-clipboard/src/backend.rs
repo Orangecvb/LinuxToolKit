@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUBPROCESS_OUTPUT: u64 = 4 * 1024 * 1024;
+const MAX_MIME_LIST_OUTPUT: u64 = 64 * 1024;
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
@@ -109,6 +110,15 @@ fn command_in_path(name: &str) -> bool {
 }
 
 fn run_with_timeout(prog: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>> {
+    run_with_timeout_limit(prog, args, stdin_bytes, MAX_SUBPROCESS_OUTPUT)
+}
+
+fn run_with_timeout_limit(
+    prog: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    max_output: u64,
+) -> Result<Vec<u8>> {
     let mut child = Command::new(prog)
         .args(args)
         .stdin(if stdin_bytes.is_some() {
@@ -126,10 +136,11 @@ fn run_with_timeout(prog: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Re
     let stdin_pipe = child.stdin.take();
 
     let (stdout_buf, stderr_buf, status) = std::thread::scope(|s| {
+        let cap = max_output.saturating_add(1);
         let out_h = s.spawn(move || {
             let mut buf = Vec::new();
             if let Some(p) = stdout_pipe {
-                let _ = p.take(MAX_SUBPROCESS_OUTPUT).read_to_end(&mut buf);
+                let _ = p.take(cap).read_to_end(&mut buf);
             }
             buf
         });
@@ -181,6 +192,11 @@ fn run_with_timeout(prog: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Re
         } else {
             format!("{prog} failed: {err_txt}")
         }));
+    }
+    if stdout_buf.len() as u64 > max_output {
+        return Err(ClipboardError::InvalidInput(format!(
+            "{prog} output exceeded {max_output} byte safety limit"
+        )));
     }
     Ok(stdout_buf)
 }
@@ -310,6 +326,18 @@ pub fn probe_clipboard_backend() -> ClipboardBackendProbe {
     }
 }
 
+/// Returns the first MIME type signaling a password manager or secret payload.
+pub fn detect_password_hint_mime(types: &[String]) -> Option<String> {
+    types.iter().find_map(|mime| {
+        let trimmed = mime.trim();
+        if crate::privacy::PrivacyGuard::is_password_mime_hint(trimmed) {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 /// Active Linux clipboard backend selected from live desktop capability probing.
 #[derive(Debug, Clone)]
 pub struct SelectedClipboardBackend {
@@ -375,6 +403,40 @@ impl SelectedClipboardBackend {
         }
     }
 
+    /// Lists MIME types / targets currently offered by the desktop clipboard (bounded to 64 KiB).
+    pub fn list_mime_types(&self) -> Result<Vec<String>> {
+        let bytes = match self.probe.backend_kind {
+            BackendKind::WlrDataControl => {
+                run_with_timeout_limit("wl-paste", &["--list-types"], None, MAX_MIME_LIST_OUTPUT)?
+            }
+            BackendKind::X11Selection if self.probe.has_xclip => run_with_timeout_limit(
+                "xclip",
+                &["-o", "-selection", "clipboard", "-t", "TARGETS"],
+                None,
+                MAX_MIME_LIST_OUTPUT,
+            )?,
+            BackendKind::X11Selection => {
+                return Err(ClipboardError::BackendUnavailable(
+                    "xsel does not support listing clipboard TARGETS".to_string(),
+                ));
+            }
+            BackendKind::PortalSessionRequired | BackendKind::ManualOnly => {
+                return Err(ClipboardError::BackendUnavailable(
+                    self.probe
+                        .warning
+                        .clone()
+                        .unwrap_or_else(|| "clipboard backend cannot list MIME types".to_string()),
+                ));
+            }
+        };
+        Ok(String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Writes UTF-8 text to the desktop clipboard if the active backend permits direct writes.
     pub fn write_text(&self, text: &str) -> Result<()> {
         let (prog, args): (&str, &[&str]) = match self.probe.backend_kind {
@@ -396,6 +458,56 @@ impl SelectedClipboardBackend {
         let _ = run_with_timeout(prog, args, Some(text.as_bytes()))?;
         Ok(())
     }
+
+    /// Writes a validated `text/uri-list` payload (`file://` URIs only, no CR/LF/NUL injection).
+    pub fn write_uri_list(&self, uris: &[String]) -> Result<()> {
+        if uris.is_empty() {
+            return Err(ClipboardError::InvalidInput(
+                "URI list cannot be empty".to_string(),
+            ));
+        }
+        let mut validated = Vec::with_capacity(uris.len());
+        for uri in uris {
+            if uri.contains('\r') || uri.contains('\n') || uri.contains('\0') {
+                return Err(ClipboardError::InvalidInput(
+                    "URI contains forbidden CR/LF/NUL characters".to_string(),
+                ));
+            }
+            let trimmed = uri.trim();
+            if !trimmed.starts_with("file://") {
+                return Err(ClipboardError::InvalidInput(format!(
+                    "only file:// URIs are allowed in text/uri-list: '{trimmed}'"
+                )));
+            }
+            validated.push(trimmed);
+        }
+
+        let (prog, args): (&str, &[&str]) = match self.probe.backend_kind {
+            BackendKind::WlrDataControl => ("wl-copy", &["--type", "text/uri-list"]),
+            BackendKind::X11Selection if self.probe.has_xclip => (
+                "xclip",
+                &["-selection", "clipboard", "-t", "text/uri-list", "-i"],
+            ),
+            BackendKind::X11Selection => {
+                return Err(ClipboardError::BackendUnavailable(
+                    "xsel does not support writing text/uri-list MIME type".to_string(),
+                ));
+            }
+            BackendKind::PortalSessionRequired | BackendKind::ManualOnly => {
+                return Err(ClipboardError::BackendUnavailable(
+                    self.probe
+                        .warning
+                        .clone()
+                        .unwrap_or_else(|| "clipboard backend cannot write directly".to_string()),
+                ));
+            }
+        };
+
+        let mut body = validated.join("\r\n");
+        body.push_str("\r\n");
+        let _ = run_with_timeout(prog, args, Some(body.as_bytes()))?;
+        Ok(())
+    }
 }
 
 impl ClipboardBackend for SelectedClipboardBackend {
@@ -410,5 +522,84 @@ impl ClipboardBackend for SelectedClipboardBackend {
 
     fn can_monitor(&self) -> bool {
         self.probe.can_monitor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manual_backend() -> SelectedClipboardBackend {
+        SelectedClipboardBackend::from_probe(ClipboardBackendProbe {
+            backend_kind: BackendKind::ManualOnly,
+            backend_name: "manual-only".to_string(),
+            session_kind: SessionKind::Unknown,
+            desktop: None,
+            has_wlr_data_control: false,
+            has_ext_data_control: false,
+            has_wl_clipboard_tools: false,
+            has_xclip: false,
+            has_xsel: false,
+            has_portal_clipboard: false,
+            can_monitor: false,
+            can_direct_io: false,
+            warning: None,
+        })
+    }
+
+    #[test]
+    fn detects_password_manager_mime_hints() {
+        let normal = vec!["text/plain".to_string(), "UTF8_STRING".to_string()];
+        assert_eq!(detect_password_hint_mime(&normal), None);
+
+        let kde = vec![
+            "text/plain".to_string(),
+            "X-KDE-PasswordManagerHint".to_string(),
+        ];
+        assert_eq!(
+            detect_password_hint_mime(&kde).as_deref(),
+            Some("X-KDE-PasswordManagerHint")
+        );
+
+        let gnome = vec!["org.gnome.keyring.item".to_string()];
+        assert_eq!(
+            detect_password_hint_mime(&gnome).as_deref(),
+            Some("org.gnome.keyring.item")
+        );
+
+        let app_pw = vec!["application/x-password".to_string()];
+        assert_eq!(
+            detect_password_hint_mime(&app_pw).as_deref(),
+            Some("application/x-password")
+        );
+    }
+
+    #[test]
+    fn write_uri_list_validates_scheme_and_control_chars() {
+        let backend = manual_backend();
+        assert!(matches!(
+            backend.write_uri_list(&[]),
+            Err(ClipboardError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.write_uri_list(&["file:///tmp/a\nfile:///tmp/b".to_string()]),
+            Err(ClipboardError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.write_uri_list(&["file:///tmp/a\r".to_string()]),
+            Err(ClipboardError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.write_uri_list(&["file:///tmp/a\0".to_string()]),
+            Err(ClipboardError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.write_uri_list(&["https://example.invalid/file".to_string()]),
+            Err(ClipboardError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.write_uri_list(&["file:///tmp/safe.txt".to_string()]),
+            Err(ClipboardError::BackendUnavailable(_))
+        ));
     }
 }

@@ -586,22 +586,37 @@ impl ClipboardHistory {
         removed
     }
 
-    /// Enforces recycle-bin retention, active retention, `max_items`, and `max_total_bytes`.
+    /// Returns `true` if any stored sensitive item has exceeded `policy.sensitive_ttl_secs`.
+    pub fn has_expired_sensitive(&self, policy: &ClipboardPolicy, now: u64) -> bool {
+        if policy.sensitive_ttl_secs == 0 {
+            return false;
+        }
+        self.items.iter().any(|item| {
+            item.is_sensitive && now.saturating_sub(item.updated_at) >= policy.sensitive_ttl_secs
+        })
+    }
+
+    /// Enforces recycle-bin retention, sensitive-item TTL, active retention, `max_items`, and `max_total_bytes`.
     ///
-    /// Favorited items are protected from automatic expiration and capacity eviction.
+    /// Favorited items are protected from normal active expiration and capacity eviction,
+    /// but sensitive items still expire once `sensitive_ttl_secs` has elapsed.
     pub fn enforce_limits(&mut self, policy: &ClipboardPolicy, now: u64) -> usize {
         let mut evicted = 0usize;
 
-        // 1. Expire recycle bin entries past recycle_retention_secs.
+        // 1. Expire recycle bin entries past recycle_retention_secs, sensitive entries past sensitive_ttl_secs,
+        // and non-favorite active entries past retention_secs.
         let mut kept = Vec::with_capacity(self.items.len());
         for mut item in self.items.drain(..) {
             let expired_bin = item
                 .deleted_at
                 .is_some_and(|ts| now.saturating_sub(ts) > policy.recycle_retention_secs);
+            let expired_sensitive = item.is_sensitive
+                && policy.sensitive_ttl_secs > 0
+                && now.saturating_sub(item.updated_at) >= policy.sensitive_ttl_secs;
             let expired_active = item.deleted_at.is_none()
                 && !item.favorite
                 && now.saturating_sub(item.updated_at) > policy.retention_secs;
-            if expired_bin || expired_active {
+            if expired_bin || expired_sensitive || expired_active {
                 item.wipe();
                 evicted += 1;
             } else {
@@ -861,5 +876,57 @@ mod tests {
         let imported2 = hist2.import_items(vec![forged_secret], &policy_allow, true, now);
         assert!(matches!(imported2, Ok(1)));
         assert!(hist2.items[0].is_sensitive);
+    }
+
+    #[test]
+    fn sensitive_items_expire_after_ttl_even_when_favorited() {
+        let now = 1_700_000_000u64;
+        let policy = ClipboardPolicy {
+            store_sensitive: true,
+            sensitive_ttl_secs: 300,
+            ..ClipboardPolicy::default()
+        };
+        let mut hist = ClipboardHistory::new();
+        let outcome = hist.record(
+            ClipboardPayload::Text {
+                text: "password=super_secret_token_123456".to_string(),
+                mime: "text/plain".to_string(),
+            },
+            None,
+            true,
+            &policy,
+            now,
+        );
+        let Ok(outcome) = outcome else {
+            panic!("expected sensitive record to succeed");
+        };
+        assert!(hist.set_favorite(outcome.item_id, true).is_ok());
+
+        // Still alive just before TTL expires.
+        assert_eq!(hist.enforce_limits(&policy, now + 299), 0);
+        assert_eq!(hist.items.len(), 1);
+
+        // Disabling TTL keeps the item alive.
+        let no_ttl_policy = ClipboardPolicy {
+            sensitive_ttl_secs: 0,
+            ..policy.clone()
+        };
+        assert_eq!(hist.enforce_limits(&no_ttl_policy, now + 1000), 0);
+        assert_eq!(hist.items.len(), 1);
+
+        // At TTL boundary, even a favorited sensitive item is evicted.
+        assert_eq!(hist.enforce_limits(&policy, now + 300), 1);
+        assert!(hist.items.is_empty());
+
+        // Existing serialized policies without sensitive_ttl_secs deserialize with the default.
+        let mut json = serde_json::to_value(&policy).unwrap_or_default();
+        if let Some(obj) = json.as_object_mut() {
+            obj.remove("sensitive_ttl_secs");
+        }
+        let roundtrip: std::result::Result<ClipboardPolicy, _> = serde_json::from_value(json);
+        assert_eq!(
+            roundtrip.ok().map(|p| p.sensitive_ttl_secs),
+            Some(crate::types::DEFAULT_SENSITIVE_TTL_SECS)
+        );
     }
 }

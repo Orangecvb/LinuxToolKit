@@ -50,6 +50,12 @@ pub struct AppConfig {
     /// System font selection and advanced font settings (C006 `P8-T01-R04`/`P8-T01-R05`).
     #[serde(default)]
     pub fonts: FontsConfig,
+    /// Touchpad kinematics, inertia, and palm-suppression settings.
+    #[serde(default)]
+    pub touchpad: TouchpadConfig,
+    /// Local automation workflow and script execution settings.
+    #[serde(default)]
+    pub automation: AutomationConfig,
     /// Unified global shortcut bindings (`action_id -> accelerator`).
     #[serde(default = "default_shortcuts")]
     pub shortcuts: BTreeMap<String, String>,
@@ -69,6 +75,8 @@ impl Default for AppConfig {
             tray: TrayConfig::default(),
             nearby: NearbyConfig::default(),
             fonts: FontsConfig::default(),
+            touchpad: TouchpadConfig::default(),
+            automation: AutomationConfig::default(),
             shortcuts: default_shortcuts(),
             modules: BTreeMap::new(),
         }
@@ -338,6 +346,70 @@ impl Default for FontsConfig {
     }
 }
 
+/// Touchpad kinematics and palm-suppression settings (backwards-compatible v3 section).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchpadConfig {
+    /// Whether opt-in touchpad enhancements are enabled (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Scroll sensitivity percentage (`25..=300`, default `100`).
+    #[serde(default = "default_sensitivity_pct")]
+    pub scroll_sensitivity_pct: u16,
+    /// Gesture sensitivity percentage (`25..=300`, default `100`).
+    #[serde(default = "default_sensitivity_pct")]
+    pub gesture_sensitivity_pct: u16,
+    /// Whether synthetic scroll inertia is enabled (default `false`).
+    #[serde(default)]
+    pub inertia_enabled: bool,
+    /// Whether edge palm suppression is enabled (default `true`).
+    #[serde(default = "default_true")]
+    pub palm_suppression: bool,
+}
+
+fn default_sensitivity_pct() -> u16 {
+    100
+}
+
+impl Default for TouchpadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scroll_sensitivity_pct: default_sensitivity_pct(),
+            gesture_sensitivity_pct: default_sensitivity_pct(),
+            inertia_enabled: false,
+            palm_suppression: true,
+        }
+    }
+}
+
+/// Local automation engine settings (backwards-compatible v3 section).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationConfig {
+    /// Whether the automation module is enabled (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether automation actions may send desktop notifications (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_notifications: bool,
+    /// Execution timeout for Lua scripts in milliseconds (`100..=30000`, default `2000`).
+    #[serde(default = "default_lua_timeout_ms")]
+    pub lua_timeout_ms: u64,
+}
+
+fn default_lua_timeout_ms() -> u64 {
+    2_000
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_notifications: true,
+            lua_timeout_ms: default_lua_timeout_ms(),
+        }
+    }
+}
+
 /// Authorization mode for the privileged `ltk-nearby-helper` (keep-network send path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -539,6 +611,25 @@ impl AppConfig {
         if self.fonts.letter_spacing_tenths_px > 40 {
             return Err(CoreError::ConfigParse(
                 "fonts.letter_spacing_tenths_px must be 0..=40 (0..=4.0px)".into(),
+            ));
+        }
+
+        // Validate touchpad sensitivity bounds.
+        if !(25..=300).contains(&self.touchpad.scroll_sensitivity_pct) {
+            return Err(CoreError::ConfigParse(
+                "touchpad.scroll_sensitivity_pct must be 25..=300".into(),
+            ));
+        }
+        if !(25..=300).contains(&self.touchpad.gesture_sensitivity_pct) {
+            return Err(CoreError::ConfigParse(
+                "touchpad.gesture_sensitivity_pct must be 25..=300".into(),
+            ));
+        }
+
+        // Validate automation script timeout bounds.
+        if !(100..=30_000).contains(&self.automation.lua_timeout_ms) {
+            return Err(CoreError::ConfigParse(
+                "automation.lua_timeout_ms must be 100..=30000".into(),
             ));
         }
 
@@ -1263,6 +1354,81 @@ letter_spacing_tenths_px = 5
         cfg.fonts.width_percent = 100;
         cfg.fonts.width_families = Vec::new();
         assert!(cfg.validate().is_ok());
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn touchpad_and_automation_backwards_compat_and_validation() {
+        let path = temp_config_path("touchpad-automation");
+        if let Some(parent) = path.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+        }
+        // Existing v3 config without [touchpad] or [automation] loads cleanly with defaults.
+        let legacy = r#"
+schema_version = 3
+[general]
+language = "en-US"
+theme = "system"
+log_level = "info"
+allow_network = false
+"#;
+        assert!(std::fs::write(&path, legacy).is_ok());
+        let report = match ConfigStore::new(&path).load() {
+            Ok(r) => r,
+            Err(e) => panic!("load legacy v3 config: {e}"),
+        };
+        assert_eq!(report.migrated_from, None);
+        assert_eq!(report.config.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(!report.config.touchpad.enabled);
+        assert_eq!(report.config.touchpad.scroll_sensitivity_pct, 100);
+        assert_eq!(report.config.touchpad.gesture_sensitivity_pct, 100);
+        assert!(!report.config.touchpad.inertia_enabled);
+        assert!(report.config.touchpad.palm_suppression);
+        assert!(!report.config.automation.enabled);
+        assert!(report.config.automation.allow_notifications);
+        assert_eq!(report.config.automation.lua_timeout_ms, 2_000);
+
+        // Partial sections fill remaining defaults.
+        let partial = r#"
+schema_version = 3
+[touchpad]
+enabled = true
+scroll_sensitivity_pct = 150
+[automation]
+enabled = true
+"#;
+        assert!(std::fs::write(&path, partial).is_ok());
+        let partial_report = match ConfigStore::new(&path).load() {
+            Ok(r) => r,
+            Err(e) => panic!("load partial v3 config: {e}"),
+        };
+        assert!(partial_report.config.touchpad.enabled);
+        assert_eq!(partial_report.config.touchpad.scroll_sensitivity_pct, 150);
+        assert_eq!(partial_report.config.touchpad.gesture_sensitivity_pct, 100);
+        assert!(partial_report.config.touchpad.palm_suppression);
+        assert!(partial_report.config.automation.enabled);
+        assert!(partial_report.config.automation.allow_notifications);
+        assert_eq!(partial_report.config.automation.lua_timeout_ms, 2_000);
+
+        // Out-of-range values fail validation.
+        let mut cfg = AppConfig::default();
+        cfg.touchpad.scroll_sensitivity_pct = 24;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.touchpad.gesture_sensitivity_pct = 301;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.automation.lua_timeout_ms = 99;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.automation.lua_timeout_ms = 30_001;
+        assert!(cfg.validate().is_err());
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);

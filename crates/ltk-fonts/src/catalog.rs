@@ -231,6 +231,49 @@ impl FontCatalog {
         }
         out
     }
+    /// Returns faces that advertise Chinese language support or carry CJK characters in their family name.
+    pub fn filter_chinese(&self) -> Vec<&FontFace> {
+        self.faces
+            .iter()
+            .filter(|face| {
+                face.supports_chinese
+                    || contains_cjk_char(&face.family)
+                    || face.families.iter().any(|alias| contains_cjk_char(alias))
+            })
+            .collect()
+    }
+
+    /// Returns faces classified as monospace via Fontconfig spacing (`100`/`110`) or family naming.
+    pub fn filter_monospace(&self) -> Vec<&FontFace> {
+        self.faces
+            .iter()
+            .filter(|face| {
+                matches!(face.spacing, Some(100) | Some(110))
+                    || looks_monospace_name(&face.family)
+                    || face
+                        .families
+                        .iter()
+                        .any(|alias| looks_monospace_name(alias))
+            })
+            .collect()
+    }
+}
+
+fn contains_cjk_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{4e00}'..='\u{9fff}').contains(&c)
+            || ('\u{3400}'..='\u{4dbf}').contains(&c)
+            || ('\u{f900}'..='\u{faff}').contains(&c)
+    })
+}
+
+fn looks_monospace_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mono")
+        || lower.contains("console")
+        || lower.contains("consolas")
+        || lower.contains("courier")
+        || lower.contains("fixed")
 }
 
 fn mark_collections(faces: &mut [FontFace]) {
@@ -242,5 +285,86 @@ fn mark_collections(faces: &mut [FontFace]) {
         if counts.get(&face.file).copied().unwrap_or(0) > 1 {
             face.is_collection = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(
+        family: &str,
+        aliases: &[&str],
+        spacing: Option<u32>,
+        supports_chinese: bool,
+    ) -> FontFace {
+        FontFace {
+            file: format!("/usr/share/fonts/{family}.ttf"),
+            index: 0,
+            family: family.to_string(),
+            families: aliases.iter().map(|s| (*s).to_string()).collect(),
+            style: "Regular".to_string(),
+            weight: 80,
+            width: 100,
+            slant: 0,
+            spacing,
+            supports_chinese,
+            is_collection: false,
+        }
+    }
+
+    #[test]
+    fn filter_chinese_matches_lang_flag_and_cjk_names() {
+        let catalog = FontCatalog {
+            faces: vec![
+                face("Noto Sans CJK SC", &["Noto Sans CJK SC"], None, true),
+                face(
+                    "Microsoft YaHei",
+                    &["Microsoft YaHei", "微软雅黑"],
+                    None,
+                    false,
+                ),
+                face("思源黑体", &["思源黑体"], None, false),
+                face("Ubuntu", &["Ubuntu"], None, false),
+            ],
+        };
+        let names: Vec<&str> = catalog
+            .filter_chinese()
+            .into_iter()
+            .map(|f| f.family.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Noto Sans CJK SC", "Microsoft YaHei", "思源黑体"]
+        );
+    }
+
+    #[test]
+    fn filter_monospace_matches_spacing_and_mono_naming() {
+        let catalog = FontCatalog {
+            faces: vec![
+                face("Liberation Serif", &["Liberation Serif"], Some(100), false),
+                face("CharCell", &["CharCell"], Some(110), false),
+                face("JetBrains Mono", &["JetBrains Mono"], None, false),
+                face("Consolas", &["Consolas"], None, false),
+                face("Courier New", &["Courier New"], None, false),
+                face("Ubuntu", &["Ubuntu"], Some(0), false),
+            ],
+        };
+        let names: Vec<&str> = catalog
+            .filter_monospace()
+            .into_iter()
+            .map(|f| f.family.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Liberation Serif",
+                "CharCell",
+                "JetBrains Mono",
+                "Consolas",
+                "Courier New",
+            ]
+        );
     }
 }
