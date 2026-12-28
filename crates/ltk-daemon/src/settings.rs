@@ -5,6 +5,7 @@ use ltk_core::{
     create_backup, execute_data_removal, plan_data_removal, read_file_bounded_nofollow,
     restore_backup, validate_accelerator, write_atomic_private, write_atomic_private_file,
     AppPaths, ConfigStore, DataRemovalMode, ModuleConfig, RestoreConflictPolicy,
+    SingleInstanceLock,
 };
 use ltk_fonts::profile::FontProfile;
 use ltk_platform::{build_compatibility_report, probe_linux_capabilities};
@@ -468,6 +469,9 @@ pub(crate) fn dispatch(
                 .ok_or_else(|| format!("tray import file not found: {}", src.display()))?;
             let parsed = crate::desktop::validate_settings_bytes(&raw)
                 .map_err(|e| format!("invalid tray layout JSON: {e}"))?;
+            let _layout_lock =
+                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
+                    .map_err(|e| e.to_string())?;
             let layout_path = paths.config_dir.join(&cfg.tray.layout_file);
             if let Some(prev) = read_file_bounded_nofollow(&layout_path, MAX_TRAY_LAYOUT_BYTES)
                 .map_err(|e| e.to_string())?

@@ -37,6 +37,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wayland-client.workspace = true
+x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
 zeroize.workspace = true
 slint = { workspace = true, optional = true }
 ltk-clipboard-ui = { path = "../ltk-clipboard-ui", optional = true, features = ["desktop-gui"] }

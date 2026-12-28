@@ -28,6 +28,8 @@ pub enum SkipReason {
     Paused,
     /// Private mode is active; capture is paused and history/notifications are hidden.
     PrivateMode,
+    /// Passive capture has no verified live source while exclusions are active.
+    UnknownSourceWithExclusions,
     /// Source or target application matches the exclusion list.
     ExcludedApp {
         /// Matched application identifier.
@@ -56,6 +58,7 @@ impl std::fmt::Display for SkipReason {
         match self {
             Self::Paused => write!(f, "recording is paused"),
             Self::PrivateMode => write!(f, "private mode is active"),
+            Self::UnknownSourceWithExclusions => write!(f, "passive capture blocked: source application is unavailable while app exclusions are active"),
             Self::ExcludedApp { app_id } => write!(f, "excluded sensitive app '{app_id}'"),
             Self::PasswordHint { hint } => write!(f, "password manager hint '{hint}'"),
             Self::PasswordField => write!(f, "target input is a password field"),
@@ -119,6 +122,35 @@ impl PrivacyGuard {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Reports whether application rules require trustworthy event attribution.
+    pub fn has_configured_exclusions(&self) -> bool {
+        self.excluded_apps
+            .read()
+            .map(|apps| !apps.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Decides whether a backend capture can inspect MIME/data using the supplied live source.
+    /// A missing source cannot prove it is outside explicitly configured exclusions.
+    pub fn backend_source_skip(&self, source_app: Option<&str>) -> Option<SkipReason> {
+        if self.is_paused() {
+            return Some(SkipReason::Paused);
+        }
+        if self.is_private_mode() {
+            return Some(SkipReason::PrivateMode);
+        }
+        match source_app.map(str::trim).filter(|app| !app.is_empty()) {
+            Some(app) if self.is_app_excluded(app) => Some(SkipReason::ExcludedApp {
+                app_id: app.to_string(),
+            }),
+            Some(_) => None,
+            None if self.has_configured_exclusions() => {
+                Some(SkipReason::UnknownSourceWithExclusions)
+            }
+            None => None,
+        }
     }
 
     /// Adds an app identifier to the exclusion list (idempotent, case-insensitive).

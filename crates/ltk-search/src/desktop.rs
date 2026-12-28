@@ -5,10 +5,16 @@ use ltk_core::safe_fs::read_file_bounded_nofollow;
 use ltk_core::{write_atomic_private, CoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_STORE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DESKTOP_FILE_BYTES: u64 = 256 * 1024;
+const MAX_DESKTOP_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DESKTOP_SCAN_ENTRIES: usize = 4096;
 
 fn load_store_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     read_file_bounded_nofollow(path, MAX_STORE_FILE_BYTES).map_err(|err| match err {
@@ -57,14 +63,14 @@ pub struct CommandItem {
     /// Argument list.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Always `true` by default; dangerous commands must be confirmed.
+    /// Confirmation indicator in the stored format. The launcher always requires consent.
     pub requires_confirmation: bool,
 }
 
 impl CommandItem {
     /// Guards execution behind explicit confirmation.
     pub fn ensure_authorized(&self, confirmed: bool) -> Result<()> {
-        if self.requires_confirmation && !confirmed {
+        if !confirmed {
             return Err(SearchError::ConfirmationRequired(self.title.clone()));
         }
         Ok(())
@@ -98,7 +104,11 @@ impl CommandStore {
         let Some(bytes) = load_store_bytes(path)? else {
             return Ok(Self::default());
         };
-        Ok(serde_json::from_slice(&bytes)?)
+        let mut store: Self = serde_json::from_slice(&bytes)?;
+        for command in store.commands.values_mut() {
+            command.requires_confirmation = true;
+        }
+        Ok(store)
     }
 
     /// Saves commands atomically with `0o600` exclusive temp file.
@@ -271,23 +281,62 @@ fn strip_field_codes(exec: &str) -> String {
         .join(" ")
 }
 
-/// Scans XDG application directories for visible `.desktop` entries, deduplicating by `id`
-/// with later directories overriding earlier ones.
+fn read_desktop_entry(path: &Path, remaining_bytes: u64) -> Option<(Vec<u8>, bool)> {
+    // Exported application entries, including Flatpak launchers, can be regular-file symlinks.
+    // Inspect the descriptor as well so a concurrent replacement cannot introduce a special file.
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let limit = MAX_DESKTOP_FILE_BYTES.min(remaining_bytes);
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    let complete = bytes.len() as u64 <= limit;
+    Some((bytes, complete))
+}
+
+/// Scans XDG application directories for visible `.desktop` entries with bounded file reads
+/// and traversal. Later directories override earlier ones when deduplicating by `id`.
 pub fn scan_desktop_entries(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
     let mut by_id = BTreeMap::new();
-    for dir in dirs {
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
+    let mut visited = 0;
+    let mut remaining_bytes = MAX_DESKTOP_SCAN_BYTES;
+    'directories: for dir in dirs.iter().rev().take(32) {
+        let Ok(read_dir) = fs::read_dir(dir) else {
             continue;
         };
-        for item in read_dir.flatten() {
+        for item in read_dir {
+            if visited >= MAX_DESKTOP_SCAN_ENTRIES || remaining_bytes == 0 {
+                break 'directories;
+            }
+            visited += 1;
+            let Ok(item) = item else {
+                continue;
+            };
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Some(entry) = parse_desktop_entry(&path, &content) {
-                    by_id.insert(entry.id.clone(), entry);
-                }
+            let Some((bytes, complete)) = read_desktop_entry(&path, remaining_bytes) else {
+                continue;
+            };
+            remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
+            if !complete {
+                continue;
+            }
+            let Ok(content) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if let Some(entry) = parse_desktop_entry(&path, content) {
+                by_id.entry(entry.id.clone()).or_insert(entry);
             }
         }
     }
@@ -523,6 +572,20 @@ Keywords=folder;manager;explore;
             .get("c1")
             .is_some_and(|c| c.requires_confirmation)));
 
+        let mut imported = cmds;
+        if let Some(item) = imported.commands.get_mut("c1") {
+            item.requires_confirmation = false;
+            assert!(matches!(
+                item.ensure_authorized(false),
+                Err(SearchError::ConfirmationRequired(_))
+            ));
+        }
+        assert!(imported.save(&cmd_path).is_ok());
+        assert!(CommandStore::load(&cmd_path).is_ok_and(|s| s
+            .commands
+            .get("c1")
+            .is_some_and(|c| c.requires_confirmation)));
+
         let mut bms = BookmarkStore::default();
         bms.upsert(BookmarkItem {
             id: "b1".to_string(),
@@ -552,10 +615,21 @@ Keywords=folder;manager;explore;
         assert!(std::fs::write(sys_dir.join("arke.desktop"), sys_entry).is_ok());
         assert!(std::fs::write(usr_dir.join("arke.desktop"), usr_entry).is_ok());
 
+        let exported = base.join("exported.desktop");
+        let exported_entry = "[Desktop Entry]\nType=Application\nName=Exported\nExec=exported\n";
+        assert!(fs::write(&exported, exported_entry).is_ok());
+        assert!(std::os::unix::fs::symlink(&exported, usr_dir.join("exported.desktop")).is_ok());
+        assert!(fs::create_dir(usr_dir.join("directory.desktop")).is_ok());
+        let mut oversized =
+            b"[Desktop Entry]\nType=Application\nName=Oversized\nExec=oversized\n".to_vec();
+        oversized.resize(MAX_DESKTOP_FILE_BYTES as usize + 1, b' ');
+        assert!(fs::write(usr_dir.join("oversized.desktop"), oversized).is_ok());
+
         let list = scan_desktop_entries(&[sys_dir, usr_dir]);
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Arke User");
         assert_eq!(list[0].exec, "arke --custom");
+        assert_eq!(list[1].id, "exported");
 
         let _ = std::fs::remove_dir_all(&base);
     }

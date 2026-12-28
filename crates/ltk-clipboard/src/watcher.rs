@@ -1,20 +1,24 @@
 //! Event-driven passive clipboard watcher adapter and rate limiting.
 //!
-//! Uses Wayland `wl-paste --watch echo changed` for zero-polling change notifications
-//! where the compositor supports data-control protocols, paired with a sleeping expiry
-//! thread that wipes expired sensitive items from memory and disk even when idle.
+//! Uses Wayland `wl-paste --watch` for event-driven notifications on compositors
+//! that support data-control protocols.
 
 use crate::error::{ClipboardError, Result};
-use crate::service::{ClipboardRpcRequest, ClipboardRpcResponse, ClipboardService};
+use ltk_core::CancellationToken;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::os::fd::AsFd;
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::io::unix::AsyncFd;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use x11rb::connection::Connection;
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
 
-const MAX_EXPIRY_WAIT_SECS: u64 = 60;
-const MAX_STDERR_BYTES: usize = 4096;
 const SLIDING_WINDOW_MS: u64 = 60_000;
 
 /// Configuration for the event-driven passive clipboard watcher.
@@ -24,8 +28,15 @@ pub struct WatcherConfig {
     pub min_interval_ms: u64,
     /// Maximum number of capture triggers allowed per 60-second sliding window.
     pub max_events_per_minute: u32,
-    /// Optional source application identifier forwarded to `CaptureFromBackend`.
+    /// Legacy caller label, retained for compatibility; never trusted as a live event source.
     pub source_app: Option<String>,
+}
+
+impl WatcherConfig {
+    /// The current passive backends do not provide trustworthy per-event app identity.
+    pub fn capture_request(&self) -> crate::service::ClipboardRpcRequest {
+        crate::service::ClipboardRpcRequest::CaptureFromBackend { source_app: None }
+    }
 }
 
 impl Default for WatcherConfig {
@@ -88,243 +99,212 @@ impl EventRateLimiter {
 pub fn watcher_capability_note() -> &'static str {
     "Wayland passive watching uses `wl-paste --watch` and requires `wl-clipboard` plus a \
      compositor exposing `zwlr_data_control_manager_v1` (or `ext_data_control_manager_v1`). \
-     X11 `XFIXES` event-driven watching is not implemented in this adapter (no high-frequency \
-     polling fallback is used by default). GNOME 46 Wayland does not expose \
-     `zwlr_data_control_manager_v1`, so passive background monitoring is unavailable there \
-     without bypassing compositor security; use explicit CLI/IPC record and copy commands instead."
+     Native X11 uses `XFIXES` selection notifications and xclip TARGETS. GNOME 46 Wayland \
+     lacks the required data-control protocols; use explicit CLI/IPC record and copy commands."
 }
 
-/// Drop guard that ensures a spawned watcher child process is always killed and reaped.
-struct ChildGuard {
-    child: Option<Child>,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    fn wait_and_reap(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.take()?.wait().ok()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+/// Watches the native X11 clipboard through XFIXES selection events. The normal X11
+/// connection is scoped to this watcher and dropping it ends the subscription.
+pub async fn run_xfixes_watch<F, Fut>(
+    config: WatcherConfig,
+    mut cancel: CancellationToken,
+    mut capture: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let connection = tokio::task::spawn_blocking(connect_xfixes);
+    let (connection, clipboard) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = connection => result.map_err(xfixes_error)??,
+    };
+    let fd = connection
+        .stream()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(xfixes_error)?;
+    let ready = AsyncFd::new(fd).map_err(xfixes_error)?;
+    let mut limiter = EventRateLimiter::new(config.min_interval_ms, config.max_events_per_minute);
+    let start = Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        // x11rb may queue events while reading setup replies, so check its queue
+        // before waiting for socket readability.
+        if let Some(event) = connection.poll_for_event().map_err(xfixes_error)? {
+            if let Event::XfixesSelectionNotify(event) = event {
+                if event.selection == clipboard && event.owner != 0 {
+                    let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if limiter.allow(now) {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = capture() => {}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            result = ready.readable() => result.map_err(xfixes_error)?.clear_ready(),
         }
     }
 }
 
-/// Runs the event-driven Wayland `wl-paste --watch` clipboard watcher until `stop` is set
-/// or the child exits.
-///
-/// While waiting for clipboard change notifications, a lightweight background timer thread
-/// sleeps until the next sensitive-item expiry deadline (capped at 60s) so expired secrets
-/// are wiped from memory and disk even when no RPC requests arrive.
-pub fn run_wl_paste_watch(
-    service: Arc<ClipboardService>,
-    config: WatcherConfig,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    run_wl_paste_watch_cmd("wl-paste", service, config, stop)
+fn connect_xfixes() -> Result<(RustConnection, u32)> {
+    let (connection, screen) = RustConnection::connect(None).map_err(xfixes_error)?;
+    let root = connection.setup().roots[screen].root;
+    connection
+        .xfixes_query_version(2, 0)
+        .map_err(xfixes_error)?
+        .reply()
+        .map_err(xfixes_error)?;
+    let clipboard = connection
+        .intern_atom(false, b"CLIPBOARD")
+        .map_err(xfixes_error)?
+        .reply()
+        .map_err(xfixes_error)?
+        .atom;
+    connection
+        .xfixes_select_selection_input(
+            root,
+            clipboard,
+            xfixes::SelectionEventMask::SET_SELECTION_OWNER,
+        )
+        .map_err(xfixes_error)?
+        .check()
+        .map_err(xfixes_error)?;
+    Ok((connection, clipboard))
 }
 
-fn run_wl_paste_watch_cmd(
-    program: &str,
-    service: Arc<ClipboardService>,
+fn xfixes_error(err: impl std::fmt::Display) -> ClipboardError {
+    ClipboardError::BackendUnavailable(format!("X11 XFIXES clipboard watch failed: {err}"))
+}
+
+/// Runs the explicitly started Wayland watcher until cancellation or helper exit.
+/// The child reports fixed clipboard state markers, and only a data marker triggers capture.
+pub async fn run_wl_paste_watch<F, Fut>(
     config: WatcherConfig,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    let mut child = Command::new(program)
-        .args(["--watch", "echo", "changed"])
+    cancel: CancellationToken,
+    capture: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut command = Command::new("wl-paste");
+    command.args(["--watch", "/usr/bin/printenv", "CLIPBOARD_STATE"]);
+    run_watch_command(command, config, cancel, capture).await
+}
+
+async fn run_watch_command<F, Fut>(
+    mut command: Command,
+    config: WatcherConfig,
+    mut cancel: CancellationToken,
+    mut capture: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
             ClipboardError::BackendUnavailable(format!(
-                "{program} --watch spawn failed: {err}. {}",
+                "cannot start wl-paste watcher: {err}. {}",
                 watcher_capability_note()
             ))
         })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ClipboardError::BackendUnavailable("wl-paste watcher has no event pipe".into())
+    })?;
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut child_guard = ChildGuard::new(child);
-
-    let Some(stdout_pipe) = stdout else {
-        return Err(ClipboardError::BackendUnavailable(format!(
-            "{program} --watch did not provide stdout pipe. {}",
-            watcher_capability_note()
-        )));
-    };
-
-    // Drain stderr on a dedicated thread so a chatty subprocess can never block on a full pipe,
-    // retaining only the first `MAX_STDERR_BYTES` for diagnostic error reporting.
-    let stderr_handle = std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let mut buf = [0u8; 512];
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let remaining = MAX_STDERR_BYTES.saturating_sub(kept.len());
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    kept.extend_from_slice(&buf[..take]);
-                }
-            }
-        }
-        String::from_utf8_lossy(&kept).trim().to_string()
-    });
-
-    // Wakeup signal `(done, generation)` shared with the sensitive-expiry timer thread.
-    let expiry_signal = Arc::new((Mutex::new((false, 0u64)), Condvar::new()));
-    let expiry_signal_bg = Arc::clone(&expiry_signal);
-    let expiry_service = Arc::clone(&service);
-    let expiry_stop = Arc::clone(&stop);
-
-    let expiry_handle = std::thread::spawn(move || {
-        let (lock, cvar) = &*expiry_signal_bg;
+    let events = async {
+        let mut limiter =
+            EventRateLimiter::new(config.min_interval_ms, config.max_events_per_minute);
+        let start = Instant::now();
+        let mut chunk = [0u8; 128];
+        let mut marker = [0u8; 16];
+        let mut len = 0;
         loop {
-            let (done, seen_gen) = *lock.lock().unwrap_or_else(|e| e.into_inner());
-            if done || expiry_stop.load(Ordering::Acquire) {
-                break;
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
             }
-            let wait_secs = match expiry_service.next_sensitive_expiry_secs() {
-                Some(0) => match expiry_service.expire_sensitive_now() {
-                    Ok(()) => match expiry_service.next_sensitive_expiry_secs() {
-                        Some(0) | None => MAX_EXPIRY_WAIT_SECS,
-                        Some(next) => next.min(MAX_EXPIRY_WAIT_SECS),
-                    },
-                    Err(err) => {
-                        tracing::warn!(error = %err, "sensitive expiry sweep failed");
-                        MAX_EXPIRY_WAIT_SECS
+            for &byte in &chunk[..n] {
+                if byte == b'\n' {
+                    if &marker[..len] == b"data" {
+                        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if limiter.allow(now) {
+                            capture().await;
+                        }
                     }
-                },
-                Some(next) => next.min(MAX_EXPIRY_WAIT_SECS),
-                None => MAX_EXPIRY_WAIT_SECS,
-            };
-
-            let state_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if state_guard.0 || expiry_stop.load(Ordering::Acquire) {
-                break;
-            }
-            if state_guard.1 != seen_gen {
-                continue;
-            }
-            let _ = cvar.wait_timeout(state_guard, Duration::from_secs(wait_secs));
-        }
-    });
-
-    let mut limiter = EventRateLimiter::new(config.min_interval_ms, config.max_events_per_minute);
-    let start = Instant::now();
-    let mut reader = BufReader::new(stdout_pipe);
-    let mut line = String::new();
-    let mut io_err: Option<std::io::Error> = None;
-
-    while !stop.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF (wl-paste exited or stop killed the stream)
-            Ok(_) => {
-                if stop.load(Ordering::Acquire) {
-                    break;
+                    len = 0;
+                } else if len < marker.len() {
+                    marker[len] = byte;
+                    len += 1;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected clipboard watcher event",
+                    ));
                 }
-                let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if !limiter.allow(now_ms) {
-                    tracing::debug!("clipboard watch event rate-limited");
-                    continue;
-                }
-                if service.is_capture_suppressed() {
-                    tracing::debug!("clipboard watch skipped while paused or in private mode");
-                    continue;
-                }
-                let resp = service.handle_request(ClipboardRpcRequest::CaptureFromBackend {
-                    source_app: config.source_app.clone(),
-                });
-                match resp {
-                    ClipboardRpcResponse::Recorded(outcome) => {
-                        tracing::debug!(
-                            item_id = outcome.item_id,
-                            deduplicated = outcome.deduplicated,
-                            "captured clipboard item"
-                        );
-                        // Wake expiry waiter so newly captured sensitive items schedule their exact TTL.
-                        let (lock, cvar) = &*expiry_signal;
-                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        state.1 = state.1.wrapping_add(1);
-                        cvar.notify_all();
-                    }
-                    ClipboardRpcResponse::Skipped { reason } => {
-                        tracing::debug!(%reason, "skipped clipboard capture");
-                    }
-                    ClipboardRpcResponse::Error { code, message } => {
-                        tracing::warn!(%code, %message, "clipboard capture failed");
-                    }
-                    _ => {}
-                }
-            }
-            Err(err) => {
-                io_err = Some(err);
-                break;
             }
         }
-    }
-
-    // Signal the expiry timer thread to exit immediately.
-    {
-        let (lock, cvar) = &*expiry_signal;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = true;
-        cvar.notify_all();
-    }
-
-    let status = if stop.load(Ordering::Acquire) || io_err.is_some() {
-        drop(child_guard);
-        None
-    } else {
-        child_guard.wait_and_reap()
     };
-
-    let _ = expiry_handle.join();
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
-    if stop.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    if let Some(err) = io_err {
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Ok(());
+        }
+        result = events => result,
+    };
+    if let Err(err) = result {
+        let _ = child.kill().await;
         return Err(ClipboardError::BackendUnavailable(format!(
-            "{program} --watch read failed: {err}. {}",
-            watcher_capability_note()
+            "clipboard watcher event pipe failed: {err}"
         )));
     }
-    if let Some(st) = status {
-        if !st.success() {
-            let detail = if stderr_text.is_empty() {
-                format!("{program} --watch exited with status {st}")
-            } else {
-                format!("{program} --watch exited with status {st}: {stderr_text}")
-            };
-            return Err(ClipboardError::BackendUnavailable(format!(
-                "{detail}. {}",
-                watcher_capability_note()
-            )));
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Ok(());
         }
+        status = child.wait() => status,
+    };
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(ClipboardError::BackendUnavailable(format!(
+            "wl-paste watcher exited with {status}. {}",
+            watcher_capability_note()
+        ))),
+        Err(err) => Err(ClipboardError::BackendUnavailable(format!(
+            "could not wait for wl-paste watcher: {err}"
+        ))),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{ClipboardBackendProbe, SelectedClipboardBackend};
-    use crate::types::{BackendKind, ClipboardPolicy};
-    use ltk_platform::SessionKind;
+    use ltk_core::CancellationSource;
+    use std::time::Duration;
 
     #[test]
     fn default_config_values() {
@@ -332,6 +312,18 @@ mod tests {
         assert_eq!(cfg.min_interval_ms, 250);
         assert_eq!(cfg.max_events_per_minute, 60);
         assert!(cfg.source_app.is_none());
+    }
+
+    #[test]
+    fn static_watch_label_does_not_become_live_capture_identity() {
+        let cfg = WatcherConfig {
+            source_app: Some("allowed-editor".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.capture_request(),
+            crate::service::ClipboardRpcRequest::CaptureFromBackend { source_app: None }
+        ));
     }
 
     #[test]
@@ -379,40 +371,36 @@ mod tests {
         assert!(note.contains("zwlr_data_control_manager_v1"));
     }
 
-    #[test]
-    fn watch_fails_cleanly_when_wl_paste_missing() {
-        let Ok(tmp) = tempfile::tempdir() else {
-            panic!("failed to create tempdir");
-        };
-        let backend = SelectedClipboardBackend::from_probe(ClipboardBackendProbe {
-            backend_kind: BackendKind::ManualOnly,
-            backend_name: "manual-only".to_string(),
-            session_kind: SessionKind::Unknown,
-            desktop: None,
-            has_wlr_data_control: false,
-            has_ext_data_control: false,
-            has_wl_clipboard_tools: false,
-            has_xclip: false,
-            has_xsel: false,
-            has_portal_clipboard: false,
-            can_monitor: false,
-            can_direct_io: false,
-            warning: None,
-        });
-        let policy = ClipboardPolicy {
-            encrypted_at_rest: false,
-            ..ClipboardPolicy::default()
-        };
-        let Ok(svc) = ClipboardService::open_with_backend(tmp.path(), policy, backend) else {
-            panic!("failed to open ClipboardService");
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let res = run_wl_paste_watch_cmd(
-            "nonexistent-wl-paste-binary-for-ltk-test",
-            Arc::new(svc),
+    #[tokio::test]
+    async fn watch_fails_cleanly_when_wl_paste_missing() {
+        let (_source, cancel) = CancellationSource::new();
+        let result = run_watch_command(
+            Command::new("nonexistent-wl-paste-binary-for-ltk-test"),
             WatcherConfig::default(),
-            stop,
-        );
-        assert!(matches!(res, Err(ClipboardError::BackendUnavailable(_))));
+            cancel,
+            || async {},
+        )
+        .await;
+        assert!(matches!(result, Err(ClipboardError::BackendUnavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_stops_on_cancellation() {
+        let (source, cancel) = CancellationSource::new();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let task = tokio::spawn(run_watch_command(
+            command,
+            WatcherConfig::default(),
+            cancel,
+            || async {},
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        source.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), task).await,
+            Ok(Ok(Ok(())))
+        ));
     }
 }

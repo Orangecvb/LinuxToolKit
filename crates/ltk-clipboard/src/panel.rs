@@ -298,6 +298,14 @@ fn decode_rgba(
 fn refresh_panel(state: &Rc<RefCell<PanelState>>, ui: &ClipboardPanel, status: Option<String>) {
     let query = HistoryQuery {
         query: ui.get_search_text().to_string(),
+        kind: match ui.get_kind_filter() {
+            1 => Some(ClipboardKind::Text),
+            2 => Some(ClipboardKind::Image),
+            3 => Some(ClipboardKind::FileRefs),
+            _ => None,
+        },
+        favorites_only: ui.get_favorites_only(),
+        recycle_bin: ui.get_recycle_mode(),
         regex: ui.get_regex_mode(),
         limit: 100,
         ..HistoryQuery::default()
@@ -471,6 +479,10 @@ fn toggle_private_mode(
 }
 
 fn copy_selected(state: &Rc<RefCell<PanelState>>, ui: &ClipboardPanel) {
+    if ui.get_recycle_mode() {
+        set_status(ui, "请先从回收站还原条目");
+        return;
+    }
     let Some(id) = selected_id(state) else {
         set_status(ui, "请选择一条历史记录");
         return;
@@ -489,12 +501,38 @@ fn copy_selected(state: &Rc<RefCell<PanelState>>, ui: &ClipboardPanel) {
             let result = match &item.payload {
                 ClipboardPayload::Text { text, .. } => Some(clipboard.set_text(text.clone())),
                 ClipboardPayload::FileRefs { paths, uris } => {
+                    match client.call(ClipboardRpcRequest::CopyBack {
+                        id,
+                        allow_sensitive: false,
+                    }) {
+                        Ok(ClipboardRpcResponse::Ok { message }) => {
+                            set_status(
+                                ui,
+                                if message.contains("plain text fallback") {
+                                    "已复制文件路径文本，可在目标应用粘贴。"
+                                } else {
+                                    "已复制文件链接，可在支持文件链接的应用粘贴。"
+                                },
+                            );
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.starts_with("backend_unavailable:") => {}
+                        Err(err) => {
+                            set_status(ui, format!("复制失败：{}", client_error_message(&err)));
+                            return;
+                        }
+                    }
                     let value = if !paths.is_empty() {
                         paths.join("\n")
                     } else {
                         uris.join("\n")
                     };
-                    Some(clipboard.set_text(value))
+                    match clipboard.set_text(value) {
+                        Ok(()) => set_status(ui, "当前桌面仅支持复制文件路径文本。"),
+                        Err(err) => set_status(ui, format!("复制失败：{err}")),
+                    }
+                    None
                 }
                 ClipboardPayload::Image { data_b64, .. } => {
                     let data_b64 = data_b64.clone();
@@ -659,6 +697,22 @@ fn build_ui(
         match client.call(ClipboardRpcRequest::Delete { id }) {
             Ok(_) => refresh_panel(&state_delete, &ui, Some("已移入回收站".to_string())),
             Err(err) => set_status(&ui, format!("删除失败：{err}")),
+        }
+    });
+    let weak = ui.as_weak();
+    let state_restore = state.clone();
+    ui.on_restore_selected(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let Some(id) = selected_id(&state_restore) else {
+            set_status(&ui, "请选择要还原的条目");
+            return;
+        };
+        let client = state_restore.borrow().client.clone();
+        match client.call(ClipboardRpcRequest::Restore { id }) {
+            Ok(_) => refresh_panel(&state_restore, &ui, Some("条目已还原到历史".into())),
+            Err(err) => set_status(&ui, format!("还原失败：{}", client_error_message(&err))),
         }
     });
     let weak = ui.as_weak();

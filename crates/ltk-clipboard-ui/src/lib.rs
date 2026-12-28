@@ -5,7 +5,7 @@
 slint::slint! {
 
     #[edition = "1.19"]
-    import { Button, LineEdit, TextEdit, ScrollView, Palette } from "std-widgets.slint";
+    import { Button, ComboBox, LineEdit, TextEdit, ScrollView, Palette } from "std-widgets.slint";
 
     export struct ClipboardRow {
         ident: string,
@@ -29,6 +29,9 @@ slint::slint! {
         in-out property <int> selected-index: -1;
         in-out property <string> search-text;
         in-out property <bool> regex-mode;
+        in-out property <int> kind-filter;
+        in-out property <bool> favorites-only;
+        in-out property <bool> recycle-mode;
         in-out property <bool> private-mode;
         in-out property <string> selected-kind;
         in-out property <string> selected-text;
@@ -50,6 +53,7 @@ slint::slint! {
         callback save-label();
         callback copy-selected();
         callback delete-selected();
+        callback restore-selected();
         callback clear-history();
         callback toggle-private();
         callback import-history();
@@ -94,7 +98,7 @@ slint::slint! {
                 Rectangle { horizontal-stretch: 1; }
                 Text { text: root.private-mode ? "私密模式 · 历史已隐藏" : "正常模式"; color: root.private-mode ? #b33a3a : Palette.foreground; font-size: 14px; }
                 Button { text: root.private-mode ? "退出私密模式" : "进入私密模式"; clicked => { root.toggle-private(); } }
-                Button { text: "清空非收藏"; clicked => { root.clear-history(); } }
+                Button { text: "清空非收藏"; enabled: !root.recycle-mode && !root.private-mode; clicked => { root.clear-history(); } }
                 Button { text: "刷新"; clicked => { root.search(); } }
             }
 
@@ -110,6 +114,18 @@ slint::slint! {
             }
 
             HorizontalLayout {
+                spacing: 8px;
+                ComboBox {
+                    model: ["全部类型", "文本", "图片", "文件链接"];
+                    current-index <=> root.kind-filter;
+                    enabled: !root.private-mode;
+                    selected(_) => { root.search(); }
+                }
+                Button { text: root.favorites-only ? "显示所有条目" : "仅显示收藏"; enabled: !root.private-mode; clicked => { root.favorites-only = !root.favorites-only; root.search(); } }
+                Button { text: root.recycle-mode ? "查看历史" : "查看回收站"; enabled: !root.private-mode; clicked => { root.recycle-mode = !root.recycle-mode; root.search(); } }
+            }
+
+            HorizontalLayout {
                 spacing: 14px;
                 list-focus := FocusScope {
                     width: 340px;
@@ -117,10 +133,13 @@ slint::slint! {
                     key-pressed(event) => {
                         if (event.text == Key.UpArrow) { root.select-prev(); return accept; }
                         if (event.text == Key.DownArrow) { root.select-next(); return accept; }
-                        if (event.text == Key.Return) { root.copy-selected(); return accept; }
-                        if (event.text == Key.Delete) { root.delete-selected(); return accept; }
-                        if (event.text == Key.F2) { root.save-text(); return accept; }
-                        if (event.text == "p" || event.text == "P") { root.toggle-favorite(); return accept; }
+                        if (event.text == Key.Return) {
+                            if (root.recycle-mode) { root.restore-selected(); } else { root.copy-selected(); }
+                            return accept;
+                        }
+                        if (event.text == Key.Delete && !root.recycle-mode) { root.delete-selected(); return accept; }
+                        if (event.text == Key.F2 && !root.recycle-mode) { root.save-text(); return accept; }
+                        if (!root.recycle-mode && (event.text == "p" || event.text == "P")) { root.toggle-favorite(); return accept; }
                         if (event.text == "e" || event.text == "E") { root.focus-edit(); return accept; }
                         if (event.text == "l" || event.text == "L") { root.focus-label(); return accept; }
                         return reject;
@@ -168,22 +187,23 @@ slint::slint! {
                     text-edit := TextEdit {
                         visible: root.selected-kind != "image";
                         text <=> root.selected-text;
-                        read-only: root.selected-kind != "text" || root.selected-sensitive;
+                        read-only: root.selected-kind != "text" || root.selected-sensitive || root.recycle-mode;
                         min-height: 220px;
                         font-size: 15px;
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        label-field := LineEdit { text <=> root.selected-label; placeholder-text: "自定义标签（最多 128 字符）"; }
-                        Button { text: "保存标签"; enabled: root.selected-index >= 0; clicked => { root.save-label(); } }
+                        label-field := LineEdit { text <=> root.selected-label; placeholder-text: "自定义标签（最多 128 字符）"; enabled: !root.recycle-mode; }
+                        Button { text: "保存标签"; enabled: root.selected-index >= 0 && !root.recycle-mode; clicked => { root.save-label(); } }
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Button { text: root.selected-favorite ? "取消置顶" : "置顶"; enabled: root.selected-index >= 0; clicked => { root.toggle-favorite(); } }
-                        Button { text: "保存文本"; enabled: root.selected-kind == "text" && !root.selected-sensitive; clicked => { root.save-text(); } }
-                        Button { text: "复制并提示粘贴"; primary: true; enabled: root.selected-index >= 0; clicked => { root.copy-selected(); } }
-                        Button { text: "删除"; enabled: root.selected-index >= 0; clicked => { root.delete-selected(); } }
+                        if !root.recycle-mode: Button { text: root.selected-favorite ? "取消置顶" : "置顶"; enabled: root.selected-index >= 0; clicked => { root.toggle-favorite(); } }
+                        if !root.recycle-mode: Button { text: "保存文本"; enabled: root.selected-kind == "text" && !root.selected-sensitive; clicked => { root.save-text(); } }
+                        if !root.recycle-mode: Button { text: "复制并提示粘贴"; primary: true; enabled: root.selected-index >= 0 && !root.selected-sensitive; clicked => { root.copy-selected(); } }
+                        if !root.recycle-mode: Button { text: "移入回收站"; enabled: root.selected-index >= 0; clicked => { root.delete-selected(); } }
+                        if root.recycle-mode: Button { text: "还原所选条目"; primary: true; enabled: root.selected-index >= 0; clicked => { root.restore-selected(); } }
                     }
                 }
             }

@@ -4,15 +4,16 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use ltk_clipboard::{
-    probe_clipboard_backend, watcher, ClipboardKind, ClipboardPolicy, ClipboardRpcRequest,
-    ClipboardRpcResponse, ClipboardService, ExpansionContext, HistoryQuery, Snippet, TriggerKind,
+    probe_clipboard_backend, watcher, BackendKind, ClipboardKind, ClipboardPolicy,
+    ClipboardRpcRequest, ClipboardRpcResponse, ClipboardService, ExpansionContext, HistoryQuery,
+    Snippet, TriggerKind,
 };
-use ltk_core::{AppPaths, ConfigStore, RedactingMakeWriter};
+use ltk_core::{
+    AppPaths, CancellationSource, ConfigStore, RedactingMakeWriter, SingleInstanceLock,
+};
 use ltk_ipc::{send_request, Command as IpcCommand, Response};
 use ltk_platform::{probe_linux_capabilities, CapabilityState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 #[cfg(feature = "desktop-gui")]
 mod client;
@@ -61,7 +62,7 @@ struct Cli {
 enum Cmd {
     /// Probes live Wayland/X11/Portal clipboard capabilities.
     Probe,
-    /// Runs the event-driven passive Wayland clipboard watcher (`wl-paste --watch`).
+    /// Runs passive watching on supported Wayland or native X11 sessions.
     Watch {
         /// Minimum interval between consecutive capture triggers, in milliseconds.
         #[arg(long, default_value_t = 250)]
@@ -69,7 +70,7 @@ enum Cmd {
         /// Maximum captures permitted per 60-second window.
         #[arg(long, default_value_t = 60)]
         max_events_per_minute: u32,
-        /// Optional source application identifier attached to captured items.
+        /// Deprecated static app label (ignored: cannot prove the live source).
         #[arg(long)]
         source_app: Option<String>,
     },
@@ -331,6 +332,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     } = cli.command
     {
         return run_watch(
+            cli.standalone,
+            cli.daemon_socket,
             cli.state_dir,
             watcher::WatcherConfig {
                 min_interval_ms,
@@ -474,24 +477,133 @@ fn print_shortcuts() -> Result<(), String> {
 }
 
 async fn run_watch(
+    standalone: bool,
+    daemon_socket: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     config: watcher::WatcherConfig,
 ) -> Result<(), String> {
+    let probe = probe_clipboard_backend();
+    if !probe.can_monitor {
+        return Err(probe
+            .warning
+            .unwrap_or_else(|| watcher::watcher_capability_note().to_string()));
+    }
     let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
-    let state_dir = state_dir.unwrap_or_else(|| paths.state_dir.join("clipboard"));
-    let policy = load_policy(&paths)?;
-    let svc = Arc::new(ClipboardService::open(&state_dir, policy).map_err(|e| e.to_string())?);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_sig = Arc::clone(&stop);
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            stop_sig.store(true, Ordering::Release);
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let _lock = SingleInstanceLock::acquire(&paths.runtime_dir.join("clipboard-watch.lock"))
+        .map_err(|e| e.to_string())?;
+    let socket = if standalone || state_dir.is_some() {
+        None
+    } else {
+        daemon_socket.or_else(|| {
+            let path = paths.socket_path();
+            path.exists().then_some(path)
+        })
+    };
+    let (service, health) = if let Some(socket) = socket.as_ref() {
+        // Verify policy before attaching any external clipboard watcher.
+        let ClipboardRpcResponse::Health(health) =
+            call_clipboard_daemon(socket, &ClipboardRpcRequest::Health).await?
+        else {
+            return Err("clipboard watcher requires a valid health snapshot".into());
+        };
+        (None, health)
+    } else {
+        let state_dir = state_dir.unwrap_or_else(|| paths.state_dir.join("clipboard"));
+        let policy = load_policy(&paths)?;
+        let service =
+            ClipboardService::open_background(&state_dir, policy).map_err(|e| e.to_string())?;
+        let health = service.health_snapshot();
+        (Some(service), health)
+    };
+    if config.source_app.is_some() {
+        eprintln!("warning: --source-app is a static label and is ignored for passive capture");
+    }
+    if health.excluded_apps_count != 0 {
+        return Err("passive watcher cannot start without live source identity while app exclusions are active; explicit record commands remain available".into());
+    }
+    if !health.can_monitor {
+        return Err(
+            "clipboard watcher is unavailable under the active backend or privacy policy".into(),
+        );
+    }
+    let (stop, cancel) = CancellationSource::new();
+    let signal_stop = stop.clone();
+    let policy_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capture_policy_stopped = policy_stopped.clone();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|err| format!("cannot listen for SIGTERM: {err}"))?;
+    let signal_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
         }
+        signal_stop.cancel();
     });
-    tokio::task::spawn_blocking(move || watcher::run_wl_paste_watch(svc, config, stop))
+    eprintln!("Passive capture cannot determine live source; app exclusions block unknown-source recording before clipboard reads. Explicit record commands remain available.");
+    let capture_request = config.capture_request();
+    let capture = move || {
+        let socket = socket.clone();
+        let service = service.clone();
+        let request = capture_request.clone();
+        let stop = stop.clone();
+        let policy_stopped = capture_policy_stopped.clone();
+        async move {
+            let result = if let Some(socket) = socket {
+                call_clipboard_daemon(&socket, &request).await
+            } else if let Some(service) = service {
+                tokio::task::spawn_blocking(move || service.handle_request(request))
+                    .await
+                    .map_err(|err| err.to_string())
+            } else {
+                return;
+            };
+            if matches!(
+                &result,
+                Ok(ClipboardRpcResponse::Skipped {
+                    reason: ltk_clipboard::SkipReason::UnknownSourceWithExclusions
+                })
+            ) {
+                eprintln!("passive watcher stopped: app exclusions require live source identity");
+                policy_stopped.store(true, std::sync::atomic::Ordering::Release);
+                stop.cancel();
+                return;
+            }
+            if !matches!(
+                result,
+                Ok(ClipboardRpcResponse::Recorded(_) | ClipboardRpcResponse::Skipped { .. })
+            ) {
+                tracing::debug!("clipboard watcher capture did not complete");
+            }
+        }
+    };
+    let result = if probe.backend_kind == BackendKind::X11Selection {
+        watcher::run_xfixes_watch(config, cancel, capture).await
+    } else {
+        watcher::run_wl_paste_watch(config, cancel, capture).await
+    };
+    signal_task.abort();
+    if policy_stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(
+            "passive watcher stopped: source identity unavailable with app exclusions".into(),
+        );
+    }
+    result.map_err(|err| err.to_string())
+}
+
+async fn call_clipboard_daemon(
+    socket: &std::path::Path,
+    request: &ClipboardRpcRequest,
+) -> Result<ClipboardRpcResponse, String> {
+    let request_json = serde_json::to_string(request).map_err(|err| err.to_string())?;
+    let envelope = send_request(socket, IpcCommand::ClipboardCall { request_json }, 10_000)
         .await
-        .map_err(|e| format!("watcher task join failed: {e}"))?
-        .map_err(|e| e.to_string())
+        .map_err(|err| err.to_string())?;
+    match envelope.response {
+        Response::ClipboardData { json } => serde_json::from_str(&json).map_err(|e| e.to_string()),
+        Response::Error { code, .. } => Err(format!("clipboard daemon request failed ({code})")),
+        _ => Err("unexpected clipboard daemon response".into()),
+    }
 }
 
 async fn run_panel(launch: PanelLaunch) -> Result<(), String> {

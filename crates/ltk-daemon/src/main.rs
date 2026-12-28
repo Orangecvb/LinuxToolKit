@@ -370,7 +370,7 @@ impl Module for LiveSearchModule {
 struct ClipboardModule {
     state_dir: PathBuf,
     policy: ClipboardPolicy,
-    service: Arc<StdMutex<Option<ClipboardService>>>,
+    service: Arc<StdMutex<Option<Arc<ClipboardService>>>>,
 }
 
 impl Module for ClipboardModule {
@@ -395,7 +395,7 @@ impl Module for ClipboardModule {
             }
             let open_policy = policy.clone();
             let svc = tokio::task::spawn_blocking(move || {
-                ClipboardService::open(&state_dir, open_policy)
+                ClipboardService::open_background(&state_dir, open_policy)
             })
             .await
             .map_err(|e| ltk_core::CoreError::ModuleFailure {
@@ -504,7 +504,7 @@ struct DaemonState {
     worker_bin: PathBuf,
     search_service: Arc<StdMutex<Option<LiveSearchService>>>,
     state_dir: PathBuf,
-    clipboard_service: Arc<StdMutex<Option<ClipboardService>>>,
+    clipboard_service: Arc<StdMutex<Option<Arc<ClipboardService>>>>,
     shutdown: Arc<Notify>,
 }
 

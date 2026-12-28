@@ -35,6 +35,8 @@ pub(crate) enum Command {
     },
     /// Prints the current on-disk desktop configuration, including defaults.
     Config,
+    /// Prints the tray module policy from the application configuration.
+    TraySettings,
     /// Immediately releases the optional input mappings.
     StopInput,
     /// Installs and starts a per-user systemd service that runs `ltk-daemon desktop run` at login.
@@ -68,6 +70,9 @@ pub(crate) enum Command {
     RemoveRule {
         /// Zero-based rule index from `desktop rules`.
         index: usize,
+        /// Previously observed rule JSON, checked before removing it.
+        #[arg(long)]
+        expected: Option<String>,
     },
     /// Updates tray icon appearance bounds (`icon_size`, `spacing`, `columns`) atomically.
     SetTray {
@@ -80,6 +85,30 @@ pub(crate) enum Command {
         /// Overflow grid columns (`1..=8`).
         #[arg(long)]
         columns: Option<u32>,
+    },
+    /// Moves an icon to the panel, overflow, or hidden region.
+    ArrangeTray {
+        /// Icon ID from the tray layout.
+        #[arg(long)]
+        id: String,
+        /// Destination region (`panel`, `overflow`, or `hidden`).
+        #[arg(long)]
+        region: String,
+        /// Optional icon ID to insert before.
+        #[arg(long, default_value = "")]
+        before: String,
+    },
+    /// Sets or resets a tray icon's gesture action.
+    SetTrayAction {
+        /// Icon ID from the tray layout.
+        #[arg(long)]
+        id: String,
+        /// Gesture (`click`, `double_click`, `long_press`, `middle_click`, or `scroll`).
+        #[arg(long)]
+        gesture: String,
+        /// An allowed tray action. Omit to restore the default behavior.
+        #[arg(long, default_value = "")]
+        action: String,
     },
 }
 
@@ -246,7 +275,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrayActions {
     #[serde(default)]
@@ -261,6 +290,29 @@ struct TrayActions {
     scroll: Option<TrayAction>,
 }
 
+impl TrayActions {
+    fn set(&mut self, gesture: &str, action: Option<TrayAction>) -> fdo::Result<()> {
+        let slot = match gesture {
+            "click" => &mut self.click,
+            "double_click" => &mut self.double_click,
+            "long_press" => &mut self.long_press,
+            "middle_click" => &mut self.middle_click,
+            "scroll" => &mut self.scroll,
+            _ => return Err(invalid("unknown tray gesture")),
+        };
+        *slot = action;
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.click.is_none()
+            && self.double_click.is_none()
+            && self.long_press.is_none()
+            && self.middle_click.is_none()
+            && self.scroll.is_none()
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TrayAction {
@@ -271,7 +323,7 @@ enum TrayAction {
     Ignore,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Direction {
     Left,
@@ -280,7 +332,7 @@ enum Direction {
     Down,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Trigger {
     Swipe { fingers: u8, direction: Direction },
@@ -288,7 +340,7 @@ enum Trigger {
     Button { button: u8 },
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
     TileLeft,
@@ -300,7 +352,7 @@ enum Action {
     MediaPlayPause,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Rule {
     trigger: Trigger,
@@ -349,6 +401,63 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn remove_rule(&mut self, index: usize, expected: Option<&Rule>) -> fdo::Result<()> {
+        let current = self
+            .rules
+            .get(index)
+            .ok_or_else(|| invalid("rule index out of range"))?;
+        if expected.is_some_and(|observed| observed != current) {
+            return Err(invalid(
+                "input rule changed; refresh the list before removing it",
+            ));
+        }
+        self.rules.remove(index);
+        Ok(())
+    }
+
+    fn set_tray_metric(&mut self, metric: &str, value: u32) -> fdo::Result<()> {
+        let target = match metric {
+            "icon_size" => &mut self.icon_size,
+            "spacing" => &mut self.spacing,
+            "columns" => &mut self.columns,
+            _ => return Err(invalid("unknown tray appearance setting")),
+        };
+        *target = value;
+        Ok(())
+    }
+
+    fn set_tray_action(&mut self, id: &str, gesture: &str, action: &str) -> fdo::Result<()> {
+        if !valid_id(id) {
+            return Err(invalid("invalid tray item"));
+        }
+        let action = if action.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_value(serde_json::Value::String(action.to_owned()))
+                    .map_err(|_| invalid("unknown tray action"))?,
+            )
+        };
+        let item = self.items.iter_mut().find(|item| item.id == id);
+        let mut actions = item
+            .as_ref()
+            .and_then(|item| item.actions.clone())
+            .unwrap_or_default();
+        actions.set(gesture, action)?;
+        let actions = (!actions.is_empty()).then_some(actions);
+        if let Some(item) = item {
+            item.actions = actions;
+        } else if actions.is_some() {
+            if self.items.len() >= MAX_ITEMS {
+                return Err(invalid("tray configuration is full"));
+            }
+            let mut item = Item::new(id.to_owned(), Region::Panel);
+            item.actions = actions;
+            self.items.push(item);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1
             || !(12..=32).contains(&self.icon_size)
@@ -489,8 +598,23 @@ fn parse_and_validate_settings(contents: &[u8]) -> Result<Settings, String> {
     Ok(settings)
 }
 
+fn update_settings_file(
+    config: &Path,
+    lock: &Path,
+    change: impl FnOnce(&mut Settings) -> fdo::Result<()>,
+) -> fdo::Result<Settings> {
+    let _lock = SingleInstanceLock::acquire(lock).map_err(failed)?;
+    let mut settings = load(config).map_err(failed)?;
+    change(&mut settings)?;
+    settings.validate().map_err(failed)?;
+    let data = serde_json::to_vec_pretty(&settings).map_err(failed)?;
+    write_atomic_private(config, &data).map_err(failed)?;
+    Ok(settings)
+}
+
 struct Desktop {
     config: PathBuf,
+    config_lock: PathBuf,
     state: Mutex<State>,
     watcher: Option<Watcher>,
     tray_reads: Semaphore,
@@ -498,7 +622,7 @@ struct Desktop {
 }
 
 struct State {
-    settings: Settings,
+    input_rules: Vec<Rule>,
     input_enabled: bool,
 }
 
@@ -517,6 +641,27 @@ async fn require_shell(connection: &Connection, header: &Header<'_>) -> fdo::Res
 }
 
 impl Desktop {
+    async fn update_tray_settings(
+        &self,
+        signal: &SignalEmitter<'_>,
+        change: impl FnOnce(&mut Settings) -> fdo::Result<()> + Send + 'static,
+    ) -> fdo::Result<String> {
+        // Serialize live layout notifications without replacing the input mappings
+        // the Shell opted into when this service started.
+        let _state = self.state.lock().await;
+        let config = self.config.clone();
+        let lock = self.config_lock.clone();
+        let settings =
+            tokio::task::spawn_blocking(move || update_settings_file(&config, &lock, change))
+                .await
+                .map_err(failed)??;
+        let serialized = serde_json::to_string(&settings).map_err(failed)?;
+        Self::layout_changed(signal, &serialized)
+            .await
+            .map_err(failed)?;
+        Ok(serialized)
+    }
+
     fn watcher(&self) -> fdo::Result<&Watcher> {
         self.watcher
             .as_ref()
@@ -540,10 +685,23 @@ impl Desktop {
 
 #[zbus::interface(name = "org.linuxtoolkit.Desktop1")]
 impl Desktop {
-    async fn settings(&self) -> fdo::Result<(String, bool)> {
+    async fn settings(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<(String, bool)> {
+        require_shell(connection, &header).await?;
         let state = self.state.lock().await;
+        let config = self.config.clone();
+        let mut settings = tokio::task::spawn_blocking(move || load(&config))
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
+        if state.input_enabled {
+            settings.rules.clone_from(&state.input_rules);
+        }
         Ok((
-            serde_json::to_string(&state.settings).map_err(failed)?,
+            serde_json::to_string(&settings).map_err(failed)?,
             state.input_enabled,
         ))
     }
@@ -640,32 +798,53 @@ impl Desktop {
     ) -> fdo::Result<String> {
         require_shell(connection, &header).await?;
         let (id, region, before) = placement;
-        let mut state = self.state.lock().await;
-        let mut settings = state.settings.clone();
         if live.len() > MAX_ITEMS || live.iter().any(|id| !valid_id(id)) {
             return Err(invalid("invalid live tray items"));
         }
-        for id in live {
-            if !settings.items.iter().any(|item| item.id == id) {
-                if settings.items.len() == MAX_ITEMS {
-                    return Err(invalid("tray configuration is full"));
+        let (id, region, before) = (id.to_owned(), Region::parse(region)?, before.to_owned());
+        self.update_tray_settings(&signal, move |settings| {
+            for id in live {
+                if !settings.items.iter().any(|item| item.id == id) {
+                    if settings.items.len() == MAX_ITEMS {
+                        return Err(invalid("tray configuration is full"));
+                    }
+                    settings.items.push(Item::new(id, Region::Panel));
                 }
-                settings.items.push(Item::new(id, Region::Panel));
             }
-        }
-        settings.arrange(id, Region::parse(region)?, before)?;
-        let data = serde_json::to_vec_pretty(&settings).map_err(failed)?;
-        let path = self.config.clone();
-        tokio::task::spawn_blocking(move || write_atomic_private(&path, &data))
-            .await
-            .map_err(failed)?
-            .map_err(failed)?;
-        state.settings = settings;
-        let serialized = serde_json::to_string(&state.settings).map_err(failed)?;
-        Self::layout_changed(&signal, &serialized)
-            .await
-            .map_err(failed)?;
-        Ok(serialized)
+            settings.arrange(&id, region, &before)
+        })
+        .await
+    }
+
+    async fn set_tray_metric(
+        &self,
+        metric: String,
+        value: u32,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        self.update_tray_settings(&signal, move |settings| {
+            settings.set_tray_metric(&metric, value)
+        })
+        .await
+    }
+
+    async fn set_tray_action(
+        &self,
+        id: String,
+        gesture: String,
+        action: String,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] signal: SignalEmitter<'_>,
+    ) -> fdo::Result<String> {
+        require_shell(connection, &header).await?;
+        self.update_tray_settings(&signal, move |settings| {
+            settings.set_tray_action(&id, &gesture, &action)
+        })
+        .await
     }
 
     #[zbus(signal)]
@@ -688,7 +867,7 @@ impl Desktop {
             return Err(invalid("input event identifiers are too large"));
         }
         let (fingers, dx, dy) = sample;
-        let action = resolve_rule(&state.settings.rules, application, trigger, fingers, dx, dy);
+        let action = resolve_rule(&state.input_rules, application, trigger, fingers, dx, dy);
         Ok(match action {
             Some(action) => serde_json::to_value(action)
                 .map_err(failed)?
@@ -869,6 +1048,12 @@ pub(crate) async fn dispatch(
                 serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?
             );
         }
+        Command::TraySettings => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app_cfg.tray).map_err(|error| error.to_string())?
+            );
+        }
         Command::Rules => {
             let indexed: Vec<serde_json::Value> = settings
                 .rules
@@ -952,22 +1137,19 @@ pub(crate) async fn dispatch(
                 serde_json::json!({ "added": true, "count": updated.rules.len() })
             );
         }
-        Command::RemoveRule { index } => {
+        Command::RemoveRule { index, expected } => {
             paths.ensure_dirs().map_err(|e| e.to_string())?;
-            let _cfg_lock =
-                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
-                    .map_err(|e| e.to_string())?;
-            let mut updated = load(&config)?;
-            if index >= updated.rules.len() {
-                return Err(format!(
-                    "rule index {index} out of range ({} rules)",
-                    updated.rules.len()
-                ));
-            }
-            updated.rules.remove(index);
-            updated.validate()?;
-            let raw = serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?;
-            write_atomic_private(&config, &raw).map_err(|e| e.to_string())?;
+            let expected = expected
+                .as_deref()
+                .map(serde_json::from_str::<Rule>)
+                .transpose()
+                .map_err(|error| format!("cannot read expected rule: {error}"))?;
+            let updated = update_settings_file(
+                &config,
+                &paths.runtime_dir.join("desktop-config.lock"),
+                |settings| settings.remove_rule(index, expected.as_ref()),
+            )
+            .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::json!({ "removed": index, "count": updated.rules.len() })
@@ -982,22 +1164,17 @@ pub(crate) async fn dispatch(
                 return Err("specify at least one of --icon-size, --spacing, --columns".into());
             }
             paths.ensure_dirs().map_err(|e| e.to_string())?;
-            let _cfg_lock =
-                SingleInstanceLock::acquire(paths.runtime_dir.join("desktop-config.lock"))
-                    .map_err(|e| e.to_string())?;
-            let mut updated = load(&config)?;
-            if let Some(sz) = icon_size {
-                updated.icon_size = sz;
-            }
-            if let Some(sp) = spacing {
-                updated.spacing = sp;
-            }
-            if let Some(col) = columns {
-                updated.columns = col;
-            }
-            updated.validate()?;
-            let raw = serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?;
-            write_atomic_private(&config, &raw).map_err(|e| e.to_string())?;
+            let updated = update_settings_file(
+                &config,
+                &paths.runtime_dir.join("desktop-config.lock"),
+                |settings| {
+                    settings.icon_size = icon_size.unwrap_or(settings.icon_size);
+                    settings.spacing = spacing.unwrap_or(settings.spacing);
+                    settings.columns = columns.unwrap_or(settings.columns);
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -1006,6 +1183,29 @@ pub(crate) async fn dispatch(
                     "columns": updated.columns,
                 })
             );
+        }
+        Command::ArrangeTray { id, region, before } => {
+            paths.ensure_dirs().map_err(|error| error.to_string())?;
+            let region = Region::parse(&region).map_err(|error| error.to_string())?;
+            update_settings_file(
+                &config,
+                &paths.runtime_dir.join("desktop-config.lock"),
+                |settings| settings.arrange(&id, region, &before),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Command::SetTrayAction {
+            id,
+            gesture,
+            action,
+        } => {
+            paths.ensure_dirs().map_err(|error| error.to_string())?;
+            update_settings_file(
+                &config,
+                &paths.runtime_dir.join("desktop-config.lock"),
+                |settings| settings.set_tray_action(&id, &gesture, &action),
+            )
+            .map_err(|error| error.to_string())?;
         }
         Command::Run {
             enable_input,
@@ -1031,11 +1231,12 @@ pub(crate) async fn dispatch(
             let nearby = NearbyDesktop::new(paths.clone());
             let service = Desktop {
                 config,
+                config_lock: paths.runtime_dir.join("desktop-config.lock"),
                 nearby: nearby.clone(),
                 watcher: watcher.clone(),
                 tray_reads: Semaphore::new(6),
                 state: Mutex::new(State {
-                    settings,
+                    input_rules: settings.rules,
                     input_enabled: enable_input,
                 }),
             };
@@ -1154,6 +1355,67 @@ mod tests {
         settings.arrange("first", Region::Overflow, "")?;
         assert_eq!(settings.items[1].id, "first");
         Ok(())
+    }
+
+    #[test]
+    fn tray_transactions_preserve_external_edits_and_reject_stale_removals() -> fdo::Result<()> {
+        let random = ltk_core::random_hex_id().map_err(failed)?;
+        let dir = std::env::temp_dir().join(format!("ltk-tray-transaction-{random}"));
+        let config = dir.join("desktop.json");
+        let lock = dir.join("desktop-config.lock");
+        let rule = Rule {
+            trigger: Trigger::Swipe {
+                fingers: 3,
+                direction: Direction::Left,
+            },
+            application: Some("example.desktop".into()),
+            action: Action::TileLeft,
+        };
+        let result = (|| {
+            update_settings_file(&config, &lock, |settings| {
+                settings.rules.push(rule.clone());
+                Ok(())
+            })?;
+            let held = SingleInstanceLock::acquire(&lock).map_err(failed)?;
+            assert!(update_settings_file(&config, &lock, |settings| {
+                settings.set_tray_metric("spacing", 12)
+            })
+            .is_err());
+            drop(held);
+            let updated = update_settings_file(&config, &lock, |settings| {
+                settings.set_tray_metric("spacing", 12)?;
+                settings.set_tray_action("example.desktop", "click", "activate")
+            })?;
+            assert_eq!(updated.spacing, 12);
+            assert!(updated.rules.first() == Some(&rule));
+            assert!(matches!(
+                updated.items[0]
+                    .actions
+                    .as_ref()
+                    .and_then(|actions| actions.click.as_ref()),
+                Some(TrayAction::Activate)
+            ));
+            let stale = Rule {
+                action: Action::TileRight,
+                ..rule.clone()
+            };
+            assert!(update_settings_file(&config, &lock, |settings| settings
+                .remove_rule(0, Some(&stale)))
+            .is_err());
+            assert!(update_settings_file(&config, &lock, |settings| settings
+                .set_tray_metric("spacing", 250))
+            .is_err());
+            let updated = update_settings_file(&config, &lock, |settings| {
+                settings.remove_rule(0, Some(&rule))?;
+                settings.set_tray_action("example.desktop", "click", "")
+            })?;
+            assert!(updated.rules.is_empty());
+            assert!(updated.items[0].actions.is_none());
+            assert_eq!(updated.spacing, 12);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 
     #[test]

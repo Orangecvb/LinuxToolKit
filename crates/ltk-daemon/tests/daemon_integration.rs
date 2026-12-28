@@ -55,6 +55,192 @@ impl Drop for ChildGuard {
 }
 
 #[tokio::test]
+async fn launcher_ipc_lists_stores_and_previews_only_authorized_files(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = make_temp_dir("launcher");
+    let docs = rt.join("docs");
+    let data = rt.join("xdg-data");
+    let apps = data.join("applications");
+    let state_dir = rt.join("state");
+    std::fs::create_dir_all(&docs)?;
+    std::fs::create_dir_all(&apps)?;
+    std::fs::create_dir_all(&state_dir)?;
+
+    let allowed_file = docs.join("allowed.txt");
+    let other_file = rt.join("outside.txt");
+    std::fs::write(&allowed_file, "public preview fixture")?;
+    std::fs::write(&other_file, "outside preview root")?;
+    std::fs::write(
+        apps.join("fixture.desktop"),
+        "[Desktop Entry]\nName=Fixture App\nType=Application\nExec=/bin/true\n",
+    )?;
+    std::fs::write(
+        state_dir.join("commands.json"),
+        br#"{"commands":{"demo-command":{"id":"demo-command","title":"Sample Command","program":"/bin/true","requires_confirmation":true}}}"#,
+    )?;
+    std::fs::write(
+        state_dir.join("bookmarks.json"),
+        br#"{"bookmarks":{"demo-bookmark":{"id":"demo-bookmark","title":"Sample Bookmark","target":"https://example.invalid"}}}"#,
+    )?;
+    std::fs::write(
+        rt.join("config.toml"),
+        format!(
+            "schema_version = 3\n[search]\nauthorized_roots = [\"{}\"]\nenable_fulltext = false\n[nearby]\nenabled = false\n[fonts]\nenabled = false\n[tray]\nenabled = false\n[modules.\"core.health\"]\nenabled = true\n[modules.\"search.index\"]\nenabled = false\n[modules.\"clipboard.manager\"]\nenabled = false\n[modules.\"nearby.mta\"]\nenabled = false\n[modules.\"fonts.manager\"]\nenabled = false\n[modules.\"tray.enhanced\"]\nenabled = false\n[modules.\"desktop.windows\"]\nenabled = false\n[modules.\"input.gestures\"]\nenabled = false\n[modules.\"image.tools\"]\nenabled = false\n[modules.\"automation.engine\"]\nenabled = false\n",
+            docs.display()
+        ),
+    )?;
+
+    let sock = rt.join("daemon.sock");
+    let home = rt.join("home");
+    let config = rt.join("xdg-config");
+    let cache = rt.join("xdg-cache");
+    let state = rt.join("xdg-state");
+    let runtime = rt.join("xdg-runtime");
+    for dir in [&home, &config, &cache, &state, &runtime] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut child = ChildGuard(
+        std::process::Command::new(daemon_bin())
+            .arg("--runtime-dir")
+            .arg(&rt)
+            .arg("run")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/never-bus", rt.display()),
+            )
+            .env("XDG_DATA_DIRS", &data)
+            .env("XDG_DATA_HOME", &data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    assert!(wait_for_socket(&sock).await);
+    let initial = send_request(&sock, Command::GetStatus, 3_000)
+        .await?
+        .response;
+    let Response::Status {
+        modules, workers, ..
+    } = initial
+    else {
+        panic!("expected isolated daemon status");
+    };
+    assert!(workers.is_empty());
+    let running: Vec<_> = modules
+        .iter()
+        .filter(|m| m.state == ltk_core::module::ModuleState::Running)
+        .map(|m| m.descriptor.id.as_str())
+        .collect();
+    assert_eq!(running, ["core.health"]);
+
+    let apps = send_request(
+        &sock,
+        Command::ListApps {
+            query: "fixture".into(),
+            limit: 1,
+        },
+        3_000,
+    )
+    .await?
+    .response;
+    assert!(
+        matches!(apps, Response::AppEntries { items } if items.len() == 1 && items[0]["id"] == "fixture")
+    );
+
+    let commands = send_request(
+        &sock,
+        Command::ListCommands {
+            query: "sample".into(),
+        },
+        3_000,
+    )
+    .await?
+    .response;
+    assert!(
+        matches!(commands, Response::CommandEntries { items } if items.len() == 1 && items[0]["id"] == "demo-command")
+    );
+
+    let bookmarks = send_request(
+        &sock,
+        Command::ListBookmarks {
+            query: "sample".into(),
+        },
+        3_000,
+    )
+    .await?
+    .response;
+    assert!(
+        matches!(bookmarks, Response::BookmarkEntries { items } if items.len() == 1 && items[0]["id"] == "demo-bookmark")
+    );
+
+    let started = send_request(
+        &sock,
+        Command::StartModule {
+            module_id: "search.index".into(),
+        },
+        8_000,
+    )
+    .await?
+    .response;
+    assert!(
+        matches!(started, Response::Ok { .. }),
+        "start status: {started:?}"
+    );
+    let status = send_request(&sock, Command::GetStatus, 3_000)
+        .await?
+        .response;
+    let Response::Status {
+        modules, workers, ..
+    } = status
+    else {
+        panic!("expected isolated daemon status");
+    };
+    assert!(workers.is_empty());
+    let mut running: Vec<_> = modules
+        .iter()
+        .filter(|m| m.state == ltk_core::module::ModuleState::Running)
+        .map(|m| m.descriptor.id.as_str())
+        .collect();
+    running.sort_unstable();
+    assert_eq!(running, ["core.health", "search.index"]);
+
+    let preview = send_request(
+        &sock,
+        Command::PreviewFile {
+            path: allowed_file.to_string_lossy().into_owned(),
+        },
+        3_000,
+    )
+    .await?
+    .response;
+    assert!(
+        matches!(preview, Response::FilePreview { content, truncated: false, .. } if content == "public preview fixture")
+    );
+
+    let outside = send_request(
+        &sock,
+        Command::PreviewFile {
+            path: other_file.to_string_lossy().into_owned(),
+        },
+        3_000,
+    )
+    .await?
+    .response;
+    assert!(matches!(outside, Response::Error { .. }));
+
+    let _ = send_request(&sock, Command::Shutdown, 3_000).await;
+    assert!(child.0.wait()?.success());
+    let _ = std::fs::remove_dir_all(&rt);
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_lifecycle_search_health_multiprocess_lock_and_slow_client() {
     let rt = make_temp_dir("lifecycle");
     let docs = rt.join("docs");

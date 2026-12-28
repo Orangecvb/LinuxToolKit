@@ -512,7 +512,7 @@ pub struct ClipboardHealth {
     pub backend: String,
     /// Backend kind enum.
     pub backend_kind: BackendKind,
-    /// Whether passive background clipboard monitoring is supported in this session.
+    /// Whether passive monitoring is supported by the backend and allowed by current app-exclusion policy.
     pub can_monitor: bool,
     /// Explicit actionable warning when monitoring is unavailable or degraded.
     pub warning: Option<String>,

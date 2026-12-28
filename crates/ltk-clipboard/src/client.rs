@@ -33,8 +33,8 @@ impl ClipboardClient {
         })
     }
 
-    pub(crate) fn local(service: ClipboardService) -> Result<Self, String> {
-        Self::new(ClientMode::Local(Arc::new(service)))
+    pub(crate) fn local(service: Arc<ClipboardService>) -> Result<Self, String> {
+        Self::new(ClientMode::Local(service))
     }
 
     pub(crate) fn daemon(socket: PathBuf) -> Result<Self, String> {
@@ -120,8 +120,8 @@ pub(crate) async fn run_panel(launch: crate::PanelLaunch) -> Result<(), String> 
         let dir = launch
             .state_dir
             .unwrap_or_else(|| paths.state_dir.join("clipboard"));
-        let service =
-            ClipboardService::open(&dir, policy.clone()).map_err(|err| err.to_string())?;
+        let service = ClipboardService::open_background(&dir, policy.clone())
+            .map_err(|err| err.to_string())?;
         ClipboardClient::local(service)?
     };
     tokio::task::block_in_place(|| panel::run(client, launch.no_tray))

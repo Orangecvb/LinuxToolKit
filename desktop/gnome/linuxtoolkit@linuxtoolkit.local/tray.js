@@ -12,6 +12,25 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const MAX_ICONS = 64;
 const REGIONS = {panel: 'Show in top bar', overflow: 'Move to overflow', hidden: 'Hide'};
+const TRAY_GESTURES = {
+    click: 'Click',
+    double_click: 'Double click',
+    long_press: 'Long press',
+    middle_click: 'Middle click',
+    scroll: 'Scroll',
+};
+const TRAY_ACTIONS = {
+    '': 'Default',
+    activate: 'Activate',
+    menu: 'Open menu',
+    secondary_activate: 'Secondary activation',
+    context_menu: 'Context menu',
+    ignore: 'Do nothing',
+};
+
+function unlocked() {
+    return !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
+}
 
 function reparent(actor, parent, index = -1) {
     const previous = actor.get_parent();
@@ -71,23 +90,26 @@ export class TrayLayer {
         overflowSection.actor.add_child(this._overflow);
         overflowSection.actor.add_child(this._hidden);
         this._button.menu.addMenuItem(overflowSection);
+        this._launchers = [
+            ['org.linuxtoolkit.Hub.desktop', 'Open LinuxToolKit', 'preferences-system-symbolic'],
+            ['org.linuxtoolkit.FontSettings.desktop', '字体设置…', 'preferences-desktop-font-symbolic'],
+        ].map(([id, label, icon]) => {
+            const app = () => Shell.AppSystem.get_default().lookup_app(id);
+            const item = this._button.menu.addAction(label, () => {
+                if (!unlocked())
+                    return;
+                try {
+                    app()?.activate();
+                } catch (error) {
+                    Main.notifyError('LinuxToolKit', error.message);
+                }
+            }, icon);
+            item.visible = Boolean(app());
+            return {app, item};
+        });
         this._manage = new PopupMenu.PopupSubMenuMenuItem('Manage tray icons');
         this._button.menu.addMenuItem(this._manage);
-        const fontSettingsId = 'org.linuxtoolkit.FontSettings.desktop';
-        this._fontSettingsItem = this._button.menu.addAction('字体设置…', () => {
-            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
-                return;
-            try {
-                const app = Shell.AppSystem.get_default().lookup_app(fontSettingsId);
-                if (app)
-                    app.activate();
-                else
-                    Main.notifyError('LinuxToolKit', '字体设置启动项不可用。');
-            } catch (error) {
-                Main.notifyError('LinuxToolKit', error.message);
-            }
-        }, 'preferences-desktop-font-symbolic');
-        this._fontSettingsItem.visible = Boolean(Shell.AppSystem.get_default().lookup_app(fontSettingsId));
+        this._buildManagement();
         this._nearby = new PopupMenu.PopupSubMenuMenuItem('Nearby sharing');
         this._nearby.menu.addAction('Off · built-in phone sharing unavailable', null, null).setSensitive(false);
         this._button.menu.addMenuItem(this._nearby);
@@ -106,19 +128,23 @@ export class TrayLayer {
                 }
             })]);
         this._connections.push([Main.sessionMode, Main.sessionMode.connect('updated', () => {
-            if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter) {
+            if (!unlocked()) {
                 this._stopNearbyTimer();
                 this._nearbyDialog?.close();
+                this._finishDrag();
+                for (const record of this._records.values())
+                    this._cancelTimers(record);
             }
         })]);
         this._connections.push([this._manage.menu, this._manage.menu.connect('open-state-changed',
             (_menu, open) => { if (open) this._buildManagement(); })]);
         this._connections.push([this._button.menu, this._button.menu.connect('open-state-changed',
             (_menu, open) => {
-                if (open && this._fontSettingsItem) {
-                    this._fontSettingsItem.visible = Boolean(
-                        Shell.AppSystem.get_default().lookup_app(fontSettingsId));
-                } else if (!open) {
+                if (open) {
+                    for (const {app, item} of this._launchers)
+                        item.visible = Boolean(app());
+                    this._reloadLayout();
+                } else {
                     this._overflowMenus.activeMenu?.close();
                 }
             })]);
@@ -143,6 +169,21 @@ export class TrayLayer {
         if (this._nearbyTimer) {
             GLib.source_remove(this._nearbyTimer);
             this._nearbyTimer = 0;
+        }
+    }
+
+    async _reloadLayout() {
+        if (!this._alive || !unlocked() || this._saving || this._reloading)
+            return;
+        this._reloading = true;
+        try {
+            const [settings] = await this._call('Settings');
+            this.refresh(settings);
+        } catch (error) {
+            if (this._alive && unlocked())
+                Main.notifyError('LinuxToolKit tray', error.message);
+        } finally {
+            this._reloading = false;
         }
     }
 
@@ -596,8 +637,9 @@ export class TrayLayer {
             return;
         record.appearance = key;
         actor.set_style([record.style, `padding: 0 ${this._settings.spacing}px`].filter(Boolean).join('; '));
-        if (item?.alias)
-            actor.set_accessible_name(item.alias);
+        if (item?.alias || record.aliasApplied)
+            actor.set_accessible_name(item?.alias ?? record.name);
+        record.aliasApplied = Boolean(item?.alias);
         if (icon instanceof St.Icon) {
             icon.icon_size = this._settings.icon_size;
             icon.set_style([record.iconStyle, item?.color && `color: ${item.color}`].filter(Boolean).join('; '));
@@ -612,6 +654,8 @@ export class TrayLayer {
     }
 
     _event(record, event) {
+        if (!unlocked())
+            return Clutter.EVENT_PROPAGATE;
         const type = event.type();
         const actions = record.actions;
         if (type === Clutter.EventType.BUTTON_PRESS && event.get_button() === 1 &&
@@ -693,6 +737,8 @@ export class TrayLayer {
     }
 
     async _invoke(record, action, {coords, time}) {
+        if (!this._alive || !unlocked())
+            return;
         try {
             const {actor} = record;
             const indicator = actor._indicator;
@@ -837,15 +883,20 @@ export class TrayLayer {
         drag.marker.destroy();
     }
 
-    async _arrange(id, region, before) {
-        if (!this._alive || this._saving)
+    _arrange(id, region, before) {
+        const live = [...new Set((this._ordered ?? []).map(record => record.id))];
+        return this._saveLayout('Arrange', '((sss)as)', [[id, region, before], live]);
+    }
+
+    async _saveLayout(method, signature, args) {
+        if (!this._alive || !unlocked() || this._saving)
             return;
         this._saving = true;
         try {
-            const live = [...new Set((this._ordered ?? []).map(record => record.id))];
-            await this._call('Arrange', '((sss)as)', [[id, region, before], live]);
+            const [settings] = await this._call(method, signature, args);
+            this.refresh(settings);
         } catch (error) {
-            if (this._alive)
+            if (this._alive && unlocked())
                 Main.notifyError('LinuxToolKit tray', error.message);
         } finally {
             this._saving = false;
@@ -853,7 +904,8 @@ export class TrayLayer {
     }
 
     refresh(settings) {
-        if (!this._alive || typeof settings !== 'string' || settings.length > 262144)
+        if (!this._alive || typeof settings !== 'string' || settings.length > 262144 ||
+            settings === this._serialized)
             return;
         let parsed;
         try {
@@ -861,6 +913,7 @@ export class TrayLayer {
         } catch {
             return;
         }
+        this._serialized = settings;
         this._settings = parsed;
         this._sync();
         if (this._manage.menu.isOpen)
@@ -868,7 +921,20 @@ export class TrayLayer {
     }
 
     _buildManagement() {
-        this._manage.menu.removeAll();
+        const menu = this._manage.menu;
+        menu.removeAll();
+        for (const [setting, label, values] of [
+            ['icon_size', 'Icon size (px)', [12, 14, 16, 18, 20, 24, 28, 32]],
+            ['spacing', 'Icon spacing (px)', [0, 2, 4, 6, 8, 12, 16, 20, 24]],
+            ['columns', 'Overflow columns', [1, 2, 3, 4, 5, 6, 7, 8]],
+        ]) {
+            const current = this._settings[setting];
+            const choices = [...new Set([...values, current])].sort((a, b) => a - b);
+            this._navigation(`${label} · ${current}`, () => this._showChoices(
+                label, choices.map(value => [value, String(value)]), current,
+                value => this._saveLayout('SetTrayMetric', '(su)', [setting, value]),
+                () => this._buildManagement()));
+        }
         const groups = new Map();
         for (const record of this._ordered ?? []) {
             if (groups.has(record.id))
@@ -878,23 +944,59 @@ export class TrayLayer {
         }
         const records = [...groups.values()].map(group => group.record);
         if (!records.length)
-            this._manage.menu.addAction('No AppIndicator icons available', null, null).setSensitive(false);
+            menu.addAction('No AppIndicator icons available', null, null).setSensitive(false);
         for (const record of records) {
             const label = record.actor.get_accessible_name() || record.id;
             const count = groups.get(record.id).count;
-            const box = new PopupMenu.PopupSubMenuMenuItem(count > 1 ? `${label} (${count})` : label);
-            this._manage.menu.addMenuItem(box);
-            for (const [region, label] of Object.entries(REGIONS)) {
-                if (region !== record.region)
-                    box.menu.addAction(label, () => this._arrange(record.id, region, ''));
-            }
-            const peers = records.filter(other => other.region === record.region);
-            const index = peers.indexOf(record);
-            if (index > 0)
-                box.menu.addAction('Move earlier', () => this._arrange(record.id, record.region, peers[index - 1].id));
-            if (index + 1 < peers.length)
-                box.menu.addAction('Move later', () => this._arrange(record.id, record.region, peers[index + 2]?.id ?? ''));
+            this._navigation(count > 1 ? `${label} (${count})` : label,
+                () => this._showItemManagement(record, records));
         }
+    }
+
+    _showItemManagement(record, records) {
+        const menu = this._manage.menu;
+        menu.removeAll();
+        this._navigation('Back to tray icons', () => this._buildManagement(), true);
+        for (const [region, label] of Object.entries(REGIONS)) {
+            if (region !== record.region)
+                menu.addAction(label, () => this._arrange(record.id, region, ''));
+        }
+        const peers = records.filter(other => other.region === record.region);
+        const index = peers.indexOf(record);
+        if (index > 0)
+            menu.addAction('Move earlier', () => this._arrange(record.id, record.region, peers[index - 1].id));
+        if (index + 1 < peers.length)
+            menu.addAction('Move later', () => this._arrange(record.id, record.region, peers[index + 2]?.id ?? ''));
+        for (const [gesture, label] of Object.entries(TRAY_GESTURES)) {
+            const current = record.actions?.[gesture] ?? '';
+            this._navigation(`${label} · ${TRAY_ACTIONS[current]}`, () => this._showChoices(
+                label, Object.entries(TRAY_ACTIONS), current,
+                value => this._saveLayout('SetTrayAction', '(sss)', [record.id, gesture, value]),
+                () => this._showItemManagement(record, records)));
+        }
+    }
+
+    _showChoices(title, choices, current, select, back) {
+        const menu = this._manage.menu;
+        menu.removeAll();
+        this._navigation(`Back · ${title}`, back, true);
+        for (const [value, label] of choices) {
+            const item = menu.addAction(label, () => select(value));
+            if (value === current)
+                item.setOrnament(PopupMenu.Ornament.CHECK);
+        }
+    }
+
+    _navigation(label, select, focus = false) {
+        // The Shell allows one open submenu. Navigate within that submenu so selecting
+        // an icon or an appearance setting doesn't close its parent.
+        const row = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false, activate: false});
+        const button = new St.Button({label, can_focus: true, style_class: 'button', x_expand: true});
+        button.connect('clicked', select);
+        row.add_child(button);
+        this._manage.menu.addMenuItem(row);
+        if (focus)
+            button.grab_key_focus();
     }
 
     showInputStop(stop) {

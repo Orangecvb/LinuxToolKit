@@ -3323,6 +3323,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wayland-client",
+ "x11rb",
  "zeroize",
 ]
 
@@ -3517,11 +3518,15 @@ dependencies = [
  "clap",
  "ksni",
  "ltk-core",
+ "ltk-fonts",
+ "ltk-ipc",
  "ltk-platform",
+ "ltk-search",
  "serde",
  "serde_json",
  "slint",
  "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

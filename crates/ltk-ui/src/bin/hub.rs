@@ -14,15 +14,102 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+#[path = "hub/desktop_controls.rs"]
+mod desktop_controls;
+#[path = "hub/fonts.rs"]
+mod fonts;
+#[path = "hub/search.rs"]
+mod search;
+
 mod bindings {
     #![allow(missing_docs)]
     slint::slint! {
         #[edition = "1.19"]
-        import { CompatRowData, HubWindow, ModuleCardData, ShortcutRowData } from "hub.slint";
-        export { CompatRowData, HubWindow, ModuleCardData, ShortcutRowData }
+        import { CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData } from "hub.slint";
+        export { CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData }
     }
 }
-use bindings::{CompatRowData, HubWindow, ModuleCardData, ShortcutRowData};
+use bindings::{
+    CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData,
+};
+
+#[derive(Clone)]
+struct NativeCommands {
+    portable: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+impl NativeCommands {
+    fn output(&self, args: &[&str]) -> Result<String, String> {
+        self.run("ltk-daemon", args)
+    }
+
+    fn run(&self, binary: &'static str, args: &[&str]) -> Result<String, String> {
+        let executable =
+            resolve_allowlisted_binary(binary).ok_or_else(|| format!("未找到受信任的 {binary}"))?;
+        let mut command = Command::new(executable);
+        if binary == "ltk-daemon" && args.first() != Some(&"tray") {
+            if let Some(path) = &self.portable {
+                command.arg("--portable").arg(path);
+            }
+            if let Some(path) = &self.config {
+                command.arg("--config").arg(path);
+            }
+        }
+        let result = command
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if result.status.success() {
+            String::from_utf8(result.stdout).map_err(|error| error.to_string())
+        } else {
+            let reason: String = String::from_utf8_lossy(&result.stderr)
+                .trim()
+                .chars()
+                .take(360)
+                .collect();
+            Err(if reason.is_empty() {
+                format!("{binary} 执行失败 ({})", result.status)
+            } else {
+                reason
+            })
+        }
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+        serde_json::from_str(&self.output(args)?)
+            .map_err(|error| format!("无法读取命令结果：{error}"))
+    }
+}
+
+fn background<T: Send + 'static>(
+    window: &HubWindow,
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(&HubWindow, T) + Send + 'static,
+) {
+    if window.get_operation_busy() {
+        return;
+    }
+    window.set_operation_busy(true);
+    let weak = window.as_weak();
+    let worker = std::thread::Builder::new()
+        .name("ltk-hub-operation".into())
+        .spawn(move || {
+            let result = run();
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.set_operation_busy(false);
+                match result {
+                    Ok(value) => done(&window, value),
+                    Err(err) => window.set_status_bar(err.into()),
+                }
+            });
+        });
+    if let Err(err) = worker {
+        window.set_operation_busy(false);
+        window.set_status_bar(format!("无法启动后台操作：{err}").into());
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,7 +123,7 @@ struct Cli {
     /// Override config.toml path.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Initial tab index: 0=home, 1=modules, 2=settings, 3=diagnostics.
+    /// Initial tab index from 0 (home) to 8 (settings and diagnostics).
     #[arg(long, default_value_t = 0)]
     tab: i32,
     /// Print hub snapshot JSON and exit without opening a GUI window (for smoke tests).
@@ -312,7 +399,7 @@ fn run() -> Result<(), String> {
     }
 
     let window = HubWindow::new().map_err(|e| format!("failed to initialize GUI: {e}"))?;
-    window.set_active_tab(cli.tab.clamp(0, 3));
+    window.set_active_tab(cli.tab.clamp(0, 8));
     window.set_portable_mode(cli.portable.is_some());
     window.set_language_index(lang_to_index(&loaded.config.general.language));
     window.set_theme_index(theme_to_index(&loaded.config.general.theme));
@@ -335,6 +422,13 @@ fn run() -> Result<(), String> {
     let state = Rc::new(RefCell::new(loaded.config));
     let store_rc = Rc::new(store);
     let paths_rc = Rc::new(paths);
+    let commands = NativeCommands {
+        portable: cli.portable.clone(),
+        config: cli.config.clone(),
+    };
+    desktop_controls::wire(&window, &commands, paths_rc.state_dir.clone());
+    fonts::wire(&window, (*paths_rc).clone(), config_path);
+    search::wire(&window, paths_rc.socket_path());
 
     // Search & category filter callbacks
     {

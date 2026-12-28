@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Filename of the encrypted clipboard state file inside `state_dir`.
@@ -127,7 +129,7 @@ pub enum ClipboardRpcRequest {
     },
     /// Captures current text from the live desktop clipboard backend (when permitted).
     CaptureFromBackend {
-        /// Optional source app identifier.
+        /// Caller-supplied live source identifier, not a static watcher label.
         #[serde(default)]
         source_app: Option<String>,
     },
@@ -328,6 +330,9 @@ pub struct ClipboardService {
     key_provider: Option<RwLock<KeyProvider>>,
     _writer_lock: StoreWriterLock,
     inner: Arc<RwLock<InnerState>>,
+    transaction: Mutex<()>,
+    expiry_wake: Arc<Notify>,
+    expiry_persist_pending: AtomicBool,
     last_cleanup: AtomicU64,
 }
 
@@ -336,6 +341,30 @@ impl ClipboardService {
     /// `flock(2)` writer lock and decrypting persisted state if encryption is enabled.
     pub fn open(state_dir: &Path, policy: ClipboardPolicy) -> Result<Self> {
         Self::open_with_backend(state_dir, policy, SelectedClipboardBackend::auto_detect())
+    }
+
+    /// Opens a long-lived service on a Tokio runtime and schedules sensitive expiry even without RPC.
+    pub fn open_background(state_dir: &Path, policy: ClipboardPolicy) -> Result<Arc<Self>> {
+        let service = Arc::new(Self::open(state_dir, policy)?);
+        service.start_expiry_worker()?;
+        Ok(service)
+    }
+
+    fn start_expiry_worker(self: &Arc<Self>) -> Result<()> {
+        if self.policy.sensitive_ttl_secs == 0
+            || (!self.policy.store_sensitive && self.next_sensitive_expiry_secs().is_none())
+        {
+            return Ok(());
+        }
+
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            ClipboardError::BackendUnavailable("sensitive expiry requires a Tokio runtime".into())
+        })?;
+        runtime.spawn(run_expiry_worker(
+            Arc::downgrade(self),
+            Arc::clone(&self.expiry_wake),
+        ));
+        Ok(())
     }
 
     /// Opens a store with an explicit backend (intended for deterministic tests).
@@ -460,6 +489,9 @@ impl ClipboardService {
                 snippets: state.snippets,
                 last_error,
             })),
+            transaction: Mutex::new(()),
+            expiry_wake: Arc::new(Notify::new()),
+            expiry_persist_pending: AtomicBool::new(false),
             last_cleanup: AtomicU64::new(now),
         };
         if cleaned > 0 {
@@ -505,6 +537,10 @@ impl ClipboardService {
                 Err(e) => guard.last_error = Some(e.to_string()),
             }
         }
+        if res.is_ok() {
+            self.expiry_persist_pending.store(false, Ordering::Relaxed);
+            self.expiry_wake.notify_one();
+        }
         res
     }
 
@@ -529,16 +565,16 @@ impl ClipboardService {
         let warning = Some(match probe.warning.clone() {
             Some(mut warning) => {
                 warning.push_str(
-                    " Foreground app detection is unavailable without compositor permission; app exclusions rely on caller-supplied source_app and are explicitly degraded.",
+                    " Foreground app detection is unavailable without compositor permission; passive capture with unknown source is blocked while app exclusions are active. Explicit record operations remain available; with no exclusions, unknown-source capture still relies on MIME and credential checks.",
                 );
                 warning
             }
-            None => "Foreground app detection is unavailable without compositor permission; app exclusions rely on caller-supplied source_app and are explicitly degraded.".to_string(),
+            None => "Foreground app detection is unavailable without compositor permission; passive capture with unknown source is blocked while app exclusions are active. Explicit record operations remain available; with no exclusions, unknown-source capture still relies on MIME and credential checks.".to_string(),
         });
         ClipboardHealth {
             backend: probe.backend_name.clone(),
             backend_kind: probe.backend_kind,
-            can_monitor: probe.can_monitor,
+            can_monitor: probe.can_monitor && !self.privacy.has_configured_exclusions(),
             warning,
             paused: self.privacy.is_paused(),
             private_mode: self.privacy.is_private_mode(),
@@ -599,7 +635,7 @@ impl ClipboardService {
     }
 
     /// Immediately evicts expired sensitive items regardless of `cleanup_interval_secs`.
-    pub(crate) fn expire_sensitive_now(&self) -> Result<()> {
+    fn expire_sensitive_now(&self) -> Result<()> {
         if self.policy.sensitive_ttl_secs == 0 {
             return Ok(());
         }
@@ -609,12 +645,16 @@ impl ClipboardService {
                 .inner
                 .write()
                 .map_err(|_| ClipboardError::LockPoisoned("inner".to_string()))?;
-            if !guard.history.has_expired_sensitive(&self.policy, now) {
-                return Ok(());
+            if guard.history.has_expired_sensitive(&self.policy, now) {
+                guard.history.enforce_limits(&self.policy, now)
+            } else {
+                0
             }
-            guard.history.enforce_limits(&self.policy, now)
         };
         if evicted > 0 {
+            self.expiry_persist_pending.store(true, Ordering::Relaxed);
+        }
+        if self.expiry_persist_pending.load(Ordering::Relaxed) {
             self.persist()?;
         }
         Ok(())
@@ -623,19 +663,24 @@ impl ClipboardService {
     /// Returns seconds until the next stored sensitive item expires (`Some(0)` if already
     /// expired), or `None` when no sensitive items exist or sensitive TTL is disabled.
     pub fn next_sensitive_expiry_secs(&self) -> Option<u64> {
+        if self.expiry_persist_pending.load(Ordering::Relaxed) {
+            return Some(0);
+        }
         let guard = self.inner.read().ok()?;
         guard
             .history
             .next_sensitive_expiry_secs(&self.policy, unix_now_secs())
     }
 
-    /// Returns `true` when capture is suppressed due to pause or private mode.
-    pub(crate) fn is_capture_suppressed(&self) -> bool {
-        self.privacy.is_paused() || self.privacy.is_private_mode()
-    }
-
     /// Executes an RPC request and returns a structured RPC response.
     pub fn handle_request(&self, req: ClipboardRpcRequest) -> ClipboardRpcResponse {
+        let Ok(_transaction) = self.transaction.lock() else {
+            let err = ClipboardError::LockPoisoned("clipboard transaction".into());
+            return ClipboardRpcResponse::Error {
+                code: error_code(&err).to_string(),
+                message: err.to_string(),
+            };
+        };
         if let Err(err) = self.expire_sensitive_now() {
             if let Ok(mut guard) = self.inner.write() {
                 guard.last_error = Some(err.to_string());
@@ -756,20 +801,62 @@ impl ClipboardService {
                 self.record_payload(payload, source_app, None)
             }
             ClipboardRpcRequest::CaptureFromBackend { source_app } => {
+                if let Some(reason) = self.privacy.backend_source_skip(source_app.as_deref()) {
+                    return Ok(ClipboardRpcResponse::Skipped { reason });
+                }
                 // Fail closed when MIME target probing fails or overflows to prevent
                 // capturing password-manager secrets without hint inspection.
-                let types = self.backend.list_mime_types()?;
-                let mime_hint = crate::backend::detect_password_hint_mime(&types);
-                let text = if mime_hint.is_some() {
-                    String::new()
+                let mut types = self.backend.list_mime_types()?;
+                if let Some(hint) = crate::backend::detect_password_hint_mime(&types) {
+                    return Ok(ClipboardRpcResponse::Skipped {
+                        reason: SkipReason::PasswordHint { hint },
+                    });
+                }
+                let Some(target) = passive_mime_target(&types) else {
+                    return Err(ClipboardError::BackendUnavailable(
+                        "clipboard offers no supported MIME type".into(),
+                    ));
+                };
+                let data =
+                    Zeroizing::new(self.backend.read_mime(target, self.policy.max_item_bytes)?);
+                let mut after = self.backend.list_mime_types()?;
+                if let Some(hint) = crate::backend::detect_password_hint_mime(&after) {
+                    return Ok(ClipboardRpcResponse::Skipped {
+                        reason: SkipReason::PasswordHint { hint },
+                    });
+                }
+                let target = target.to_string();
+                types.sort_unstable();
+                after.sort_unstable();
+                if types != after {
+                    return Err(ClipboardError::BackendUnavailable(
+                        "clipboard targets changed during capture".into(),
+                    ));
+                }
+                let payload = if target == "text/uri-list" {
+                    let value = String::from_utf8_lossy(&data);
+                    let (paths, uris) = parse_uri_list(&value);
+                    if paths.is_empty() && uris.is_empty() {
+                        return Err(ClipboardError::InvalidInput(
+                            "clipboard URI list contains no file references".into(),
+                        ));
+                    }
+                    ClipboardPayload::FileRefs { paths, uris }
+                } else if target.starts_with("image/") {
+                    ClipboardPayload::Image {
+                        mime: target,
+                        width: None,
+                        height: None,
+                        data_b64: BASE64.encode(data.as_slice()),
+                        byte_len: data.len(),
+                    }
                 } else {
-                    self.backend.read_text()?
+                    ClipboardPayload::Text {
+                        text: String::from_utf8_lossy(&data).into_owned(),
+                        mime: "text/plain;charset=utf-8".into(),
+                    }
                 };
-                let payload = ClipboardPayload::Text {
-                    text,
-                    mime: "text/plain;charset=utf-8".to_string(),
-                };
-                self.record_payload(payload, source_app, mime_hint)
+                self.record_payload(payload, source_app, None)
             }
             ClipboardRpcRequest::CopyBack {
                 id,
@@ -1350,6 +1437,73 @@ impl ClipboardService {
     }
 }
 
+fn passive_mime_target(types: &[String]) -> Option<&str> {
+    [
+        "text/uri-list",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+    ]
+    .iter()
+    .find_map(|preferred| {
+        types
+            .iter()
+            .find(|target| target.eq_ignore_ascii_case(preferred))
+    })
+    .map(String::as_str)
+}
+
+impl Drop for ClipboardService {
+    fn drop(&mut self) {
+        self.expiry_wake.notify_one();
+    }
+}
+
+async fn run_expiry_worker(service: Weak<ClipboardService>, wake: Arc<Notify>) {
+    // Recheck wall time while an expiry is pending, including after clock adjustments.
+    // With no sensitive entries or outstanding write, there are no timed wakeups.
+    const RECHECK: Duration = Duration::from_secs(60);
+    loop {
+        let next = match service.upgrade() {
+            Some(service) => service.next_sensitive_expiry_secs(),
+            None => return,
+        };
+        let delay = match next {
+            Some(0) => {
+                let service = service.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(service) = service.upgrade() else {
+                        return Ok(());
+                    };
+                    let _transaction = service.transaction.lock().map_err(|_| {
+                        ClipboardError::LockPoisoned("clipboard transaction".into())
+                    })?;
+                    service.expire_sensitive_now()
+                })
+                .await;
+                if matches!(result, Ok(Ok(()))) {
+                    continue;
+                }
+                tracing::warn!("sensitive clipboard expiry could not be persisted");
+                RECHECK
+            }
+            Some(seconds) => Duration::from_secs(seconds).min(RECHECK),
+            None => {
+                wake.notified().await;
+                continue;
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = wake.notified() => {}
+        }
+    }
+}
+
 fn error_code(err: &ClipboardError) -> &'static str {
     match err {
         ClipboardError::Io { .. } => "io_error",
@@ -1392,6 +1546,70 @@ mod tests {
             can_direct_io: false,
             warning: None,
         })
+    }
+
+    #[test]
+    fn unknown_passive_source_with_exclusions_is_blocked_before_backend_io() {
+        let tmp = tempfile::tempdir().expect("temporary fixture");
+        let policy = ClipboardPolicy {
+            excluded_apps: vec!["custom-vault".into()],
+            encrypted_at_rest: false,
+            cleanup_interval_secs: 0,
+            ..ClipboardPolicy::default()
+        };
+        let svc = ClipboardService::open_with_backend(tmp.path(), policy, manual_backend())
+            .expect("manual backend service");
+        // Manual backend always fails when asked for MIME targets. A structured skip
+        // therefore proves that neither target probing nor payload read was reached.
+        for source_app in [None, Some(String::new()), Some("  ".into())] {
+            let response =
+                svc.handle_request(ClipboardRpcRequest::CaptureFromBackend { source_app });
+            assert!(matches!(
+                response,
+                ClipboardRpcResponse::Skipped {
+                    reason: SkipReason::UnknownSourceWithExclusions
+                }
+            ));
+        }
+        assert!(matches!(
+            svc.handle_request(ClipboardRpcRequest::CaptureFromBackend {
+                source_app: Some("custom-vault".into())
+            }),
+            ClipboardRpcResponse::Skipped {
+                reason: SkipReason::ExcludedApp { .. }
+            }
+        ));
+        assert_eq!(svc.health_snapshot().active_items, 0);
+        assert!(matches!(
+            svc.handle_request(ClipboardRpcRequest::CaptureFromBackend {
+                source_app: Some("ordinary-editor".into())
+            }),
+            ClipboardRpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            svc.handle_request(ClipboardRpcRequest::RecordText {
+                text: "synthetic explicit record".into(),
+                mime: None,
+                source_app: None,
+                mime_hint: None
+            }),
+            ClipboardRpcResponse::Recorded(_)
+        ));
+        assert_eq!(svc.health_snapshot().active_items, 1);
+
+        let empty = tempfile::tempdir().expect("empty exclusion fixture");
+        let policy = ClipboardPolicy {
+            excluded_apps: vec![],
+            encrypted_at_rest: false,
+            cleanup_interval_secs: 0,
+            ..ClipboardPolicy::default()
+        };
+        let svc = ClipboardService::open_with_backend(empty.path(), policy, manual_backend())
+            .expect("manual backend service");
+        assert!(matches!(
+            svc.handle_request(ClipboardRpcRequest::CaptureFromBackend { source_app: None }),
+            ClipboardRpcResponse::Error { .. }
+        ));
     }
 
     #[test]

@@ -6,8 +6,9 @@ use crate::paths::AppPaths;
 use crate::safe_fs::{read_file_bounded_nofollow, sha256_hex, write_atomic_private_file};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Current backup manifest format version.
@@ -266,6 +267,79 @@ fn compute_manifest_digest(files: &[BackupFileEntry]) -> String {
     sha256_hex(material.as_bytes())
 }
 
+// The application-provided root is trusted after opening its directory descriptor.
+// Ancestors of that configured root may themselves be legitimate XDG path aliases;
+// the root entry, and all subsequent relative components, must not be symlinks.
+fn open_backup_root(base: &Path) -> Result<Option<rustix::fd::OwnedFd>> {
+    use rustix::fs::{open, Mode, OFlags};
+    match open(
+        base,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(errno) => Err(CoreError::Io {
+            path: base.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        }),
+    }
+}
+
+fn read_backup_entry(
+    root_fd: &rustix::fd::OwnedFd,
+    base: &Path,
+    rel: &Path,
+) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+
+    // App roots may contain deliberately mounted storage. Do not prohibit legitimate
+    // mounts here; unlike file search, backup has no separate mount exclusion policy.
+    // Resolve relative to the pinned root, never reopen a joined absolute pathname.
+    let full = base.join(rel);
+    let fd = match openat2(
+        root_fd,
+        rel,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(errno) => {
+            return Err(CoreError::Io {
+                path: full,
+                source: io::Error::from_raw_os_error(errno.raw_os_error()),
+            })
+        }
+    };
+    let file = fs::File::from(fd);
+    let metadata = file.metadata().map_err(|source| CoreError::Io {
+        path: full.clone(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to read non-regular backup file: {}",
+            full.display()
+        )));
+    }
+    let mut out = Vec::new();
+    file.take(MAX_BACKUP_FILE_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|source| CoreError::Io {
+            path: full.clone(),
+            source,
+        })?;
+    if out.len() as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(CoreError::InvalidPath(format!(
+            "backup file exceeds maximum allowed size: {}",
+            full.display()
+        )));
+    }
+    Ok(Some(out))
+}
+
 fn collect_entry(
     base: &Path,
     root: BackupRoot,
@@ -274,8 +348,10 @@ fn collect_entry(
     total_bytes: &mut u64,
 ) -> Result<()> {
     let rel_buf = validate_rel_path(rel)?;
-    let full = base.join(rel_buf);
-    let Some(bytes) = read_file_bounded_nofollow(&full, MAX_BACKUP_FILE_BYTES)? else {
+    let Some(root_fd) = open_backup_root(base)? else {
+        return Ok(());
+    };
+    let Some(bytes) = read_backup_entry(&root_fd, base, &rel_buf)? else {
         return Ok(());
     };
     let next_total = total_bytes.saturating_add(bytes.len() as u64);
@@ -324,7 +400,7 @@ fn collect_workflow_entries(
     if !meta.file_type().is_dir() {
         return Ok(());
     }
-    let mut names = Vec::new();
+    let mut names = BTreeSet::new();
     for entry in fs::read_dir(&workflows_dir).map_err(|source| CoreError::Io {
         path: workflows_dir.clone(),
         source,
@@ -346,13 +422,34 @@ fn collect_workflow_entries(
         if !entry_meta.file_type().is_file() {
             continue;
         }
-        names.push(rel);
+        names.insert(rel);
+        if names.len() > MAX_BACKUP_WORKFLOW_FILES {
+            let _ = names.pop_last();
+        }
     }
-    names.sort();
-    for rel in names.into_iter().take(MAX_BACKUP_WORKFLOW_FILES) {
+    for rel in names {
         collect_entry(data_dir, BackupRoot::Data, &rel, out, total_bytes)?;
     }
     Ok(())
+}
+
+struct BackupJson(Vec<u8>);
+
+impl Write for BackupJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) as u64 > MAX_BACKUP_TOTAL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "serialized backup exceeds the maximum allowed size",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Builds and verifies a backup manifest from `paths` and optionally writes it atomically to `dest`.
@@ -424,9 +521,10 @@ pub fn create_backup(
     };
 
     if let Some(target) = dest {
-        let json = serde_json::to_vec_pretty(&manifest)
+        let mut json = BackupJson(Vec::new());
+        serde_json::to_writer_pretty(&mut json, &manifest)
             .map_err(|err| CoreError::ConfigParse(err.to_string()))?;
-        write_atomic_private_file(target, &json)?;
+        write_atomic_private_file(target, &json.0)?;
     }
     Ok(manifest)
 }
@@ -967,6 +1065,68 @@ mod tests {
         let _ = fs::remove_dir_all(&cap_root);
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&dst_root);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_reads_only_through_pinned_root_and_refuses_symlinks() -> Result<()> {
+        let dir = temp_root("pinned-root");
+        let base = dir.join("root");
+        let outside = dir.join("outside");
+        let moved = dir.join("moved");
+        fs::create_dir_all(base.join("sub")).map_err(|source| CoreError::Io {
+            path: base.clone(),
+            source,
+        })?;
+        write_atomic_private_file(&base.join("sub/settings.json"), b"original")?;
+        write_atomic_private_file(&outside.join("settings.json"), b"outside")?;
+        let fd = open_backup_root(&base)?.expect("synthetic root exists");
+        assert_eq!(
+            read_backup_entry(&fd, &base, Path::new("sub/settings.json"))?,
+            Some(b"original".to_vec())
+        );
+        assert!(read_backup_entry(&fd, &base, Path::new("sub/missing.json"))?.is_none());
+        assert!(read_backup_entry(&fd, &base, Path::new("sub")).is_err());
+        assert!(std::os::unix::fs::symlink(&outside, base.join("linked")).is_ok());
+        assert!(read_backup_entry(&fd, &base, Path::new("linked/settings.json")).is_err());
+        assert!(
+            std::os::unix::fs::symlink(outside.join("settings.json"), base.join("link.json"))
+                .is_ok()
+        );
+        assert!(read_backup_entry(&fd, &base, Path::new("link.json")).is_err());
+        assert!(fs::rename(&base, &moved).is_ok());
+        assert!(std::os::unix::fs::symlink(&outside, &base).is_ok());
+        assert!(open_backup_root(&base).is_err());
+        assert_eq!(
+            read_backup_entry(&fd, &base, Path::new("sub/settings.json"))?,
+            Some(b"original".to_vec())
+        );
+        assert!(open_backup_root(&dir.join("missing"))?.is_none());
+        drop(fd);
+        assert!(fs::remove_dir_all(&dir).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_over_limit_serialized_backup_without_replacing_destination() -> Result<()> {
+        let root = temp_root("encoded-cap");
+        let paths = AppPaths::from_root(&root);
+        paths.ensure_dirs()?;
+
+        // Every NUL uses six bytes when encoded as a JSON string. The raw entry
+        // fits both source limits, but its archive representation does not.
+        let source = paths.data_dir.join("automation/workflows/large.json");
+        write_atomic_private_file(&source, &vec![0; 3 * 1024 * 1024])?;
+        let dest = root.join("backup.json");
+        write_atomic_private_file(&dest, b"prior backup")?;
+
+        let result = create_backup(&paths, &AppConfig::default(), true, Some(&dest));
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&dest).ok().as_deref(),
+            Some(b"prior backup".as_slice())
+        );
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

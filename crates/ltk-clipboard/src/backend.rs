@@ -278,9 +278,9 @@ pub fn probe_clipboard_backend() -> ClipboardBackendProbe {
                 (
                     BackendKind::X11Selection,
                     "x11-xsel".to_string(),
+                    false,
                     true,
-                    true,
-                    None,
+                    Some("Passive X11 monitoring requires xclip to verify clipboard targets before reading.".to_string()),
                 )
             } else {
                 (
@@ -435,6 +435,27 @@ impl SelectedClipboardBackend {
             .filter(|line| !line.is_empty())
             .map(str::to_string)
             .collect())
+    }
+
+    /// Reads a previously advertised MIME target within the caller's clipboard size limit.
+    pub(crate) fn read_mime(&self, target: &str, limit: usize) -> Result<Vec<u8>> {
+        match self.probe.backend_kind {
+            BackendKind::WlrDataControl => run_with_timeout_limit(
+                "wl-paste",
+                &["--no-newline", "--type", target],
+                None,
+                limit as u64,
+            ),
+            BackendKind::X11Selection if self.probe.has_xclip => run_with_timeout_limit(
+                "xclip",
+                &["-o", "-selection", "clipboard", "-t", target],
+                None,
+                limit as u64,
+            ),
+            _ => Err(ClipboardError::BackendUnavailable(
+                "clipboard backend does not support reading a MIME target".into(),
+            )),
+        }
     }
 
     /// Writes UTF-8 text to the desktop clipboard if the active backend permits direct writes.
