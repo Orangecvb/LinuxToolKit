@@ -14,7 +14,6 @@ desktop-gui = [
     "dep:slint",
     "dep:ltk-clipboard-ui",
     "dep:i-slint-backend-winit",
-    "dep:image",
     "dep:arboard",
 ]
 
@@ -42,7 +41,7 @@ zeroize.workspace = true
 slint = { workspace = true, optional = true }
 ltk-clipboard-ui = { path = "../ltk-clipboard-ui", optional = true, features = ["desktop-gui"] }
 i-slint-backend-winit = { version = "=1.19.1", default-features = false, optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 arboard = { version = "3.7", default-features = false, features = ["image-data"], optional = true }
 
 [lints]

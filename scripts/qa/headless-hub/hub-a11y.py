@@ -107,6 +107,49 @@ def click(button):
 
 home = "工具箱概览"
 until(lambda: find(home), home)
+if mode == "fonts":
+    def gs(*args):
+        return subprocess.check_output(["gsettings", *args], text=True, timeout=5).strip()
+
+    def snapshot():
+        return (gs("list-recursively", "org.gnome.desktop.interface"),
+                gs("list-recursively", "org.gnome.desktop.wm.preferences"))
+
+    original = snapshot()
+    if gs("get", "org.gnome.desktop.interface", "font-name") != "'DejaVu Sans 11'":
+        raise RuntimeError("fixture baseline did not persist via private dconf")
+    switch("字体管理", "系统字体管理", home)
+    click("刷新读取")
+    until(lambda: find("当前设置 · DejaVu Sans 11"), "private GNOME baseline loaded")
+    print("FONT LOAD PASS: private real GSettings baseline visible", flush=True)
+    fields = [obj for _, obj in nodes(app()) if obj.get_role() == Atspi.Role.ENTRY and obj.get_state_set().contains(Atspi.StateType.SHOWING)]
+    if len(fields) != 3:
+        dump(app())
+        raise RuntimeError("expected size, scaling and family-filter entries")
+    if not fields[2].set_text_contents("DejaVu Sans"):
+        raise RuntimeError("font query text input failed")
+    click("筛选")
+    if not fields[0].set_text_contents("13"):
+        raise RuntimeError("size edit failed")
+    click("应用到 GNOME")
+    try:
+        until(lambda: find("已应用字体设置"), "font application acknowledgement")
+    except RuntimeError:
+        dump(app())
+        print("PRIVATE GSETTINGS READBACK", gs("get", "org.gnome.desktop.interface", "font-name"), flush=True)
+        raise
+    if gs("get","org.gnome.desktop.interface","font-name") != "'DejaVu Sans 13'":
+        raise RuntimeError("private dconf actual font value did not become 13pt")
+    print("FONT APPLY PASS: actual installed DejaVu Sans resized via private GNOME GSettings", flush=True)
+    click("刷新读取")
+    until(lambda: find("当前设置 · DejaVu Sans 13"), "UI reload after apply")
+    click("撤销上次应用")
+    until(lambda: find("当前设置 · DejaVu Sans 11"), "UI restoration marker")
+    if snapshot() != original:
+        raise RuntimeError("private GNOME settings not identical to baseline after undo")
+    print("FONT UNDO PASS: complete interface and WM schemas matched original", flush=True)
+    sys.exit(0)
+
 if mode == "todo":
     switch("自动化与待办", "添加待办", home)
     click("刷新")
@@ -190,6 +233,78 @@ if mode == "functions":
     if "files" not in payload:
         raise RuntimeError("backup manifest does not expose files")
     print("PRODUCT ACTION PASS: UI saved nonempty portable settings and created one parseable backup manifest", flush=True)
+    sys.exit(0)
+
+if mode == "image":
+    import socket, struct, base64
+    switch("剪贴板", "剪贴板管理", home)
+    click("刷新")
+    until(lambda: find("fixture-hub-history-127", contains=True), "text row appears")
+    until(lambda: find("预览图片", True), "PNG preview button appears")
+    print("CLIPBOARD UI BOTH TEXT AND IMAGE ROWS PASS", flush=True)
+    daemon_socket = Path.home() / "portable/runtime/daemon.sock"
+
+    def rpc(op, **params):
+        payload = json.dumps({"id":1, "protocol_version":1, "command":{"op":"clipboard_call","request_json":json.dumps({"op":op, **params})}}).encode()
+        with socket.socket(socket.AF_UNIX) as con:
+            con.settimeout(5)
+            con.connect(str(daemon_socket))
+            con.sendall(b"LTKI"+struct.pack(">HI",1,len(payload))+payload)
+            def exact(n):
+                out=b""
+                while len(out)<n:
+                    v=con.recv(n-len(out))
+                    if not v: raise RuntimeError("short IPC read")
+                    out+=v
+                return out
+            hdr=exact(10)
+            assert hdr[:4]==b"LTKI"
+            ver,n=struct.unpack(">HI",hdr[4:])
+            assert ver==1 and n<=1024*1024
+            reply=json.loads(exact(n))
+            obj=reply["response"]
+            return json.loads(obj["json"]) if obj.get("kind")=="clipboard_data" else obj
+
+    listing = rpc("search",query="",limit=20)
+    rows=listing["items"]
+    image=next(r for r in rows if r["kind"]=="image")
+    thumb=rpc("image_thumbnail",id=image["id"])
+    assert thumb["kind"]=="thumbnail", thumb
+    w,h=thumb["width"],thumb["height"]
+    pixels=base64.b64decode(thumb["rgba_b64"],validate=True)
+    assert 1<=w<=128 and 1<=h<=128 and len(pixels)==w*h*4
+    actual=[tuple(pixels[(y*w+x)*4:(y*w+x)*4+4]) for x,y in [(0,0),(w-1,0),(0,h-1),(w-1,h-1)]]
+    assert actual==[(255,0,0,255),(0,255,0,255),(0,0,255,255),(255,255,255,255)], actual
+    print("CLIPBOARD DAEMON PNG THUMBNAIL RGBA CORNERS MATCH", w,h, flush=True)
+    click("预览图片")
+    until(lambda: find("所选图片预览"), "visible rendered preview container")
+    print("CLIPBOARD UI PREVIEW PASS: selected image view appears", flush=True)
+    until(lambda: True if not find("所选图片预览") else None, "preview expiry")
+    click("复制图片")
+    until(lambda: find("未确认系统剪贴板写入",contains=True), "honest unsupported PNG copy")
+    print("CLIPBOARD PNG COPY BACKEND UNAVAILABLE AS EXPECTED", flush=True)
+    click("刷新")
+    until(lambda: find("复制文本",True), "text copy control after refresh")
+    click("复制文本")
+    until(lambda: find("未确认系统剪贴板写入",contains=True), "honest unsupported text copy")
+    print("CLIPBOARD TEXT COPY BACKEND UNAVAILABLE AS EXPECTED", flush=True)
+    click("刷新")
+    until(lambda: find("私密模式",True), "private control")
+    click("私密模式")
+    until(lambda: find("退出私密",True), "private mode enabled")
+    assert not find("所选图片预览") and not find("fixture-hub-history-127",contains=True)
+    assert rpc("image_thumbnail",id=image["id"]).get("kind")=="error"
+    assert rpc("copy_back",id=image["id"],allow_sensitive=False).get("kind")=="error"
+    print("CLIPBOARD PRIVATE MODE BLOCKS THUMBNAIL AND COPY", flush=True)
+    click("退出私密")
+    until(lambda: find("私密模式",True),"private mode disabled")
+    blocked = rpc("record_text", text="fixture-sensitive-synthetic", mime_hint="x-kde-passwordManagerHint")
+    assert blocked.get("kind")=="skipped", blocked
+    assert not any("fixture-sensitive-synthetic" in r.get("preview","") for r in rpc("search",query="",limit=20)["items"])
+    assert rpc("delete",id=image["id"]).get("kind")=="ok"
+    assert rpc("image_thumbnail",id=image["id"]).get("kind")=="error"
+    assert rpc("copy_back",id=image["id"],allow_sensitive=False).get("kind")=="error"
+    print("CLIPBOARD SENSITIVE DEFAULT AND RECYCLE GUARDS PASS", flush=True)
     sys.exit(0)
 
 if mode == "clipboard":

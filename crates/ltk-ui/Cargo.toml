@@ -10,10 +10,11 @@ publish.workspace = true
 
 [features]
 default = []
-desktop-gui = ["dep:slint", "dep:ksni", "dep:clap", "dep:ltk-ipc", "dep:ltk-clipboard", "dep:ltk-search", "dep:ltk-fonts", "dep:tokio"]
+desktop-gui = ["dep:base64", "dep:slint", "dep:ksni", "dep:clap", "dep:ltk-ipc", "dep:ltk-clipboard", "dep:ltk-search", "dep:ltk-fonts", "dep:tokio"]
 gpu-renderer = ["desktop-gui", "slint/renderer-femtovg"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 ltk-core.workspace = true
 ltk-platform.workspace = true
 serde.workspace = true

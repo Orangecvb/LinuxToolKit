@@ -22,6 +22,8 @@ mod desktop_controls;
 mod fonts;
 #[path = "hub/search.rs"]
 mod search;
+#[path = "hub/search_setup.rs"]
+mod search_setup;
 #[path = "hub/todo.rs"]
 mod todo;
 
@@ -434,6 +436,8 @@ fn run() -> Result<(), String> {
     desktop_controls::wire(&window, &commands, paths_rc.state_dir.clone());
     fonts::wire(&window, (*paths_rc).clone(), config_path);
     search::wire(&window, paths_rc.socket_path());
+    window.set_setup_supported(store_rc.path() == paths_rc.config_file());
+    search_setup::wire(&window, Rc::clone(&store_rc), paths_rc.socket_path(), paths_rc.runtime_dir.clone(), store_rc.path() == paths_rc.config_file(), Rc::clone(&state));
     clipboard::wire(&window, paths_rc.socket_path());
     todo::wire(&window, &commands);
     {
@@ -480,18 +484,16 @@ fn run() -> Result<(), String> {
         let weak = window.as_weak();
         let st = Rc::clone(&state);
         let store_ref = Rc::clone(&store_rc);
+        let runtime = paths_rc.runtime_dir.clone();
         window.on_toggle_module(move |id, enabled| {
             let Some(win) = weak.upgrade() else {
                 return;
             };
             let id_str = id.to_string();
-            let mut next = st.borrow().clone();
-            if !set_module_enabled(&mut next, &id_str, enabled) {
-                win.set_status_bar(SharedString::from("该模块不支持切换"));
-                return;
-            }
-            match store_ref.save(&next) {
-                Ok(()) => {
+            match search_setup::update_config(&store_ref, &runtime, |next| {
+                if set_module_enabled(next, &id_str, enabled) { Ok(()) } else { Err("该模块不支持切换".into()) }
+            }) {
+                Ok(next) => {
                     *st.borrow_mut() = next;
                     let cat = category_from_index(win.get_category_index());
                     let q = win.get_search_query().to_string();
@@ -555,16 +557,18 @@ fn run() -> Result<(), String> {
         let weak = window.as_weak();
         let st = Rc::clone(&state);
         let store_ref = Rc::clone(&store_rc);
+        let runtime = paths_rc.runtime_dir.clone();
         window.on_save_settings(move || {
             let Some(win) = weak.upgrade() else {
                 return;
             };
-            let mut next = st.borrow().clone();
-            next.general.language = index_to_lang(win.get_language_index()).to_string();
-            next.general.theme = index_to_theme(win.get_theme_index()).to_string();
-            next.general.log_level = index_to_log(win.get_log_level_index()).to_string();
-            match store_ref.save(&next) {
-                Ok(()) => {
+            match search_setup::update_config(&store_ref, &runtime, |next| {
+                next.general.language = index_to_lang(win.get_language_index()).to_string();
+                next.general.theme = index_to_theme(win.get_theme_index()).to_string();
+                next.general.log_level = index_to_log(win.get_log_level_index()).to_string();
+                Ok(())
+            }) {
+                Ok(next) => {
                     *st.borrow_mut() = next;
                     win.set_status_bar(SharedString::from("已原子保存统一设置"));
                 }

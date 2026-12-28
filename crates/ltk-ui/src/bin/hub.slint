@@ -119,6 +119,10 @@ export component HubWindow inherits Window {
     in property <bool> clip-has-next;
     in property <string> clip-status-note: "点击刷新加载本地加密剪贴板历史";
     in property <[ClipRowData]> clip-rows;
+    in property <image> clip-image;
+    in property <bool> clip-image-visible;
+    callback clip-preview(string);
+    callback clip-copy(string);
 
     // Tab 4: Tray & Desktop
     in-out property <int> tray-icon-size: 16;
@@ -152,6 +156,12 @@ export component HubWindow inherits Window {
     in-out property <string> launcher-query;
     in-out property <int> launcher-scope: 0; // 0=全部(应用/命令/书签/文件), 1=应用, 2=文件(守护), 3=命令, 4=书签
     in property <[SearchHitData]> search-hits;
+    in-out property <string> setup-input;
+    in property <string> setup-pending;
+    in property <string> setup-roots;
+    in property <string> setup-note: "仅搜索已授权目录。可添加目录，再应用搜索设置。";
+    in-out property <bool> setup-expanded;
+    in property <bool> setup-supported: true;
     in property <string> search-summary: "输入关键词检索应用、命令、书签或守护索引文件";
     in-out property <bool> launcher-content;
     in property <string> search-preview;
@@ -200,6 +210,10 @@ export component HubWindow inherits Window {
     callback tp-add-rule();
     callback tp-remove-rule(int, string);
 
+    callback setup-prepare();
+    callback setup-cancel();
+    callback setup-save();
+    callback setup-apply();
     callback launcher-search();
     callback launcher-preview(int);
     callback launcher-run(int);
@@ -487,6 +501,11 @@ export component HubWindow inherits Window {
                         selected => { root.clip-refresh(); }
                     }
                 }
+                if root.clip-image-visible && !root.clip-private: HorizontalLayout {
+                    spacing: 8px;
+                    Image { source: root.clip-image; width: 128px; height: 128px; image-fit: contain; }
+                    Text { text: "所选图片预览"; vertical-alignment: center; }
+                }
                 Text { text: root.clip-status-note; color: Palette.foreground; opacity: 0.72; font-size: 11px; wrap: word-wrap; }
                 Text { text: "这里只支持移入和恢复回收站，批量清空和彻底删除请使用剪贴板专用工具。"; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
                 HorizontalLayout {
@@ -507,6 +526,8 @@ export component HubWindow inherits Window {
                                     Text { text: "[" + row.kind + "] " + row.preview; color: Palette.foreground; font-size: 12px; font-weight: 600; overflow: elide; }
                                     Text { text: row.meta; color: Palette.foreground; opacity: 0.65; font-size: 10px; }
                                 }
+                                if !row.deleted && !row.sensitive && row.kind == "图片": Button { text: "预览图片"; enabled: !root.clip-busy; clicked => { root.clip-preview(row.id); } }
+                                if !row.deleted && !row.sensitive && (row.kind == "文本" || row.kind == "图片"): Button { text: row.kind == "图片" ? "复制图片" : "复制文本"; enabled: !root.clip-busy; clicked => { root.clip-copy(row.id); } }
                                 if !row.deleted: Button { text: row.favorite ? "取消收藏" : "收藏"; enabled: !root.clip-busy; clicked => { root.clip-set-fav(row.id, !row.favorite); } }
                                 if !row.deleted: Button { text: "移入回收站"; enabled: !root.clip-busy; clicked => { root.clip-delete(row.id); } }
                                 if row.deleted: Button { text: "恢复"; enabled: !root.clip-busy; clicked => { root.clip-restore(row.id); } }
@@ -625,7 +646,29 @@ export component HubWindow inherits Window {
             // TAB 6: Search & Launcher
             if root.active-tab == 6: VerticalLayout {
                 spacing: 10px;
-                Text { text: "搜索与快速启动"; color: Palette.foreground; font-size: 22px; font-weight: 700; }
+                HorizontalLayout {
+                    Text { text: "搜索与快速启动"; color: Palette.foreground; font-size: 22px; font-weight: 700; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "授权与搜索设置"; clicked => { root.setup-expanded = !root.setup-expanded; } }
+                }
+                if root.setup-expanded: VerticalLayout {
+                    spacing: 5px;
+                    Text { text: root.setup-roots == "" ? "当前未授权任何目录" : "已保存授权目录：\n" + root.setup-roots; wrap: word-wrap; }
+                    HorizontalLayout {
+                        LineEdit { horizontal-stretch: 1; text <=> root.setup-input; enabled: root.setup-supported && root.setup-pending == ""; placeholder-text: "填写要授权的本地目录绝对路径"; }
+                        Button { text: "核对目录"; enabled: root.setup-supported && root.setup-pending == ""; clicked => { root.setup-prepare(); } }
+                    }
+                    if root.setup-pending != "": VerticalLayout {
+                        Text { text: "确认授权：" + root.setup-pending; wrap: word-wrap; }
+                        HorizontalLayout {
+                            Button { text: "确认新增授权"; clicked => { root.setup-save(); } }
+                            Button { text: "取消授权"; clicked => { root.setup-cancel(); } }
+                        }
+                    }
+                    Button { text: "应用搜索设置"; enabled: root.setup-supported && !root.operation-busy && root.setup-pending == ""; clicked => { root.setup-apply(); } }
+                    Text { text: "此处仅追加授权；撤回已有授权需在当前配置中移除对应目录后再应用搜索设置。"; font-size: 11px; wrap: word-wrap; }
+                    Text { text: root.setup-note; wrap: word-wrap; }
+                }
                 HorizontalLayout {
                     spacing: 8px;
                     ComboBox {

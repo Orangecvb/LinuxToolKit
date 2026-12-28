@@ -22,7 +22,9 @@ From this directory:
 sh hub-headless.sh /absolute/path/to/ltk-hub tree
 sh hub-headless.sh /absolute/path/to/ltk-hub assert
 sh hub-headless.sh /absolute/path/to/ltk-hub functions
+sh hub-headless.sh /absolute/path/to/ltk-hub fonts
 sh hub-headless.sh /absolute/path/to/ltk-hub clipboard /absolute/path/to/ltk-clipboard /absolute/path/to/ltk-daemon
+sh hub-headless.sh /absolute/path/to/ltk-hub image /absolute/path/to/ltk-clipboard /absolute/path/to/ltk-daemon
 sh hub-headless.sh /absolute/path/to/ltk-hub todo /absolute/path/to/ltk-daemon
 ```
 
@@ -35,12 +37,26 @@ and output together when using it as release evidence.
   checks that each distinct page marker appears and the preceding one is gone.
 - `functions` saves private portable settings and creates a new parsable
   JSON backup manifest via visible controls.
+- `fonts` opts into actual GNOME settings writes only within the fresh
+  private tmpfs/dconf/session-bus fixture. It selects the public installed
+  DejaVu Sans baseline in the private database, checks the Hub read,
+  resizes from 11 to 13, verifies the real GSettings and refreshed UI,
+  then undoes and compares complete related schemas with the baseline.
+  It does not change the font family, touch the host session or import
+  fonts. The guard rejects non-isolated execution.
 - `clipboard` starts a private daemon, inserts and verifies one known text
   entry via the real CLI, then expects Hub Refresh to show that same entry.
   It then toggles favorites and private mode, and moves the entry to the
   recycle bin, verifying each change through the CLI. A missing entry or a
   failure setting up the private daemon fails the case.
 
+- `image` tests the completely private headless GNOME configuration with
+  a synthetic text item and four-color PNG. It verifies the daemon's
+  bounded RGBA thumbnail pixels and the Hub's preview presence and expiry.
+  Its copy cases expect an honest unavailable-backend response in this
+  deliberately unsupported fixture; they do NOT validate actual system
+  clipboard writes. It also checks privacy, sensitive-capture and recycle
+  guards. Do not claim positive copy acceptance from this mode.
 - `todo` creates a disposable ordinary and recurring item through the
   real daemon CLI, then uses the actual Hub to view, complete, enter a title,
   add, and complete a second ordinary item. CLI readback verifies state,
@@ -56,5 +72,5 @@ and timeout bound all test processes.
 
 This does not cover physical input devices, production packaging or installs,
 real user clipboard monitoring, clipboard data capture via Wayland/X11,
-visual/pixel layout quality, F09 desktop font synchronization, the GNOME
+visual/pixel layout quality, F09 real host desktop font synchronization, the GNOME
 tray extension, KDE, X11, or long-run stability.

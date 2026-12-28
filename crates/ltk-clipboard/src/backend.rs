@@ -6,6 +6,7 @@ use ltk_platform::{probe_linux_capabilities, CapabilityState, ClipboardBackend, 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -120,6 +121,7 @@ fn run_with_timeout_limit(
     max_output: u64,
 ) -> Result<Vec<u8>> {
     let mut child = Command::new(prog)
+        .process_group(0)
         .args(args)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -151,10 +153,13 @@ fn run_with_timeout_limit(
             }
             buf
         });
-        if let (Some(mut w), Some(bytes)) = (stdin_pipe, stdin_bytes) {
-            let _ = w.write_all(bytes);
-            drop(w);
-        }
+        let input_h = s.spawn(move || {
+            if let (Some(mut w), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                w.write_all(bytes)
+            } else {
+                Ok(())
+            }
+        });
 
         let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
         let wait_res = loop {
@@ -164,6 +169,9 @@ fn run_with_timeout_limit(
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 Ok(None) => {
+                    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(ClipboardError::BackendUnavailable(format!(
@@ -179,6 +187,18 @@ fn run_with_timeout_limit(
             }
         };
 
+        // Always reap on a wait error, so a blocked input writer cannot keep the transaction alive.
+        if wait_res.is_err() {
+            if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let write_res = input_h.join().unwrap_or_else(|_| Err(std::io::Error::other("clipboard writer panicked")));
+        let wait_res = wait_res.and_then(|status| {
+            write_res.map(|_| status).map_err(|_| ClipboardError::BackendUnavailable("clipboard input write failed".into()))
+        });
         let out_b = out_h.join().unwrap_or_default();
         let err_b = err_h.join().unwrap_or_default();
         (out_b, err_b, wait_res)
@@ -477,6 +497,17 @@ impl SelectedClipboardBackend {
         };
 
         let _ = run_with_timeout(prog, args, Some(text.as_bytes()))?;
+        Ok(())
+    }
+
+    /// Writes an already validated, bounded PNG through the supported MIME backend.
+    pub fn write_png(&self, bytes: &[u8]) -> Result<()> {
+        let (prog, args): (&str, &[&str]) = match self.probe.backend_kind {
+            BackendKind::WlrDataControl if self.probe.has_wl_clipboard_tools => ("wl-copy", &["--type", "image/png"]),
+            BackendKind::X11Selection if self.probe.has_xclip => ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+            _ => return Err(ClipboardError::BackendUnavailable("current session does not provide a safe PNG clipboard writer".into())),
+        };
+        let _ = run_with_timeout(prog, args, Some(bytes))?;
         Ok(())
     }
 

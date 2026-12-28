@@ -17,7 +17,7 @@ use ltk_core::module::{
     BoxFuture, CancellationToken, Module, ModuleDescriptor, ModuleHealth, ModuleRegistry,
 };
 use ltk_core::supervisor::{RestartPolicy, WorkerSpec, WorkerState, WorkerSupervisor};
-use ltk_core::{AppPaths, ConfigStore, PrivacyConfig, RedactingMakeWriter, SingleInstanceLock};
+use ltk_core::{AppPaths, ConfigStore, RedactingMakeWriter, SingleInstanceLock};
 use ltk_ipc::{
     bind_private_socket, read_frame, send_request, write_frame, Command as IpcCommand,
     RequestEnvelope, Response, ResponseEnvelope, WorkerSnapshot, PROTOCOL_VERSION,
@@ -251,9 +251,7 @@ impl Module for CoreHealthModule {
 
 /// Real live file-search module backed by `ltk_search::LiveSearchService` (`inotify` + Tantivy).
 struct LiveSearchModule {
-    roots: Vec<PathBuf>,
-    privacy: PrivacyConfig,
-    enable_fulltext: bool,
+    config_path: PathBuf,
     index_file: PathBuf,
     fulltext_dir: PathBuf,
     service: Arc<StdMutex<Option<LiveSearchService>>>,
@@ -272,9 +270,7 @@ impl Module for LiveSearchModule {
     }
 
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, ltk_core::Result<()>> {
-        let roots = self.roots.clone();
-        let privacy = self.privacy.clone();
-        let enable_ft = self.enable_fulltext;
+        let config_path = self.config_path.clone();
         let idx_file = self.index_file.clone();
         let ft_dir = self.fulltext_dir.clone();
         let service_slot = Arc::clone(&self.service);
@@ -283,8 +279,10 @@ impl Module for LiveSearchModule {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let policy = SearchPolicy::from_roots(roots, &privacy);
-            let ft_opt = enable_ft.then_some(ft_dir);
+            let config = ConfigStore::new(config_path).load()?.config;
+            let roots = config.search.authorized_roots.iter().map(PathBuf::from).collect();
+            let policy = SearchPolicy::from_roots(roots, &config.privacy);
+            let ft_opt = config.search.enable_fulltext.then_some(ft_dir);
             let svc = tokio::task::spawn_blocking(move || {
                 LiveSearchService::start(policy, idx_file, ft_opt)
             })
@@ -827,13 +825,6 @@ async fn run_daemon(
     let clipboard_service = Arc::new(StdMutex::new(None));
     let clipboard_policy =
         ClipboardPolicy::from_config(&report.config.clipboard, &report.config.privacy);
-    let roots: Vec<PathBuf> = report
-        .config
-        .search
-        .authorized_roots
-        .iter()
-        .map(PathBuf::from)
-        .collect();
 
     let mut registry = ModuleRegistry::new();
     registry
@@ -844,9 +835,7 @@ async fn run_daemon(
         .map_err(|e| e.to_string())?;
     registry
         .register(Arc::new(LiveSearchModule {
-            roots,
-            privacy: report.config.privacy.clone(),
-            enable_fulltext: report.config.search.enable_fulltext,
+            config_path: config_path.clone(),
             index_file: state_dir.join("search-index.json"),
             fulltext_dir: state_dir.join("tantivy"),
             service: Arc::clone(&search_service),
