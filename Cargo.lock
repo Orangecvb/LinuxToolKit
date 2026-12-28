@@ -3384,12 +3384,17 @@ dependencies = [
 name = "ltk-nearby-helper"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "cipher",
  "clap",
+ "getrandom 0.4.4",
+ "hmac",
  "rustix 1.1.7",
  "serde",
  "serde_json",
+ "sha1",
+ "subtle",
  "tokio",
- "zbus",
  "zeroize",
 ]
 

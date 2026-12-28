@@ -9,12 +9,17 @@ description = "Restricted privileged helper for the LinuxToolKit keep-network Wi
 publish.workspace = true
 
 [dependencies]
+aes = "0.8"
+cipher = "0.4"
 clap.workspace = true
+getrandom.workspace = true
+hmac = "0.12"
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
+subtle = "2.6"
 tokio.workspace = true
 rustix.workspace = true
-zbus = { version = "5", default-features = false, features = ["tokio"] }
 zeroize.workspace = true
 
 [lints]

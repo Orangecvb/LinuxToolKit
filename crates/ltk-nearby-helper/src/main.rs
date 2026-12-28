@@ -23,6 +23,7 @@
 
 mod client;
 mod nl;
+mod rsna;
 
 use clap::{Parser, Subcommand};
 use ltk_nearby_helper::{
@@ -1320,7 +1321,6 @@ async fn keep_network_client(
     let wiphy = nl::resolve_wiphy_for_p2p_socket(socket_name)?;
     let ifname = format!("ltkp2pc{}", std::process::id() % 100);
 
-    let mut policy = PolicyGuard::install(&mut journal)?;
     let mut interrupt =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
     let mut terminate =
@@ -1362,7 +1362,6 @@ async fn keep_network_client(
             h
         }
         Err(err) => {
-            let _ = policy.remove(&mut journal);
             if let Some(expected_idx) = journal.ifindex {
                 if interface_exists(&ifname) && read_ifindex(&ifname) == Some(expected_idx) {
                     let _ = Command::new("/usr/sbin/dhcpcd")
@@ -1421,23 +1420,17 @@ async fn keep_network_client(
         }
     }
 
-    // Also include legacy `ltkp2pc*` check in keep_network_client teardown and clean host route.
-    let policy_res = policy.remove(&mut journal);
+    // Clean up host route, DHCP lease, nl80211 disconnect, and virtual interface.
     let stop_res = handle.stop().await;
-    if stop_res.is_ok() && policy_res.is_ok() && !interface_exists(&ifname) {
+    if stop_res.is_ok() && !interface_exists(&ifname) {
         journal.peer_host_route = None;
         let _ = Journal::remove_file();
         Ok(())
     } else {
         let _ = journal.save();
-        let mut errs = Vec::new();
-        if let Err(e) = stop_res {
-            errs.push(e);
-        }
-        if let Err(e) = policy_res {
-            errs.push(e);
-        }
-        Err(errs.join("; "))
+        Err(stop_res
+            .err()
+            .unwrap_or_else(|| format!("interface {ifname} still present after teardown")))
     }
 }
 

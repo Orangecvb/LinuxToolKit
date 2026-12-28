@@ -1,30 +1,31 @@
 //! Restricted `keep-network-client` mode for bidirectional keep-network file reception (C008).
 //!
-//! Creates a dedicated `NL80211_IFTYPE_P2P_CLIENT` virtual interface on the chosen PHY, attaches
-//! it to the *existing* system `wpa_supplicant` via D-Bus (never spawning an unmanaged supplicant
-//! and never passing PSK through argv/env/logs/journal), acquires an isolated IPv4 lease via
-//! `dhcpcd` with `--nogateway`, `--nohook resolv.conf`, and `--script /bin/true`, and leaves the
+//! Creates a dedicated `NL80211_IFTYPE_P2P_CLIENT` virtual interface on the chosen PHY, connects
+//! directly to the phone's Wi-Fi Direct GO using pure-Rust `nl80211` (`NL80211_CMD_CONNECT` +
+//! `NL80211_ATTR_CONTROL_PORT_OVER_NL80211` + `NL80211_ATTR_SOCKET_OWNER`) and an in-process
+//! WPA2-PSK (CCMP-128, HMAC-SHA1) 4-way handshake (`crate::rsna`), obtains an isolated IPv4 lease
+//! via `dhcpcd` (`--nogateway`, `--nohook resolv.conf`, `--script /bin/true`), and leaves the
 //! primary STA connection, default route, and system DNS completely untouched.
+//!
+//! Why not system `wpa_supplicant` D-Bus `CreateInterface`? Verified live on Ubuntu 24.04
+//! (`wpa_supplicant 2.10` + Intel AX201 `iwlwifi`): `CreateInterface` always switches the target
+//! interface to `NL80211_IFTYPE_STATION`, hitting `-EBUSY` on single-STA cards (`#{ managed } <= 1`)
+//! even though `NL80211_IFTYPE_P2P_CLIENT` itself comes `UP` cleanly alongside the active STA.
 
 use crate::nl;
+use crate::rsna;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::Connection;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-const WPA_DEST: &str = "fi.w1.wpa_supplicant1";
-const WPA_ROOT_PATH: &str = "/fi/w1/wpa_supplicant1";
-const WPA_ROOT_IFACE: &str = "fi.w1.wpa_supplicant1";
-const WPA_IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 const DHCPCD_BIN: &str = "/usr/sbin/dhcpcd";
 const IP_BIN: &str = "/usr/sbin/ip";
 const MAX_CLIENT_SPEC_BYTES: u64 = 4096;
-const ASSOC_TIMEOUT: Duration = Duration::from_secs(18);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const DHCP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Stdin handshake passed once from `ltk-daemon` (never argv/env/journal).
@@ -48,7 +49,7 @@ impl ClientJoinSpec {
     /// leaving stdin open so EOF later serves as the teardown signal.
     pub fn read_from_stdin() -> Result<Self, String> {
         let stdin = std::io::stdin();
-        let mut line = zeroize::Zeroizing::new(Vec::new());
+        let mut line = Zeroizing::new(Vec::new());
         let mut limited = std::io::Read::take(stdin.lock(), MAX_CLIENT_SPEC_BYTES + 1);
         let read = limited
             .read_until(b'\n', &mut line)
@@ -73,13 +74,19 @@ impl ClientJoinSpec {
     }
 }
 
+struct ClientJoinOutput {
+    ctrl: nl::Nl80211Ctrl,
+    local_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+    collisions: Vec<String>,
+    host_route: Option<String>,
+}
+
 /// Active virtual P2P-client handle holding ownership proofs for exact teardown.
 pub struct P2pClientHandle {
-    conn: Connection,
+    nl_ctrl: Option<nl::Nl80211Ctrl>,
     pub ifname: String,
     pub ifindex: u32,
-    wpa_iface_path: Option<OwnedObjectPath>,
-    wpa_network_path: Option<OwnedObjectPath>,
     pub local_ip: Ipv4Addr,
     pub peer_go_ip: Ipv4Addr,
     pub frequency_mhz: Option<u32>,
@@ -89,14 +96,161 @@ pub struct P2pClientHandle {
     cleaned: bool,
 }
 
-fn to_owned<T: Into<Value<'static>>>(v: T) -> Result<OwnedValue, String> {
-    v.into()
-        .try_to_owned()
-        .map_err(|e| format!("D-Bus value encode failed: {e}"))
+fn read_iface_mac(ifname: &str) -> Result<[u8; 6], String> {
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{ifname}/address"))
+        .map_err(|e| format!("cannot read MAC of {ifname}: {e}"))?;
+    let mut mac = [0u8; 6];
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!("invalid MAC format on {ifname}"));
+    }
+    for (dst, part) in mac.iter_mut().zip(parts.iter()) {
+        *dst =
+            u8::from_str_radix(part, 16).map_err(|_| format!("invalid MAC octet on {ifname}"))?;
+    }
+    Ok(mac)
 }
 
-/// Creates a P2P-client interface, associates via system `wpa_supplicant` D-Bus, and obtains an
-/// isolated IPv4 lease without touching the primary STA, default route, or system DNS.
+fn scan_for_go(
+    ctrl: &mut nl::Nl80211Ctrl,
+    ifindex: u32,
+    ssid: &[u8],
+    peer_freq_mhz: Option<u32>,
+) -> Result<nl::BssInfo, String> {
+    let deadline = Instant::now() + SCAN_TIMEOUT;
+    let mut triggered_full = false;
+    loop {
+        // Trigger a targeted scan first (single channel when announced), fall back to full scan
+        // once if the GO wasn't found yet.
+        let scan_freq = if triggered_full { None } else { peer_freq_mhz };
+        match ctrl.trigger_scan(ifindex, ssid, scan_freq) {
+            Ok(()) => {}
+            Err(err) if err.contains("-16") => {
+                // -EBUSY: primary radio is transiently scanning; poll existing cache briefly.
+            }
+            Err(err) => return Err(format!("nl80211 scan trigger failed on {ifindex}: {err}")),
+        }
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(bss) = ctrl.find_bss_by_ssid(ifindex, ssid)? {
+                return Ok(bss);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out locating phone Wi-Fi Direct GO in scan results".into());
+        }
+        if peer_freq_mhz.is_some() && !triggered_full {
+            triggered_full = true;
+        }
+    }
+}
+
+fn perform_wpa2_handshake(
+    ctrl: &mut nl::Nl80211Ctrl,
+    ifindex: u32,
+    bssid: &[u8; 6],
+    spa: &[u8; 6],
+    ssid: &[u8],
+    psk: &[u8],
+) -> Result<(), String> {
+    let pmk = rsna::pbkdf2_pmk(psk, ssid);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+
+    // Receive EAPOL-Key Message 1/4.
+    let m1 = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for EAPOL-Key Message 1/4".into());
+        }
+        let raw = ctrl.recv_control_port_frame(ifindex, remaining)?;
+        let Ok(parsed) = rsna::parse_eapol_key(&raw) else {
+            continue;
+        };
+        let is_m1 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
+            && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
+            && (parsed.key_info & rsna::KEY_INFO_MIC) == 0;
+        if is_m1 {
+            let ver = parsed.key_info & rsna::KEY_INFO_VERSION_MASK;
+            if ver != rsna::KEY_INFO_VERSION_HMAC_SHA1_AES {
+                return Err(format!(
+                    "unsupported EAPOL-Key descriptor version {ver} (expected WPA2 HMAC-SHA1/AES=2)"
+                ));
+            }
+            break parsed;
+        }
+    };
+
+    let mut snonce = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut snonce[..]).map_err(|e| format!("getrandom SNonce failed: {e}"))?;
+    let ptk = rsna::derive_ptk(&pmk, bssid, spa, &m1.nonce, &snonce);
+    let mut kck = Zeroizing::new([0u8; 16]);
+    let mut kek = Zeroizing::new([0u8; 16]);
+    let mut tk = Zeroizing::new([0u8; 16]);
+    kck.copy_from_slice(&ptk[0..16]);
+    kek.copy_from_slice(&ptk[16..32]);
+    tk.copy_from_slice(&ptk[32..48]);
+
+    let m2 = rsna::build_m2_frame(
+        m1.protocol_version,
+        &m1.replay_counter,
+        &snonce,
+        &rsna::RSN_IE_WPA2_PSK_CCMP,
+        &kck,
+    );
+    ctrl.send_control_port_frame(ifindex, bssid, &m2, true)?;
+
+    // Receive and verify EAPOL-Key Message 3/4.
+    let m3 = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for EAPOL-Key Message 3/4".into());
+        }
+        let raw = ctrl.recv_control_port_frame(ifindex, remaining)?;
+        let Ok(parsed) = rsna::parse_eapol_key(&raw) else {
+            continue;
+        };
+        let is_m3 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
+            && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
+            && (parsed.key_info & rsna::KEY_INFO_MIC) != 0
+            && (parsed.key_info & rsna::KEY_INFO_INSTALL) != 0;
+        if !is_m3 {
+            // Re-send M2 if the GO retried M1 before processing M2.
+            let is_m1 = (parsed.key_info & rsna::KEY_INFO_PAIRWISE) != 0
+                && (parsed.key_info & rsna::KEY_INFO_ACK) != 0
+                && (parsed.key_info & rsna::KEY_INFO_MIC) == 0;
+            if is_m1 {
+                let _ = ctrl.send_control_port_frame(ifindex, bssid, &m2, true);
+            }
+            continue;
+        }
+        rsna::verify_mic_sha1_128(&kck, &raw)?;
+        break parsed;
+    };
+
+    // Unwrap GTK from M3 encrypted key data.
+    let key_data = if (m3.key_info & rsna::KEY_INFO_ENC_KEY_DATA) != 0 {
+        rsna::aes_key_unwrap(&kek, &m3.key_data)?
+    } else {
+        Zeroizing::new(m3.key_data.clone())
+    };
+    let (gtk_id, gtk) = rsna::extract_gtk_kde(&key_data)?;
+
+    // Send M4/4 before installing the pairwise key (or unencrypted on control port).
+    let m4 = rsna::build_m4_frame(m3.protocol_version, &m3.replay_counter, &kck);
+    ctrl.send_control_port_frame(ifindex, bssid, &m4, true)?;
+
+    // Install PTK + GTK and mark the peer station authorized in cfg80211.
+    ctrl.install_pairwise_key(ifindex, bssid, &tk, rsna::CIPHER_SUITE_CCMP128)?;
+    ctrl.install_group_key(ifindex, gtk_id, &gtk, &m3.rsc, rsna::CIPHER_SUITE_CCMP128)?;
+    ctrl.set_station_authorized(ifindex, bssid)?;
+    Ok(())
+}
+
+/// Creates a P2P-client interface, associates via pure-Rust `nl80211` + WPA2-PSK 4-way handshake,
+/// and obtains an isolated IPv4 lease without touching the primary STA, default route, or DNS.
 pub async fn start_p2p_client(
     wiphy: u32,
     ifname: &str,
@@ -122,20 +276,10 @@ pub async fn start_p2p_client(
         return Err(err);
     }
 
-    let conn = match Connection::system().await {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = nl::delete_iface(ifindex);
-            return Err(format!("system D-Bus unavailable: {e}"));
-        }
-    };
-
     let mut handle = P2pClientHandle {
-        conn: conn.clone(),
+        nl_ctrl: None,
         ifname: ifname.to_string(),
         ifindex,
-        wpa_iface_path: None,
-        wpa_network_path: None,
         local_ip: Ipv4Addr::UNSPECIFIED,
         peer_go_ip: Ipv4Addr::UNSPECIFIED,
         frequency_mhz: None,
@@ -145,104 +289,95 @@ pub async fn start_p2p_client(
         cleaned: false,
     };
 
-    let result: Result<(), String> = async {
-        // Bring link up cleanly before registering with wpa_supplicant.
+    let ssid_bytes = spec.ssid.as_bytes().to_vec();
+    let psk_bytes = Zeroizing::new(spec.psk.as_bytes().to_vec());
+    let peer_freq = spec.peer_freq_mhz;
+    let ifname_owned = ifname.to_string();
+
+    let connect_res = tokio::task::spawn_blocking(move || -> Result<ClientJoinOutput, String> {
         let up = Command::new(IP_BIN)
-            .args(["link", "set", "dev", ifname, "up"])
+            .args(["link", "set", "dev", &ifname_owned, "up"])
             .env_clear()
             .status()
             .map_err(|e| format!("cannot run ip link set up: {e}"))?;
         if !up.success() {
-            return Err(format!("failed to bring {ifname} up"));
+            return Err(format!("failed to bring {ifname_owned} up"));
         }
 
-        let wpa = zbus::Proxy::new(&conn, WPA_DEST, WPA_ROOT_PATH, WPA_ROOT_IFACE)
-            .await
-            .map_err(|e| format!("wpa_supplicant D-Bus proxy failed: {e}"))?;
-        let mut create_args: HashMap<String, OwnedValue> = HashMap::new();
-        create_args.insert("Ifname".into(), to_owned(ifname.to_string())?);
-        create_args.insert("Driver".into(), to_owned("nl80211".to_string())?);
-        let iface_path: OwnedObjectPath = wpa
-            .call("CreateInterface", &(create_args,))
-            .await
-            .map_err(|e| format!("wpa_supplicant CreateInterface failed: {e}"))?;
-        handle.wpa_iface_path = Some(iface_path.clone());
+        let spa = read_iface_mac(&ifname_owned)?;
+        let mut ctrl = nl::Nl80211Ctrl::open()?;
+        let bss = scan_for_go(&mut ctrl, ifindex, &ssid_bytes, peer_freq)?;
+        ctrl.connect_wpa2_psk(&nl::ConnectWpa2Params {
+            ifindex,
+            bssid: &bss.bssid,
+            ssid: &ssid_bytes,
+            freq_mhz: bss.frequency_mhz,
+            rsn_ie: &rsna::RSN_IE_WPA2_PSK_CCMP,
+            cipher_suite: rsna::CIPHER_SUITE_CCMP128,
+            akm_suite: rsna::AKM_SUITE_PSK,
+        })
+        .map_err(|e| format!("nl80211 CONNECT failed on {ifname_owned}: {e}"))?;
 
-        let iface_proxy = zbus::Proxy::new(&conn, WPA_DEST, iface_path.as_str(), WPA_IFACE)
-            .await
-            .map_err(|e| format!("wpa_supplicant Interface proxy failed: {e}"))?;
-
-        let mut net_args: HashMap<String, OwnedValue> = HashMap::new();
-        net_args.insert("ssid".into(), to_owned(spec.ssid.clone())?);
-        net_args.insert("psk".into(), to_owned(spec.psk.clone())?);
-        net_args.insert("key_mgmt".into(), to_owned("WPA-PSK".to_string())?);
-        net_args.insert("proto".into(), to_owned("RSN".to_string())?);
-        net_args.insert("scan_ssid".into(), to_owned(1i32)?);
-        if let Some(freq) = spec.peer_freq_mhz {
-            net_args.insert("freq_list".into(), to_owned(freq.to_string())?);
-        }
-        let net_path: OwnedObjectPath = iface_proxy
-            .call("AddNetwork", &(net_args,))
-            .await
-            .map_err(|e| format!("wpa_supplicant AddNetwork failed: {e}"))?;
-        handle.wpa_network_path = Some(net_path.clone());
-
-        iface_proxy
-            .call::<_, _, ()>("SelectNetwork", &(net_path.as_ref(),))
-            .await
-            .map_err(|e| format!("wpa_supplicant SelectNetwork failed: {e}"))?;
-
-        // Wait for wpa_supplicant State == "completed".
-        let deadline = Instant::now() + ASSOC_TIMEOUT;
-        loop {
-            let state: String = iface_proxy.get_property("State").await.unwrap_or_default();
-            if state == "completed" {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "timed out waiting for P2P-client association on {ifname} (last state: {state})"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        perform_wpa2_handshake(
+            &mut ctrl,
+            ifindex,
+            &bss.bssid,
+            &spa,
+            &ssid_bytes,
+            &psk_bytes,
+        )?;
 
         // Obtain IPv4 lease strictly isolated from default route and DNS.
-        let (local_ip, peer_ip) = obtain_isolated_lease(ifname)?;
-        handle.local_ip = local_ip;
-        handle.peer_go_ip = peer_ip;
-
-        // Detect any overlapping local subnet (e.g. Docker bridge 192.168.48.0/20).
+        let (local_ip, peer_ip) = obtain_isolated_lease(&ifname_owned)?;
         let [a, b, c, _] = peer_ip.octets();
-        let collisions = nl::detect_subnet_collisions(Ipv4Addr::new(a, b, c, 0), 24, Some(ifname));
-        if !collisions.is_empty() {
-            let host = format!("{peer_ip}/32");
-            on_host_route(&host)?;
-            let status = Command::new(IP_BIN)
-                .args(["route", "replace", &host, "dev", ifname, "scope", "link"])
-                .env_clear()
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                handle.host_route_added = true;
+        let collisions =
+            nl::detect_subnet_collisions(Ipv4Addr::new(a, b, c, 0), 24, Some(&ifname_owned));
+        let host_route = if !collisions.is_empty() {
+            Some(format!("{peer_ip}/32"))
+        } else {
+            None
+        };
+        Ok(ClientJoinOutput {
+            ctrl,
+            local_ip,
+            peer_ip,
+            collisions,
+            host_route,
+        })
+    })
+    .await
+    .map_err(|e| format!("P2P-client join task panicked: {e}"))?;
+
+    match connect_res {
+        Ok(out) => {
+            handle.nl_ctrl = Some(out.ctrl);
+            handle.local_ip = out.local_ip;
+            handle.peer_go_ip = out.peer_ip;
+            if let Some(host) = out.host_route {
+                if let Err(err) = on_host_route(&host) {
+                    let _ = handle.stop().await;
+                    return Err(err);
+                }
+                let status = Command::new(IP_BIN)
+                    .args(["route", "replace", &host, "dev", ifname, "scope", "link"])
+                    .env_clear()
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    handle.host_route_added = true;
+                }
             }
+            handle.subnet_collisions = out.collisions;
+            if let Ok(radio) = nl::query_iface_radio(ifname) {
+                handle.frequency_mhz = radio.frequency_mhz;
+                handle.width_mhz = radio.width_mhz;
+            }
+            Ok(handle)
         }
-        handle.subnet_collisions = collisions;
-
-        // Query actual kernel-reported operating frequency and channel width.
-        if let Ok(radio) = nl::query_iface_radio(ifname) {
-            handle.frequency_mhz = radio.frequency_mhz;
-            handle.width_mhz = radio.width_mhz;
+        Err(err) => {
+            let _ = handle.stop().await;
+            Err(err)
         }
-        Ok(())
     }
-    .await;
-
-    if let Err(err) = result {
-        // NOTE: caller removes PolicyGuard before calling `remove_wpa_interface` if needed.
-        let _ = handle.stop_data_plane().await;
-        return Err(err);
-    }
-    Ok(handle)
 }
 
 fn validate_peer_ip_in_subnet(local_ip: Ipv4Addr, candidate: Option<Ipv4Addr>) -> Ipv4Addr {
@@ -272,6 +407,8 @@ fn obtain_isolated_lease(ifname: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
             "-1",
             "-B",
             "-G",
+            "-L",
+            "-p",
             "-f",
             "/dev/null",
             "-t",
@@ -318,27 +455,44 @@ fn obtain_isolated_lease(ifname: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
         .args(["-4", "-U", ifname])
         .env_clear()
         .output()
-        .map_err(|e| format!("dhcpcd -U failed: {e}"))?;
-    let text = String::from_utf8_lossy(&dump.stdout);
+        .ok();
     let mut local_ip = None;
     let mut peer_ip = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(v) = trimmed.strip_prefix("ip_address=") {
-            local_ip = v.trim_matches('\'').parse::<Ipv4Addr>().ok();
-        } else if let Some(v) = trimmed.strip_prefix("routers=") {
-            peer_ip = v
-                .trim_matches('\'')
-                .split_whitespace()
-                .next()
-                .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
-        } else if peer_ip.is_none() {
-            if let Some(v) = trimmed.strip_prefix("dhcp_server_identifier=") {
-                peer_ip = v.trim_matches('\'').parse::<Ipv4Addr>().ok();
+    if let Some(d) = dump {
+        let text = String::from_utf8_lossy(&d.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("ip_address=") {
+                local_ip = v.trim_matches('\'').parse::<Ipv4Addr>().ok();
+            } else if let Some(v) = trimmed.strip_prefix("routers=") {
+                peer_ip = v
+                    .trim_matches('\'')
+                    .split_whitespace()
+                    .next()
+                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+            } else if peer_ip.is_none() {
+                if let Some(v) = trimmed.strip_prefix("dhcp_server_identifier=") {
+                    peer_ip = v.trim_matches('\'').parse::<Ipv4Addr>().ok();
+                }
             }
         }
     }
-    let local = local_ip.ok_or_else(|| "dhcpcd did not assign an IPv4 address".to_string())?;
+    if local_ip.is_none() {
+        // `dhcpcd -1 -B` exits after configuring the interface, so `-U` may return empty.
+        // Read the assigned IPv4 address directly from the interface via `ip`.
+        let ip_out = Command::new(IP_BIN)
+            .args(["-4", "-o", "addr", "show", "dev", ifname])
+            .env_clear()
+            .output()
+            .map_err(|e| format!("failed to inspect IPv4 address on {ifname}: {e}"))?;
+        local_ip = parse_ip_addr_ipv4(&String::from_utf8_lossy(&ip_out.stdout));
+    }
+    let local = local_ip.ok_or_else(|| {
+        format!(
+            "dhcpcd exited 0 but did not assign an IPv4 address on {ifname} (stderr: {})",
+            String::from_utf8_lossy(&status.stderr).trim()
+        )
+    })?;
     if !local.is_private() || local.is_loopback() || local.is_unspecified() {
         return Err(format!(
             "dhcpcd assigned non-private IPv4 {local}; refusing"
@@ -348,10 +502,30 @@ fn obtain_isolated_lease(ifname: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     Ok((local, peer))
 }
 
+fn parse_ip_addr_ipv4(output: &str) -> Option<Ipv4Addr> {
+    for line in output.lines() {
+        let mut iter = line.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "inet" {
+                if let Some(cidr) = iter.next() {
+                    if let Some(ip_str) = cidr.split('/').next() {
+                        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl P2pClientHandle {
-    /// Stops DHCP, deletes host route, removes the wpa network, disconnects, and deletes the
-    /// virtual netdev (safe even while `PolicyGuard` blocks D-Bus `RemoveInterface`).
-    pub async fn stop_data_plane(&mut self) -> Result<(), String> {
+    /// Stops DHCP, deletes host route, disconnects via `nl80211`, and deletes the virtual netdev.
+    pub async fn stop(&mut self) -> Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
         let mut errs = Vec::new();
         if self.host_route_added && self.peer_go_ip != Ipv4Addr::UNSPECIFIED {
             let host = format!("{}/32", self.peer_go_ip);
@@ -372,17 +546,8 @@ impl P2pClientHandle {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if let Some(ref iface_path) = self.wpa_iface_path {
-            if let Ok(iface_proxy) =
-                zbus::Proxy::new(&self.conn, WPA_DEST, iface_path.as_str(), WPA_IFACE).await
-            {
-                if let Some(net_path) = self.wpa_network_path.take() {
-                    let _ = iface_proxy
-                        .call::<_, _, ()>("RemoveNetwork", &(net_path.as_ref(),))
-                        .await;
-                }
-                let _ = iface_proxy.call::<_, _, ()>("Disconnect", &()).await;
-            }
+        if let Some(mut ctrl) = self.nl_ctrl.take() {
+            let _ = ctrl.disconnect(self.ifindex);
         }
         if std::path::Path::new(&format!("/sys/class/net/{}", self.ifname)).exists() {
             let current_idx =
@@ -395,47 +560,11 @@ impl P2pClientHandle {
                 }
             }
         }
+        self.cleaned = errs.is_empty();
         if errs.is_empty() {
             Ok(())
         } else {
             Err(errs.join("; "))
-        }
-    }
-
-    /// Removes the interface object from `wpa_supplicant` (must run *after* `PolicyGuard::remove`).
-    pub async fn remove_wpa_interface(&mut self) -> Result<(), String> {
-        let Some(iface_path) = self.wpa_iface_path.take() else {
-            return Ok(());
-        };
-        if let Ok(wpa) = zbus::Proxy::new(&self.conn, WPA_DEST, WPA_ROOT_PATH, WPA_ROOT_IFACE).await
-        {
-            if let Err(err) = wpa
-                .call::<_, _, ()>("RemoveInterface", &(iface_path.as_ref(),))
-                .await
-            {
-                // Ignore if wpa_supplicant already auto-removed it when the netdev was deleted.
-                let msg = err.to_string();
-                if !msg.contains("InterfaceUnknown") && !msg.contains("unknown") {
-                    return Err(format!("wpa_supplicant RemoveInterface failed: {msg}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Full teardown (call *after* `PolicyGuard::remove()`).
-    pub async fn stop(&mut self) -> Result<(), String> {
-        if self.cleaned {
-            return Ok(());
-        }
-        let r1 = self.stop_data_plane().await;
-        let r2 = self.remove_wpa_interface().await;
-        self.cleaned = r1.is_ok() && r2.is_ok();
-        match (r1, r2) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(a), Ok(())) => Err(a),
-            (Ok(()), Err(b)) => Err(b),
-            (Err(a), Err(b)) => Err(format!("{a}; {b}")),
         }
     }
 }
@@ -451,7 +580,6 @@ mod tests {
             validate_peer_ip_in_subnet(local, Some(Ipv4Addr::new(192, 168, 49, 1))),
             Ipv4Addr::new(192, 168, 49, 1)
         );
-        // Reject loopback, cross-subnet, or self IP.
         assert_eq!(
             validate_peer_ip_in_subnet(local, Some(Ipv4Addr::new(127, 0, 0, 1))),
             Ipv4Addr::new(192, 168, 49, 1)
@@ -464,5 +592,15 @@ mod tests {
             validate_peer_ip_in_subnet(local, Some(local)),
             Ipv4Addr::new(192, 168, 49, 1)
         );
+    }
+
+    #[test]
+    fn parses_ip_addr_oneline_output() {
+        let sample = "72: ltkp2pc98    inet 192.168.49.142/24 brd 192.168.49.255 scope global ltkp2pc98\\       valid_lft forever preferred_lft forever\n";
+        assert_eq!(
+            parse_ip_addr_ipv4(sample),
+            Some(Ipv4Addr::new(192, 168, 49, 142))
+        );
+        assert_eq!(parse_ip_addr_ipv4(""), None);
     }
 }
