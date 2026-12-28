@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-desktop-gui = ["dep:slint", "dep:ksni", "dep:clap", "dep:ltk-ipc", "dep:ltk-search", "dep:ltk-fonts", "dep:tokio"]
+desktop-gui = ["dep:slint", "dep:ksni", "dep:clap", "dep:ltk-ipc", "dep:ltk-clipboard", "dep:ltk-search", "dep:ltk-fonts", "dep:tokio"]
 gpu-renderer = ["desktop-gui", "slint/renderer-femtovg"]
 
 [dependencies]
@@ -23,6 +23,7 @@ slint = { workspace = true, optional = true }
 ksni = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 ltk-ipc = { path = "../ltk-ipc", optional = true }
+ltk-clipboard = { workspace = true, optional = true }
 ltk-search = { workspace = true, optional = true }
 ltk-fonts = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

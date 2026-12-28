@@ -3517,6 +3517,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ksni",
+ "ltk-clipboard",
  "ltk-core",
  "ltk-fonts",
  "ltk-ipc",

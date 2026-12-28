@@ -29,7 +29,7 @@ export struct ShortcutRowData {
 }
 
 export struct ClipRowData {
-    id: int,
+    id: string,
     kind: string,
     preview: string,
     meta: string,
@@ -110,7 +110,12 @@ export component HubWindow inherits Window {
     in-out property <string> clip-query;
     in-out property <bool> clip-regex;
     in-out property <int> clip-filter: 0; // 0=全部, 1=文本, 2=图片, 3=文件, 4=收藏, 5=回收站
-    in-out property <bool> clip-private;
+    in property <bool> clip-private;
+    in property <bool> clip-private-known;
+    in property <bool> clip-busy;
+    in property <int> clip-offset;
+    in property <bool> clip-has-previous;
+    in property <bool> clip-has-next;
     in property <string> clip-status-note: "点击刷新加载本地加密剪贴板历史";
     in property <[ClipRowData]> clip-rows;
 
@@ -177,12 +182,11 @@ export component HubWindow inherits Window {
     callback font-slot-changed(int);
 
     callback clip-refresh();
-    callback clip-toggle-private();
-    callback clip-toggle-fav(int);
-    callback clip-delete(int);
-    callback clip-restore(int);
-    callback clip-purge(int);
-    callback clip-clear-nonfav();
+    callback clip-toggle-private(bool);
+    callback clip-set-fav(string, bool);
+    callback clip-delete(string);
+    callback clip-restore(string);
+    callback clip-page(bool);
 
     callback tray-load();
     callback tray-save-layout();
@@ -461,27 +465,34 @@ export component HubWindow inherits Window {
                     spacing: 8px;
                     Text { text: "剪贴板管理"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { text: root.clip-private ? "退出私密" : "私密模式"; clicked => { root.clip-toggle-private(); } }
-                    Button { text: "清空非收藏"; clicked => { root.clip-clear-nonfav(); } }
-                    Button { text: "刷新"; primary: true; clicked => { root.clip-refresh(); } }
+                    Button { text: root.clip-private ? "退出私密" : "私密模式"; enabled: root.clip-private-known && !root.clip-busy; clicked => { root.clip-toggle-private(!root.clip-private); } }
+                    Button { text: "刷新"; primary: true; enabled: !root.clip-busy; clicked => { root.clip-refresh(); } }
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     LineEdit {
                         horizontal-stretch: 1;
                         text <=> root.clip-query;
+                        enabled: !root.clip-private && !root.clip-busy;
                         placeholder-text: "搜索剪贴板历史（子串或正则）…";
                         accepted => { root.clip-refresh(); }
                     }
-                    Switch { text: "正则"; checked <=> root.clip-regex; toggled => { root.clip-refresh(); } }
+                    Switch { text: "正则"; enabled: !root.clip-private && !root.clip-busy; checked <=> root.clip-regex; toggled => { root.clip-refresh(); } }
                     ComboBox {
                         width: 110px;
+                        enabled: !root.clip-private && !root.clip-busy;
                         model: ["全部", "文本", "图片", "文件", "收藏", "回收站"];
                         current-index <=> root.clip-filter;
                         selected => { root.clip-refresh(); }
                     }
                 }
                 Text { text: root.clip-status-note; color: Palette.foreground; opacity: 0.72; font-size: 11px; wrap: word-wrap; }
+                Text { text: "这里只支持移入和恢复回收站，批量清空和彻底删除请使用剪贴板专用工具。"; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "上一页"; enabled: root.clip-has-previous && !root.clip-busy; clicked => { root.clip-page(false); } }
+                    Button { text: "下一页"; enabled: root.clip-has-next && !root.clip-busy; clicked => { root.clip-page(true); } }
+                }
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
@@ -495,10 +506,9 @@ export component HubWindow inherits Window {
                                     Text { text: "[" + row.kind + "] " + row.preview; color: Palette.foreground; font-size: 12px; font-weight: 600; overflow: elide; }
                                     Text { text: row.meta; color: Palette.foreground; opacity: 0.65; font-size: 10px; }
                                 }
-                                if !row.deleted: Button { text: row.favorite ? "取消收藏" : "收藏"; clicked => { root.clip-toggle-fav(row.id); } }
-                                if !row.deleted: Button { text: "删除"; clicked => { root.clip-delete(row.id); } }
-                                if row.deleted: Button { text: "恢复"; clicked => { root.clip-restore(row.id); } }
-                                if row.deleted: Button { text: "彻底删除"; clicked => { root.clip-purge(row.id); } }
+                                if !row.deleted: Button { text: row.favorite ? "取消收藏" : "收藏"; enabled: !root.clip-busy; clicked => { root.clip-set-fav(row.id, !row.favorite); } }
+                                if !row.deleted: Button { text: "移入回收站"; enabled: !root.clip-busy; clicked => { root.clip-delete(row.id); } }
+                                if row.deleted: Button { text: "恢复"; enabled: !root.clip-busy; clicked => { root.clip-restore(row.id); } }
                             }
                         }
                     }

@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+#[path = "hub/clipboard.rs"]
+mod clipboard;
 #[path = "hub/desktop_controls.rs"]
 mod desktop_controls;
 #[path = "hub/fonts.rs"]
@@ -25,12 +27,13 @@ mod bindings {
     #![allow(missing_docs)]
     slint::slint! {
         #[edition = "1.19"]
-        import { CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData } from "hub.slint";
-        export { CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData }
+        import { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData } from "hub.slint";
+        export { ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData }
     }
 }
 use bindings::{
-    CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData, ShortcutRowData,
+    ClipRowData, CompatRowData, HubWindow, ModuleCardData, RuleRowData, SearchHitData,
+    ShortcutRowData,
 };
 
 #[derive(Clone)]
@@ -429,6 +432,7 @@ fn run() -> Result<(), String> {
     desktop_controls::wire(&window, &commands, paths_rc.state_dir.clone());
     fonts::wire(&window, (*paths_rc).clone(), config_path);
     search::wire(&window, paths_rc.socket_path());
+    clipboard::wire(&window, paths_rc.socket_path());
 
     // Search & category filter callbacks
     {
