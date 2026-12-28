@@ -24,8 +24,8 @@ use ltk_ipc::{
 };
 use ltk_platform::probe_linux_capabilities;
 use ltk_search::{
-    execute_query_with_fulltext, IndexHealthState, LiveSearchService, SearchMode, SearchPolicy,
-    SearchQuery,
+    execute_query_with_fulltext, is_legacy_search_result_json, IndexHealthState, LiveSearchService,
+    SearchMode, SearchPolicy, SearchQuery,
 };
 use ltk_ui::current_ui_selection;
 use std::collections::BTreeMap;
@@ -728,7 +728,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             mode,
             offset,
             limit,
-        } => print_response(
+        } => print_search_response(
             send_request(
                 &socket_path,
                 IpcCommand::SearchFiles {
@@ -780,6 +780,22 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         | CliCommand::Nearby { .. }
         | CliCommand::Touchpad { .. }
         | CliCommand::Diagnostics => Ok(()),
+    }
+}
+
+fn print_search_response(res: ltk_ipc::Result<ResponseEnvelope>) -> Result<(), String> {
+    let env = res.map_err(|e| e.to_string())?;
+    match &env.response {
+        Response::SearchData { json } if is_legacy_search_result_json(json) => {
+            print_response(Ok(env))
+        }
+        Response::SearchData { .. } => Err("invalid daemon search result JSON".to_string()),
+        Response::Error { code, .. } if code == "search_serialization_failed" => Err(
+            "daemon search result cannot be serialized as JSON (search_serialization_failed)"
+                .to_string(),
+        ),
+        Response::Error { message, .. } => Err(message.clone()),
+        _ => Err("unexpected daemon response to SearchFiles".to_string()),
     }
 }
 
@@ -1216,8 +1232,12 @@ async fn execute_command(cmd: IpcCommand, state: Arc<Mutex<DaemonState>>) -> Res
             .unwrap_or_else(|e| Err(format!("search worker task failed: {e}")));
 
             match res {
-                Ok(data) => Response::SearchData {
-                    json: serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string()),
+                Ok(data) => match serde_json::to_string(&data) {
+                    Ok(json) => Response::SearchData { json },
+                    Err(_) => Response::Error {
+                        code: "search_serialization_failed".to_string(),
+                        message: "search result cannot be serialized as JSON".to_string(),
+                    },
                 },
                 Err(message) => Response::Error {
                     code: "search_failed".to_string(),

@@ -16,7 +16,9 @@ use crate::error::{Result, SearchError};
 use crate::fulltext::FullTextIndex;
 use crate::index::FileIndex;
 use crate::policy::{SearchPolicy, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET};
-use crate::query::{execute_query_with_fulltext, SearchMode, SearchQuery};
+use crate::query::{
+    execute_query_with_fulltext, is_legacy_search_result_json, SearchMode, SearchQuery,
+};
 use crate::safe_open::read_confined_bytes;
 use ltk_core::{CancellationSource, CancellationToken};
 use ltk_ipc::{send_request, Command as IpcCommand, Response as IpcResponse};
@@ -787,12 +789,27 @@ async fn handle_ipc_request(
                 }
                 return Some(match res {
                     Ok(env) => match env.response {
-                        IpcResponse::SearchData { json: text } => jsonrpc_ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": text }]
-                            }),
-                        ),
+                        IpcResponse::SearchData { json: text } => {
+                            if is_legacy_search_result_json(&text) {
+                                jsonrpc_ok(
+                                    id,
+                                    json!({
+                                        "content": [{ "type": "text", "text": text }]
+                                    }),
+                                )
+                            } else {
+                                jsonrpc_error(id, -32603, "invalid daemon search result JSON")
+                            }
+                        }
+                        IpcResponse::Error { code, .. }
+                            if code == "search_serialization_failed" =>
+                        {
+                            jsonrpc_error(
+                                id,
+                                -32603,
+                                "daemon search result cannot be serialized as JSON",
+                            )
+                        }
                         IpcResponse::Error { message, .. } => jsonrpc_error(id, -32000, &message),
                         _ => jsonrpc_error(id, -32603, "unexpected daemon IPC response"),
                     },

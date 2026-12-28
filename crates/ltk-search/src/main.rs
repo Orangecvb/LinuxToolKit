@@ -4,8 +4,8 @@ use clap::{Parser, Subcommand};
 use ltk_core::{AppPaths, ConfigStore, PrivacyConfig, RedactingMakeWriter};
 use ltk_ipc::{send_request, Command as IpcCommand, Response as IpcResponse};
 use ltk_search::{
-    execute_query_with_fulltext, launch_desktop_entry, open_bookmark, preview_file,
-    run_command_item, run_stdio_server, run_stdio_server_ipc, scan_desktop_entries,
+    execute_query_with_fulltext, is_legacy_search_result_json, launch_desktop_entry, open_bookmark,
+    preview_file, run_command_item, run_stdio_server, run_stdio_server_ipc, scan_desktop_entries,
     search_desktop_entries, xdg_application_dirs, BookmarkItem, BookmarkStore, CommandItem,
     CommandStore, FileIndex, FullTextIndex, IndexWriterLock, LiveSearchService, SearchMode,
     SearchPolicy, SearchQuery, SearchResult,
@@ -359,8 +359,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
                 return match env.response {
                     IpcResponse::SearchData { json } => {
+                        if !is_legacy_search_result_json(&json) {
+                            return Err("invalid daemon search result JSON".to_string());
+                        }
                         println!("{json}");
                         Ok(())
+                    }
+                    IpcResponse::Error { code, .. } if code == "search_serialization_failed" => {
+                        Err("daemon search result cannot be serialized as JSON".to_string())
                     }
                     IpcResponse::Error { message, .. } => Err(message),
                     _ => Err("unexpected daemon response to SearchFiles".to_string()),

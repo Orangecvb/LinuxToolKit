@@ -86,6 +86,11 @@ pub struct SearchResult {
     pub elapsed_ms: u64,
 }
 
+/// Checks that a daemon SearchFiles response has the legacy search schema.
+pub fn is_legacy_search_result_json(json: &str) -> bool {
+    serde_json::from_str::<SearchResult>(json).is_ok()
+}
+
 // Sort in display order. BinaryHeap exposes the greatest element, so its root
 // is the worst retained candidate, including the path tie-breaker.
 struct RankedHit<'a> {
@@ -461,6 +466,16 @@ fn search_file_content_safe(
 mod tests {
     use super::*;
     use ltk_core::PrivacyConfig;
+
+    #[test]
+    fn legacy_ipc_search_json_rejects_empty_malformed_and_raw_paths() {
+        let valid = r#"{"hits":[],"total_matched":0,"total_is_exact":true,"truncated":false,"elapsed_ms":0}"#;
+        assert!(is_legacy_search_result_json(valid));
+        assert!(!is_legacy_search_result_json("{}"));
+        assert!(!is_legacy_search_result_json("{bad"));
+        let raw_path = r#"{"hits":[{"path":{"encoding":"unix_bytes_hex","hex":"ff"},"name":"bad","size":1,"is_dir":false,"score":1,"snippet":null}],"total_matched":1,"truncated":false,"elapsed_ms":0}"#;
+        assert!(!is_legacy_search_result_json(raw_path));
+    }
 
     #[test]
     fn fuzzy_ranks_exact_prefix_and_compact_match_higher() {

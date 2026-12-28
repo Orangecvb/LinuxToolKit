@@ -34,7 +34,7 @@ pub use policy::{
     MAX_QUERY_TERMS, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 pub use query::{
-    execute_query, execute_query_with_fulltext, fuzzy_score, fuzzy_score_bytes, SearchHit,
-    SearchMode, SearchQuery, SearchResult,
+    execute_query, execute_query_with_fulltext, fuzzy_score, fuzzy_score_bytes,
+    is_legacy_search_result_json, SearchHit, SearchMode, SearchQuery, SearchResult,
 };
 pub use safe_open::{open_regular_confined, read_confined_bytes, SafeOpenedFile};
