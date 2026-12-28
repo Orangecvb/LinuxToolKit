@@ -130,19 +130,22 @@ pub fn plan_band_candidates(
     // For P2P-client (receiving from phone GO), the phone decides the operating frequency.
     if req.role == P2pRole::P2pClient {
         let go_freq = req.peer_go_freq_mhz;
-        let go_band = go_freq
-            .and_then(WifiBand::from_freq_mhz)
-            .unwrap_or(WifiBand::Ghz5);
-        if effective_policy == TransferPolicyMode::Band5Only && go_band != WifiBand::Ghz5 {
-            return Err(NearbyError::Network(
-                "policy is 5 GHz only, but the peer's Wi-Fi Direct GO is on 2.4 GHz".into(),
-            ));
+        let required_band = match effective_policy {
+            TransferPolicyMode::Band24Only => Some(WifiBand::Ghz2_4),
+            TransferPolicyMode::Band5Only => Some(WifiBand::Ghz5),
+            _ => None,
+        };
+        let reported_band = go_freq.and_then(WifiBand::from_freq_mhz);
+        if let (Some(required), Some(frequency)) = (required_band, go_freq) {
+            if reported_band != Some(required) {
+                return Err(NearbyError::Network(format!(
+                    "receive policy requires {}, but the peer reported {frequency} MHz",
+                    required.label()
+                )));
+            }
         }
-        if effective_policy == TransferPolicyMode::Band24Only && go_band != WifiBand::Ghz2_4 {
-            return Err(NearbyError::Network(
-                "policy is 2.4 GHz only, but the peer's Wi-Fi Direct GO is on 5 GHz".into(),
-            ));
-        }
+        // For an omitted hint, the receive path verifies the actual frequency after joining.
+        let go_band = reported_band.or(required_band).unwrap_or(WifiBand::Ghz5);
 
         let ordered_phys = order_phys_for_role(caps, sta_wiphy, req.prefer_independent_nic);
         for phy in ordered_phys {
@@ -659,6 +662,28 @@ mod tests {
         assert!(plan[0].keep_network);
         assert_eq!(plan[0].concurrency_kind, ConcurrencyKind::SameChannel);
         assert_eq!(plan[0].frequency_mhz, Some(5180));
+        Ok(())
+    }
+
+    #[test]
+    fn strict_receive_accepts_omitted_hint_and_rejects_other_band() -> Result<()> {
+        let caps = ax201_like_caps(Some(5180));
+        let mut req = BandPlanRequest {
+            role: P2pRole::P2pClient,
+            policy: TransferPolicyMode::Band24Only,
+            allow_band_fallback: true,
+            allow_temp_disconnect: false,
+            prefer_independent_nic: IndependentNicPreference::Auto,
+            forced_band: None,
+            peer_supports_5ghz: None,
+            peer_go_freq_mhz: None,
+            peer_history: None,
+        };
+        let plan = plan_band_candidates(&caps, &req)?;
+        assert_eq!(plan[0].band, WifiBand::Ghz2_4);
+        assert_eq!(plan[0].frequency_mhz, None);
+        req.peer_go_freq_mhz = Some(5180);
+        assert!(plan_band_candidates(&caps, &req).is_err());
         Ok(())
     }
 
