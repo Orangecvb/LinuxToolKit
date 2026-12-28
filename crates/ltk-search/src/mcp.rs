@@ -361,7 +361,10 @@ fn extract_timeout_ms(parsed: &Value) -> u64 {
 }
 
 fn tool_result_json<T: Serialize>(id: Value, value: &T) -> String {
-    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    let text = match serde_json::to_string(value) {
+        Ok(text) => text,
+        Err(_) => return jsonrpc_error(id, -32603, "tool result cannot be serialized as JSON"),
+    };
     jsonrpc_ok(
         id,
         json!({
@@ -855,6 +858,29 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 mod tests {
     use super::*;
     use ltk_core::PrivacyConfig;
+
+    #[test]
+    fn mcp_json_serialization_failure_preserves_request_id_and_redacts_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = PathBuf::from(OsString::from_vec(b"/private/synthetic\xff".to_vec()));
+        let response: Value = serde_json::from_str(&tool_result_json(json!("same-id"), &raw))
+            .expect("valid JSON-RPC response");
+        assert_eq!(response["id"], "same-id");
+        assert_eq!(response["error"]["code"], -32603);
+        assert!(response.get("result").is_none());
+        assert!(!response.to_string().contains("/private"));
+        let valid = PathBuf::from("/synthetic/readme");
+        let response: Value =
+            serde_json::from_str(&tool_result_json(json!(5), &valid)).expect("valid response");
+        assert_eq!(response["id"], 5);
+        assert!(response.get("error").is_none());
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            "\"/synthetic/readme\""
+        );
+    }
 
     #[test]
     fn mcp_validates_params_recovers_malformed_and_enforces_openat2() {

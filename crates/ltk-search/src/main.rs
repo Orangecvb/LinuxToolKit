@@ -8,8 +8,9 @@ use ltk_search::{
     run_command_item, run_stdio_server, run_stdio_server_ipc, scan_desktop_entries,
     search_desktop_entries, xdg_application_dirs, BookmarkItem, BookmarkStore, CommandItem,
     CommandStore, FileIndex, FullTextIndex, IndexWriterLock, LiveSearchService, SearchMode,
-    SearchPolicy, SearchQuery,
+    SearchPolicy, SearchQuery, SearchResult,
 };
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,6 +62,10 @@ enum Cmd {
         /// Max results returned.
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Non-UTF-8 paths require explicit standalone mode; encoded paths are display-only.
+        /// The encoded object is an identity, not a string path accepted by preview; name is display text.
+        #[arg(long, value_enum, default_value = "utf8")]
+        path_format: QueryPathFormat,
     },
     /// Lists matching XDG desktop applications (deduplicated by desktop ID).
     Apps {
@@ -141,6 +146,56 @@ enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum QueryPathFormat {
+    Utf8,
+    UnixBytes,
+}
+
+fn query_json(result: &SearchResult, format: QueryPathFormat) -> Result<String, String> {
+    if format == QueryPathFormat::Utf8 {
+        return serde_json::to_string_pretty(result).map_err(|_| {
+            "search result cannot be encoded as UTF-8 JSON; use --standalone query --path-format unix-bytes to inspect raw paths".to_string()
+        });
+    }
+
+    let hits: Vec<_> = result
+        .hits
+        .iter()
+        .map(|hit| {
+            let path = match hit.path.to_str() {
+                Some(path) => serde_json::json!(path),
+                None => {
+                    let hex = hit
+                        .path
+                        .as_os_str()
+                        .as_bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    serde_json::json!({"encoding": "unix_bytes_hex", "hex": hex})
+                }
+            };
+            serde_json::json!({
+                "path": path,
+                "name": hit.name,
+                "is_dir": hit.is_dir,
+                "size": hit.size,
+                "score": hit.score,
+                "snippet": hit.snippet,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "hits": hits,
+        "total_matched": result.total_matched,
+        "total_is_exact": result.total_is_exact,
+        "truncated": result.truncated,
+        "elapsed_ms": result.elapsed_ms,
+    }))
+    .map_err(|_| "search result cannot be serialized as JSON".to_string())
+}
+
 fn default_state_file(name: &str) -> Result<PathBuf, String> {
     let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
@@ -210,6 +265,19 @@ fn load_privacy_config() -> Result<PrivacyConfig, String> {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if matches!(
+        &cli.command,
+        Cmd::Query {
+            path_format: QueryPathFormat::UnixBytes,
+            ..
+        }
+    ) && (!cli.standalone || cli.daemon_socket.is_some())
+    {
+        return Err(
+            "--path-format unix-bytes requires explicit --standalone without --daemon-socket"
+                .to_string(),
+        );
+    }
     let daemon_sock = resolve_daemon_socket(&cli);
     let privacy = match cli.command {
         Cmd::Index | Cmd::Query { .. } | Cmd::Preview { .. } | Cmd::McpStdio { .. } => {
@@ -271,6 +339,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             mode,
             offset,
             limit,
+            path_format,
         } => {
             if !matches!(mode.as_str(), "filename" | "path" | "fuzzy" | "content") {
                 return Err(format!("invalid search mode: {mode}"));
@@ -330,10 +399,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 None,
             )
             .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-            );
+            println!("{}", query_json(&res, path_format)?);
         }
         Cmd::Apps { query, limit } => {
             let apps = scan_desktop_entries(&xdg_application_dirs());
@@ -624,4 +690,64 @@ fn run_bench_index(count: usize) -> Result<(), String> {
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod query_json_tests {
+    use super::*;
+    use ltk_search::SearchHit;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn explicit_raw_path_json_distinguishes_same_display_name_without_changing_utf8() {
+        let hit = |path: PathBuf| SearchHit {
+            path,
+            name: "mixed-\u{fffd}".into(),
+            is_dir: false,
+            size: 12,
+            score: 120,
+            snippet: None,
+        };
+        let valid = hit(PathBuf::from("/synthetic/mixed-\u{fffd}"));
+        let mut result = SearchResult {
+            hits: vec![valid],
+            total_matched: 1,
+            total_is_exact: true,
+            truncated: false,
+            elapsed_ms: 4,
+        };
+        let decode = |format| -> serde_json::Value {
+            serde_json::from_str(&query_json(&result, format).expect("valid JSON"))
+                .expect("JSON result")
+        };
+        assert_eq!(
+            decode(QueryPathFormat::Utf8),
+            decode(QueryPathFormat::UnixBytes)
+        );
+        let invalid = |byte| {
+            let mut bytes = b"/synthetic/mixed-".to_vec();
+            bytes.push(byte);
+            hit(PathBuf::from(OsString::from_vec(bytes)))
+        };
+        result.hits.push(invalid(0xfe));
+        result.hits.push(invalid(0xff));
+        result.total_matched = 3;
+        let err = query_json(&result, QueryPathFormat::Utf8).expect_err("must reject mixed page");
+        assert!(!err.contains("/synthetic"));
+        let value: serde_json::Value = serde_json::from_str(
+            &query_json(&result, QueryPathFormat::UnixBytes).expect("raw byte JSON"),
+        )
+        .expect("valid JSON");
+        assert_eq!(value["total_matched"], 3);
+        assert_eq!(value["hits"][0]["path"], "/synthetic/mixed-\u{fffd}");
+        for (i, tail) in [(1, "fe"), (2, "ff")] {
+            assert_eq!(value["hits"][i]["name"], value["hits"][0]["name"]);
+            assert_eq!(value["hits"][i]["path"]["encoding"], "unix_bytes_hex");
+            assert_eq!(
+                value["hits"][i]["path"]["hex"],
+                format!("2f73796e7468657469632f6d697865642d{tail}")
+            );
+        }
+    }
 }
