@@ -3,10 +3,14 @@
 use crate::error::{Result, SearchError};
 use crate::fulltext::FullTextIndex;
 use crate::index::FileIndex;
-use crate::policy::{path_from_os_bytes, validate_fulltext_query, SearchPolicy, MAX_QUERY_LEN};
+use crate::policy::{validate_fulltext_query, SearchPolicy, MAX_QUERY_LEN};
 use crate::safe_open::read_confined_bytes;
 use ltk_core::CancellationToken;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -80,6 +84,53 @@ pub struct SearchResult {
     pub truncated: bool,
     /// Elapsed wall-clock time in milliseconds.
     pub elapsed_ms: u64,
+}
+
+// Sort in display order. BinaryHeap exposes the greatest element, so its root
+// is the worst retained candidate, including the path tie-breaker.
+struct RankedHit<'a> {
+    path: &'a Path,
+    name: &'a [u8],
+    is_dir: bool,
+    size: u64,
+    score: i32,
+    snippet: Option<String>,
+}
+
+impl PartialEq for RankedHit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RankedHit<'_> {}
+
+impl PartialOrd for RankedHit<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedHit<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.path.cmp(other.path))
+    }
+}
+
+impl From<RankedHit<'_>> for SearchHit {
+    fn from(hit: RankedHit<'_>) -> Self {
+        Self {
+            path: hit.path.to_path_buf(),
+            name: String::from_utf8_lossy(hit.name).into_owned(),
+            is_dir: hit.is_dir,
+            size: hit.size,
+            score: hit.score,
+            snippet: hit.snippet,
+        }
+    }
 }
 
 #[inline]
@@ -243,10 +294,11 @@ pub fn execute_query_with_fulltext(
     let needle_ascii = needle_lower.is_ascii();
     let (arena, records) = index.raw_slices();
 
-    // Maintain a bounded top-K window when scanning huge arenas.
-    let mut hits: Vec<SearchHit> = Vec::new();
+    // Both dimensions are bounded by policy. Retain enough candidates for
+    // every valid page; a lower private cap would hide valid deep results.
+    let keep_max = safe_offset + limit;
+    let mut hits: BinaryHeap<RankedHit<'_>> = BinaryHeap::new();
     let mut total_matched = 0usize;
-    let keep_max = safe_offset.saturating_add(limit).clamp(1, 4_096);
 
     for (idx, rec) in records.iter().enumerate() {
         if rec.flags & 2 != 0 {
@@ -331,9 +383,9 @@ pub fn execute_query_with_fulltext(
             continue;
         };
 
-        // Losslessly construct Unix path (supports non-UTF-8 filenames!).
-        let path_buf = path_from_os_bytes(path_bytes);
-        let path = path_buf.as_path();
+        // Borrow lossless path bytes from the arena. Only the returned page
+        // materializes owned paths and display names.
+        let path = Path::new(OsStr::from_bytes(path_bytes));
         if !policy.is_within_authorized_roots(path)
             || policy.is_excluded(path)
             || policy.is_disallowed_network_mount(path)
@@ -351,34 +403,30 @@ pub fn execute_query_with_fulltext(
         };
 
         total_matched += 1;
-        let cap = keep_max.saturating_mul(2).min(4_096);
-        if hits.len() < cap {
-            hits.push(SearchHit {
-                path: path_buf,
-                name: String::from_utf8_lossy(name_bytes).into_owned(),
-                is_dir: rec.is_dir(),
-                size: rec.size,
-                score,
-                snippet,
-            });
-        } else if let Some((min_pos, min_hit)) =
-            hits.iter().enumerate().min_by_key(|(_, h)| h.score)
-        {
-            if score > min_hit.score {
-                hits[min_pos] = SearchHit {
-                    path: path_buf,
-                    name: String::from_utf8_lossy(name_bytes).into_owned(),
-                    is_dir: rec.is_dir(),
-                    size: rec.size,
-                    score,
-                    snippet,
-                };
+        let candidate = RankedHit {
+            path,
+            name: name_bytes,
+            is_dir: rec.is_dir(),
+            size: rec.size,
+            score,
+            snippet,
+        };
+        if hits.len() < keep_max {
+            hits.push(candidate);
+        } else if let Some(mut worst) = hits.peek_mut() {
+            if candidate < *worst {
+                *worst = candidate;
             }
         }
     }
 
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    let page: Vec<SearchHit> = hits.into_iter().skip(safe_offset).take(limit).collect();
+    let page: Vec<SearchHit> = hits
+        .into_sorted_vec()
+        .into_iter()
+        .skip(safe_offset)
+        .take(limit)
+        .map(SearchHit::from)
+        .collect();
     let truncated = safe_offset.saturating_add(page.len()) < total_matched;
 
     Ok(SearchResult {
@@ -460,6 +508,93 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn paged_filename_query(index: &FileIndex, offset: usize, limit: usize) -> SearchResult {
+        let policy =
+            SearchPolicy::from_roots(vec![PathBuf::from("/tmp")], &PrivacyConfig::default());
+        execute_query(
+            index,
+            &policy,
+            &SearchQuery {
+                text: "record".to_string(),
+                mode: SearchMode::Filename,
+                offset,
+                limit: Some(limit),
+                timeout_ms: 2_000,
+            },
+            None,
+        )
+        .unwrap_or_else(|err| panic!("query failed: {err}"))
+    }
+
+    #[test]
+    fn paged_filename_results_rank_exact_then_break_ties_by_path_in_any_index_order() {
+        let mut forward = FileIndex::new();
+        let mut reverse = FileIndex::new();
+        for i in 0..128 {
+            forward.insert_raw(&format!("/tmp/record{i:03}"), false, 1, 0, 1, i);
+            reverse.insert_raw(&format!("/tmp/record{:03}", 127 - i), false, 1, 0, 1, i);
+        }
+        for idx in [&mut forward, &mut reverse] {
+            // Insert the stronger hit last, after the initial heap is full.
+            idx.insert_raw("/tmp/z/record", false, 1, 0, 1, 128);
+
+            let first = paged_filename_query(idx, 0, 2);
+            let names: Vec<_> = first.hits.iter().map(|hit| hit.name.as_str()).collect();
+            assert_eq!(names, ["record", "record000"]);
+            assert_eq!(first.total_matched, 129);
+            assert!(first.total_is_exact && first.truncated);
+
+            let second = paged_filename_query(idx, 2, 2);
+            let names: Vec<_> = second.hits.iter().map(|hit| hit.name.as_str()).collect();
+            assert_eq!(names, ["record001", "record002"]);
+        }
+    }
+
+    #[test]
+    fn paged_filename_results_honor_the_maximum_supported_offset() {
+        use crate::policy::MAX_SEARCH_OFFSET;
+
+        let mut index = FileIndex::new();
+        for i in (0..MAX_SEARCH_OFFSET + 2).rev() {
+            index.insert_raw(&format!("/tmp/record{i:05}"), false, 1, 0, 1, i as u64);
+        }
+        let last = paged_filename_query(&index, MAX_SEARCH_OFFSET, 3);
+        let names: Vec<_> = last.hits.iter().map(|hit| hit.name.as_str()).collect();
+        assert_eq!(names, ["record10000", "record10001"]);
+        assert_eq!(last.total_matched, MAX_SEARCH_OFFSET + 2);
+        assert!(last.total_is_exact && !last.truncated);
+    }
+
+    #[test]
+    fn paged_filename_results_keep_raw_non_utf8_paths_for_ties() {
+        use crate::index::IndexedEntry;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut index = FileIndex::new();
+        for suffix in [0xff, 0xfe, 0xfd] {
+            let mut bytes = b"/tmp/record".to_vec();
+            bytes.push(suffix);
+            index.insert_entry(IndexedEntry {
+                path: PathBuf::from(OsString::from_vec(bytes)),
+                name: "record\u{fffd}".to_string(),
+                size: 1,
+                mtime_secs: 0,
+                is_dir: false,
+                dev: 1,
+                ino: u64::from(suffix),
+            });
+        }
+        let result = paged_filename_query(&index, 0, 1);
+        assert_eq!(result.total_matched, 3);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].name, "record\u{fffd}");
+        assert_eq!(
+            result.hits[0].path.as_os_str().as_bytes(),
+            b"/tmp/record\xfd"
+        );
     }
 
     #[test]
