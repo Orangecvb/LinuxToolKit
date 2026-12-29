@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Build Beta Debian Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      deb_version:
+        description: "Debian package version (e.g. 0.1.0~beta.1; empty = auto)"
+        required: false
+        default: ""
+      publish_prerelease:
+        description: "Create a GitHub Pre-release with the .deb asset"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beta-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  GUI_FEATURES: "ltk-fonts/desktop-gui,ltk-ui/desktop-gui,ltk-clipboard/desktop-gui,ltk-image/desktop-gui"
+
+jobs:
+  build-deb:
+    name: Ubuntu 24.04 (amd64) Beta DEB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu 24.04 build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-xfixes0-dev \
+            libxcb-shape0-dev \
+            libxcb-randr0-dev \
+            libxcb-icccm4-dev \
+            libpipewire-0.3-dev \
+            libdbus-1-dev \
+            desktop-file-utils \
+            dpkg-dev \
+            python3 \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, scripts, desktop entries & GTK UI syntax
+        run: |
+          cargo fmt --all --check
+          bash -n scripts/build_deb.sh
+          python3 -m py_compile ui/ltk-hub-gtk/ltk-hub-gtk ui/ltk-hub-gtk/ltk_hub_gtk/*.py
+          desktop-file-validate desktop/org.linuxtoolkit.Hub.desktop
+          desktop-file-validate desktop/org.linuxtoolkit.FontSettings.desktop
+
+      - name: Clippy (all GUI features, warnings denied)
+        run: |
+          cargo clippy --workspace --all-targets --features "${GUI_FEATURES}" -- -D warnings
+
+      - name: Run workspace unit & integration tests
+        run: |
+          cargo build --workspace --bins --features "${GUI_FEATURES}"
+          cargo test --workspace --features "${GUI_FEATURES}"
+
+      - name: Build release binaries (all GUI features)
+        run: |
+          cargo build --release --workspace --features "${GUI_FEATURES}"
+
+      - name: Smoke-check built binaries and GTK hub snapshot
+        run: |
+          ./target/release/ltk-hub --dump-json > /dev/null
+          ./ui/ltk-hub-gtk/ltk-hub-gtk --dump-json > /dev/null
+
+      - name: Compute Debian beta version
+        id: ver
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          if [ -n "${{ github.event.inputs.deb_version }}" ]; then
+            DEB_VER="${{ github.event.inputs.deb_version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/v}"
+            # Convert SemVer pre-release dash (e.g. 0.1.0-beta.1) to Debian tilde (0.1.0~beta.1)
+            DEB_VER="${RAW_TAG/-/\~}"
+          else
+            DEB_VER="0.1.0~beta.${GITHUB_RUN_NUMBER}+g${SHORT_SHA}"
+          fi
+          echo "deb_version=${DEB_VER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Debian version: ${DEB_VER}"
+
+      - name: Build .deb package and SHA-256 checksum
+        run: |
+          mkdir -p dist
+          ./scripts/build_deb.sh "${{ steps.ver.outputs.deb_version }}" dist
+          ls -lh dist/
+          dpkg-deb --info dist/linuxtoolkit_*.deb
+          dpkg-deb --contents dist/linuxtoolkit_*.deb | head -n 40
+
+      - name: Upload Beta .deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linuxtoolkit-${{ steps.ver.outputs.deb_version }}-amd64-deb
+          path: |
+            dist/linuxtoolkit_*.deb
+            dist/linuxtoolkit_*.deb.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Pre-release (on v* tag or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_prerelease == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v0.1.0-beta.${GITHUB_RUN_NUMBER}"
+          fi
+          DEB_FILE="$(ls dist/linuxtoolkit_*.deb | head -n 1)"
+          SHA_FILE="${DEB_FILE}.sha256"
+          SHA_VAL="$(awk '{print $1}' "$SHA_FILE")"
+          NOTES="$(printf 'LinuxToolKit Ubuntu 24.04 (amd64) 内测版构建。\n\n- Debian 版本：`%s`\n- Commit：`%s`\n- SHA-256：`%s`\n\n安装方式：\n```bash\nsudo apt install ./%s\n```' \
+            "${{ steps.ver.outputs.deb_version }}" \
+            "${GITHUB_SHA}" \
+            "${SHA_VAL}" \
+            "$(basename "$DEB_FILE")")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB_FILE" "$SHA_FILE" --clobber
+          else
+            gh release create "$TAG" "$DEB_FILE" "$SHA_FILE" \
+              --prerelease \
+              --title "LinuxToolKit ${TAG} (内测版)" \
+              --notes "$NOTES"
+          fi
