@@ -59,6 +59,8 @@ jobs:
             libdbus-1-dev \
             desktop-file-utils \
             dpkg-dev \
+            fonts-dejavu-core \
+            fonts-droid-fallback \
             python3 \
             python3-gi \
             gir1.2-gtk-4.0 \
