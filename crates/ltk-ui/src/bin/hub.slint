@@ -85,6 +85,8 @@ export component HubWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <string> search-query;
     in-out property <int> category-index: 0;
+    // Local presentation state; first visit shows actual runtime, not saved configuration.
+    property <bool> module-config-page: false;
     in property <string> session-summary: "正在探测桌面环境…";
     in property <string> daemon-status: "未探测";
     in property <int> enabled-count: 1;
@@ -375,62 +377,101 @@ export component HubWindow inherits Window {
                     spacing: 10px;
                     Text { text: "模块中心"; color: Palette.foreground; font-size: 22px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { text: "刷新运行状态"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-refresh(); } }
-                    ComboBox {
-                        width: 145px;
-                        model: ["全部分类", "核心与搜索", "剪贴板与文本", "图像与媒体", "桌面与输入", "字体与外观", "自动化", "设备与互传"];
-                        current-index <=> root.category-index;
-                        selected => { root.category-changed(self.current-index); }
-                    }
-                    LineEdit {
-                        width: 220px;
-                        text <=> root.search-query;
-                        placeholder-text: "搜索模块、关键词…";
-                        edited => { root.search-changed(); }
-                    }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: "实际运行状态"; color: Palette.foreground; font-size: 14px; font-weight: 600; }
-                        Text { text: root.module-runtime-summary; color: Palette.foreground; opacity: 0.8; font-size: 11px; wrap: word-wrap; }
-                        Text { text: "本实例只允许显式启动核心（不停止），以及启停搜索、剪贴板；不改变下方启动配置。互传及其它模块不会由此自动启动。"; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
-                        for status in root.module-runtime-rows : Rectangle {
-                            background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
-                            VerticalLayout {
-                                padding: 8px; spacing: 4px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: status.title + " (" + status.id + ")"; color: Palette.foreground; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                    Text { text: status.state; color: Palette.foreground; vertical-alignment: center; }
-                                    if status.can-start: Button { text: "启动"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, true); } }
-                                    if status.can-stop: Button { text: "停止"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, false); } }
-                                }
-                                if status.detail != "": Text { text: status.detail; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
+                    Button {
+                        text: "运行状态";
+                        primary: !root.module-config-page;
+                        clicked => {
+                            if root.module-config-page {
+                                root.module-config-page = false;
+                                root.module-runtime-refresh();
                             }
                         }
-                        Text { text: "启动配置（保存后按约定生效，不等于当前正在运行）"; color: Palette.foreground; font-size: 14px; font-weight: 600; }
-                        for mod in root.modules : Rectangle {
-                            background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
-                            VerticalLayout { padding: 10px; spacing: 4px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: mod.title; color: Palette.foreground; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-                                    Text { text: "[" + mod.tag + "]"; color: Palette.foreground; opacity: 0.7; font-size: 11px; vertical-alignment: center; }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    if mod.toggleable: Switch {
-                                        checked: mod.enabled;
-                                        text: mod.enabled ? "配置已启用" : "配置已停用";
-                                        toggled => { root.toggle-module(mod.id, self.checked); }
+                    }
+                    Button {
+                        text: "启动配置";
+                        primary: root.module-config-page;
+                        clicked => { root.module-config-page = true; }
+                    }
+                }
+
+                if !root.module-config-page: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "实际运行状态"; color: Palette.foreground; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "刷新运行状态"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-refresh(); } }
+                    }
+                    Text { text: root.module-runtime-summary; color: Palette.foreground; opacity: 0.8; font-size: 11px; wrap: word-wrap; }
+                    Text { text: "本实例只允许显式启动核心（不停止），以及启停搜索、剪贴板；不改变启动配置。互传及其它模块不会由此自动启动。"; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 5px;
+                            for status in root.module-runtime-rows : Rectangle {
+                                background: Palette.alternate-background; border-radius: 6px; border-width: 1px; border-color: Palette.border;
+                                VerticalLayout {
+                                    padding: 6px; spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: status.title + " (" + status.id + ")"; color: Palette.foreground; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                        Text { text: status.state; color: Palette.foreground; vertical-alignment: center; }
+                                        if status.can-start: Button { text: "启动"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, true); } }
+                                        if status.can-stop: Button { text: "停止"; enabled: !root.module-runtime-busy; clicked => { root.module-runtime-action(status.id, false); } }
                                     }
-                                    if !mod.toggleable: Text { text: "常驻核心"; color: Palette.foreground; opacity: 0.7; font-size: 12px; vertical-alignment: center; }
+                                    if status.detail != "": Text { text: status.detail; color: Palette.foreground; opacity: 0.65; font-size: 11px; wrap: word-wrap; }
                                 }
-                                Text { text: mod.description; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: "权限：" + mod.permission; color: Palette.foreground; opacity: 0.65; font-size: 11px; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
-                                    if mod.has-action: Button { text: mod.action-label; clicked => { root.run-module-action(mod.id); } }
+                            }
+                        }
+                    }
+                }
+
+                if root.module-config-page: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 6px;
+                    Text { text: "启动配置（保存后按约定生效，不等于当前正在运行）"; color: Palette.foreground; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        ComboBox {
+                            width: 145px;
+                            model: ["全部分类", "核心与搜索", "剪贴板与文本", "图像与媒体", "桌面与输入", "字体与外观", "自动化", "设备与互传"];
+                            current-index <=> root.category-index;
+                            selected => { root.category-changed(self.current-index); }
+                        }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.search-query;
+                            placeholder-text: "搜索模块、关键词…";
+                            edited => { root.search-changed(); }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            for mod in root.modules : Rectangle {
+                                background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                                VerticalLayout {
+                                    padding: 10px; spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: mod.title; color: Palette.foreground; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                        Text { text: "[" + mod.tag + "]"; color: Palette.foreground; opacity: 0.7; font-size: 11px; vertical-alignment: center; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if mod.toggleable: Switch {
+                                            checked: mod.enabled;
+                                            text: mod.enabled ? "配置已启用" : "配置已停用";
+                                            toggled => { root.toggle-module(mod.id, self.checked); }
+                                        }
+                                        if !mod.toggleable: Text { text: "常驻核心"; color: Palette.foreground; opacity: 0.7; font-size: 12px; vertical-alignment: center; }
+                                    }
+                                    Text { text: mod.description; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "权限：" + mod.permission; color: Palette.foreground; opacity: 0.65; font-size: 11px; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
+                                        if mod.has-action: Button { text: mod.action-label; clicked => { root.run-module-action(mod.id); } }
+                                    }
                                 }
                             }
                         }
