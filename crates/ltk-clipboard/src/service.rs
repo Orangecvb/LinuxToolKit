@@ -1652,15 +1652,19 @@ mod tests {
 
     #[test]
     fn unknown_passive_source_with_exclusions_is_blocked_before_backend_io() {
-        let tmp = tempfile::tempdir().expect("temporary fixture");
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create temporary fixture");
+        };
         let policy = ClipboardPolicy {
             excluded_apps: vec!["custom-vault".into()],
             encrypted_at_rest: false,
             cleanup_interval_secs: 0,
             ..ClipboardPolicy::default()
         };
-        let svc = ClipboardService::open_with_backend(tmp.path(), policy, manual_backend())
-            .expect("manual backend service");
+        let Ok(svc) = ClipboardService::open_with_backend(tmp.path(), policy, manual_backend())
+        else {
+            panic!("failed to open manual backend service");
+        };
         // Manual backend always fails when asked for MIME targets. A structured skip
         // therefore proves that neither target probing nor payload read was reached.
         for source_app in [None, Some(String::new()), Some("  ".into())] {
@@ -1699,15 +1703,19 @@ mod tests {
         ));
         assert_eq!(svc.health_snapshot().active_items, 1);
 
-        let empty = tempfile::tempdir().expect("empty exclusion fixture");
+        let Ok(empty) = tempfile::tempdir() else {
+            panic!("failed to create empty exclusion fixture");
+        };
         let policy = ClipboardPolicy {
             excluded_apps: vec![],
             encrypted_at_rest: false,
             cleanup_interval_secs: 0,
             ..ClipboardPolicy::default()
         };
-        let svc = ClipboardService::open_with_backend(empty.path(), policy, manual_backend())
-            .expect("manual backend service");
+        let Ok(svc) = ClipboardService::open_with_backend(empty.path(), policy, manual_backend())
+        else {
+            panic!("failed to open manual backend service");
+        };
         assert!(matches!(
             svc.handle_request(ClipboardRpcRequest::CaptureFromBackend { source_app: None }),
             ClipboardRpcResponse::Error { .. }

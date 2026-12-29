@@ -490,7 +490,7 @@ async fn run_watch(
     }
     let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
     paths.ensure_dirs().map_err(|e| e.to_string())?;
-    let _lock = SingleInstanceLock::acquire(&paths.runtime_dir.join("clipboard-watch.lock"))
+    let _lock = SingleInstanceLock::acquire(paths.runtime_dir.join("clipboard-watch.lock"))
         .map_err(|e| e.to_string())?;
     let socket = if standalone || state_dir.is_some() {
         None

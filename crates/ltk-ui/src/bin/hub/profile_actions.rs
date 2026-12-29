@@ -69,12 +69,17 @@ pub(super) fn portable_command_allowed(binary: &str, args: &[&str]) -> bool {
     if binary != "ltk-daemon" {
         return false;
     }
-    match args {
-        ["desktop", "config" | "rules" | "add-rule" | "remove-rule" | "set-tray", ..] => true,
-        ["todo", "list" | "add" | "complete-once", ..] => true,
-        ["automation", "list"] | ["search-health"] | ["status"] => true,
-        _ => false,
-    }
+    matches!(
+        args,
+        [
+            "desktop",
+            "config" | "rules" | "add-rule" | "remove-rule" | "set-tray",
+            ..
+        ] | ["todo", "list" | "add" | "complete-once", ..]
+            | ["automation", "list"]
+            | ["search-health"]
+            | ["status"]
+    )
 }
 
 const MAX_STDOUT: usize = 4 * 1024 * 1024;
@@ -325,6 +330,7 @@ pub(super) fn wire(window: &HubWindow, commands: &NativeCommands) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     #[test]

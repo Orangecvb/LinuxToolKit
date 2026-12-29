@@ -210,6 +210,7 @@ fn main() -> Result<()> {
 mod tests;
 
 #[cfg(all(test, feature = "desktop-gui"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod preview_cli_tests {
     use super::*;
 

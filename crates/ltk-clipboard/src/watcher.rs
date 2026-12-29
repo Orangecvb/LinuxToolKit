@@ -125,6 +125,8 @@ where
         .as_fd()
         .try_clone_to_owned()
         .map_err(xfixes_error)?;
+    // `fd` is an `OwnedFd` (I/O-safe); workspace forbids `unsafe_code` required by `AsyncFd::register`.
+    #[allow(deprecated)]
     let ready = AsyncFd::new(fd).map_err(xfixes_error)?;
     let mut limiter = EventRateLimiter::new(config.min_interval_ms, config.max_events_per_minute);
     let start = Instant::now();

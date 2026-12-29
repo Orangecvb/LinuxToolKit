@@ -286,6 +286,7 @@ pub(crate) fn crop(img: RgbImage, rect: Option<Crop>) -> Result<RgbImage> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod strict_preview_tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};

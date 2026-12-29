@@ -699,6 +699,7 @@ fn run_bench_index(count: usize) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod query_json_tests {
     use super::*;
     use ltk_search::SearchHit;

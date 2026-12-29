@@ -87,16 +87,16 @@ jobs:
 
       - name: Clippy (all GUI features, warnings denied)
         run: |
-          cargo clippy --workspace --all-targets --features "${GUI_FEATURES}" -- -D warnings
+          cargo clippy --workspace --all-targets --locked --features "${GUI_FEATURES}" -- -D warnings
 
       - name: Run workspace unit & integration tests
         run: |
-          cargo build --workspace --bins --features "${GUI_FEATURES}"
-          cargo test --workspace --features "${GUI_FEATURES}"
+          cargo build --workspace --bins --locked --features "${GUI_FEATURES}"
+          cargo test --workspace --locked --features "${GUI_FEATURES}"
 
       - name: Build release binaries (all GUI features)
         run: |
-          cargo build --release --workspace --features "${GUI_FEATURES}"
+          cargo build --release --workspace --locked --features "${GUI_FEATURES}"
 
       - name: Smoke-check built binaries and GTK hub snapshot
         run: |

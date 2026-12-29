@@ -1069,6 +1069,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn backup_reads_only_through_pinned_root_and_refuses_symlinks() -> Result<()> {
         let dir = temp_root("pinned-root");
         let base = dir.join("root");

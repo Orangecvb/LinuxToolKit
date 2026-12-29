@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Synthetic xclip fixture, scoped to a child test process (never uses a live clipboard).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use ltk_clipboard::{
     BackendKind, ClipboardBackendProbe, ClipboardPolicy, ClipboardRpcRequest, ClipboardRpcResponse,
     ClipboardService, SelectedClipboardBackend, SkipReason,

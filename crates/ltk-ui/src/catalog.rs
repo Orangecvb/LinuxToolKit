@@ -415,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn image_catalog_action_is_navigation_only() {
         let entry = toolkit_catalog()
             .iter()
