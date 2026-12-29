@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Connect the Hub to its daemon's clipboard API; never open a second store.
 use super::{ClipRowData, HubWindow};
+use base64::Engine as _;
 use ltk_clipboard::{
     ClipboardItemSummary, ClipboardKind, ClipboardRpcRequest, ClipboardRpcResponse, HistoryQuery,
     HistorySearchResult,
 };
 use ltk_ipc::{send_request, Command, Response};
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
-use base64::Engine as _;
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 20;
@@ -80,7 +82,9 @@ async fn request(
         ClipboardRpcResponse::Error { code, .. } if code == "invalid_regex" => {
             Err("正则表达式无效或超过长度限制。")
         }
-        ClipboardRpcResponse::Error { code, .. } if code == "backend_unavailable" => Err("当前桌面没有可确认的安全直接复制能力；未确认系统剪贴板写入。"),
+        ClipboardRpcResponse::Error { code, .. } if code == "backend_unavailable" => {
+            Err("当前桌面没有可确认的安全直接复制能力；未确认系统剪贴板写入。")
+        }
         ClipboardRpcResponse::Error { .. } => Err("剪贴板操作未完成。"),
         response => Ok(response),
     }
@@ -227,51 +231,85 @@ fn dispatch(
 
 // Only a single selected thumbnail is requested; the daemon redacts and bounds the source.
 fn preview(window: &HubWindow, socket: PathBuf, id: u64) {
-    if window.get_clip_busy() || window.get_active_tab() != CLIPBOARD_TAB
-        || !window.get_clip_private_known() || window.get_clip_private() { return; }
+    if window.get_clip_busy()
+        || window.get_active_tab() != CLIPBOARD_TAB
+        || !window.get_clip_private_known()
+        || window.get_clip_private()
+    {
+        return;
+    }
     window.set_clip_image_visible(false);
     window.set_clip_image(Image::default());
     window.set_clip_busy(true);
     let weak = window.as_weak();
-    let worker = std::thread::Builder::new().name("ltk-hub-thumbnail".into()).spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            .map_err(|_| "无法启动缩略图查询。").and_then(|runtime| runtime.block_on(async {
-                let ClipboardRpcResponse::Thumbnail {width, height, rgba_b64} =
-                    request(&socket, ClipboardRpcRequest::ImageThumbnail {id}).await?
-                    else {return Err("图片预览响应无效。");};
-                if width == 0 || height == 0 || width > 128 || height > 128 || rgba_b64.len() > 90_000 {
-                    return Err("图片预览超过大小限制。");
-                }
-                let rgba = base64::engine::general_purpose::STANDARD.decode(rgba_b64).map_err(|_| "图片预览编码无效。")?;
-                if rgba.len() != (width as usize)*(height as usize)*4 {
-                    return Err("图片预览尺寸无效。");
-                }
-                let ClipboardRpcResponse::Health(health) = request(&socket, ClipboardRpcRequest::Health).await?
-                    else {return Err("无法读取剪贴板私密状态。");};
-                if health.private_mode {return Err("私密模式已开启，图片预览已隐藏。");}
-                Ok((width,height,rgba))
-            }));
-        let _ = weak.upgrade_in_event_loop(move |window| {
-            window.set_clip_busy(false);
-            if window.get_active_tab() != CLIPBOARD_TAB || !window.get_clip_private_known() || window.get_clip_private() {return;}
-            match result {
-                Ok((w,h,rgba)) => {
-                    let pix = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba,w,h);
-                    window.set_clip_image(Image::from_rgba8(pix));
-                    window.set_clip_image_visible(true);
-                    window.set_clip_status_note("已加载受限图片预览（短时显示）。".into());
-                    let expiry = window.as_weak();
-                    slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
-                        if let Some(window) = expiry.upgrade() {
-                            window.set_clip_image_visible(false);
-                            window.set_clip_image(Image::default());
+    let worker = std::thread::Builder::new()
+        .name("ltk-hub-thumbnail".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "无法启动缩略图查询。")
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        let ClipboardRpcResponse::Thumbnail {
+                            width,
+                            height,
+                            rgba_b64,
+                        } = request(&socket, ClipboardRpcRequest::ImageThumbnail { id }).await?
+                        else {
+                            return Err("图片预览响应无效。");
+                        };
+                        if width == 0
+                            || height == 0
+                            || width > 128
+                            || height > 128
+                            || rgba_b64.len() > 90_000
+                        {
+                            return Err("图片预览超过大小限制。");
                         }
-                    });
+                        let rgba = base64::engine::general_purpose::STANDARD
+                            .decode(rgba_b64)
+                            .map_err(|_| "图片预览编码无效。")?;
+                        if rgba.len() != (width as usize) * (height as usize) * 4 {
+                            return Err("图片预览尺寸无效。");
+                        }
+                        let ClipboardRpcResponse::Health(health) =
+                            request(&socket, ClipboardRpcRequest::Health).await?
+                        else {
+                            return Err("无法读取剪贴板私密状态。");
+                        };
+                        if health.private_mode {
+                            return Err("私密模式已开启，图片预览已隐藏。");
+                        }
+                        Ok((width, height, rgba))
+                    })
+                });
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.set_clip_busy(false);
+                if window.get_active_tab() != CLIPBOARD_TAB
+                    || !window.get_clip_private_known()
+                    || window.get_clip_private()
+                {
+                    return;
                 }
-                Err(err) => window.set_clip_status_note(err.into()),
-            }
+                match result {
+                    Ok((w, h, rgba)) => {
+                        let pix = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                        window.set_clip_image(Image::from_rgba8(pix));
+                        window.set_clip_image_visible(true);
+                        window.set_clip_status_note("已加载受限图片预览（短时显示）。".into());
+                        let expiry = window.as_weak();
+                        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+                            if let Some(window) = expiry.upgrade() {
+                                window.set_clip_image_visible(false);
+                                window.set_clip_image(Image::default());
+                            }
+                        });
+                    }
+                    Err(err) => window.set_clip_status_note(err.into()),
+                }
+            });
         });
-    });
     if worker.is_err() {
         window.set_clip_busy(false);
         window.set_clip_status_note("无法启动图片预览。".into());
@@ -291,7 +329,15 @@ pub(super) fn wire(window: &HubWindow, socket: PathBuf) {
     window.on_clip_copy(move |raw| {
         if let (Some(window), Some(id)) = (weak.upgrade(), parse_id(raw.as_str())) {
             if window.get_clip_private_known() && !window.get_clip_private() {
-                dispatch(&window, source.clone(), 0, Some(ClipboardRpcRequest::CopyBack {id, allow_sensitive:false}));
+                dispatch(
+                    &window,
+                    source.clone(),
+                    0,
+                    Some(ClipboardRpcRequest::CopyBack {
+                        id,
+                        allow_sensitive: false,
+                    }),
+                );
             }
         }
     });

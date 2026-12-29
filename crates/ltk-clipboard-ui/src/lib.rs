@@ -89,14 +89,29 @@ slint::slint! {
             }
 
             VerticalLayout {
-            padding: 16px;
-            spacing: 10px;
+            padding: 18px;
+            spacing: 12px;
 
             HorizontalLayout {
                 spacing: 10px;
-                Text { text: "剪贴板历史"; color: Palette.foreground; font-size: 22px; font-weight: 700; }
+                Text { text: "剪贴板历史"; color: Palette.foreground; font-size: 22px; font-weight: 800; vertical-alignment: center; }
+                Rectangle {
+                    background: root.private-mode ? #fde8e8 : #e3f5ec;
+                    border-radius: 10px;
+                    height: 24px;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: root.private-mode ? "私密模式 · 历史已隐藏" : "本地加密 · 正常模式";
+                            color: root.private-mode ? #b33a3a : #1f8a58;
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
                 Rectangle { horizontal-stretch: 1; }
-                Text { text: root.private-mode ? "私密模式 · 历史已隐藏" : "正常模式"; color: root.private-mode ? #b33a3a : Palette.foreground; font-size: 14px; }
                 Button { text: root.private-mode ? "退出私密模式" : "进入私密模式"; clicked => { root.toggle-private(); } }
                 Button { text: "清空非收藏"; enabled: !root.recycle-mode && !root.private-mode; clicked => { root.clear-history(); } }
                 Button { text: "刷新"; clicked => { root.search(); } }
@@ -146,24 +161,35 @@ slint::slint! {
                     }
                     ScrollView {
                         for row[idx] in root.rows : Rectangle {
-                            height: 76px;
+                            height: 78px;
                             width: parent.width;
                             background: idx == root.selected-index ? Palette.selection-background : Palette.alternate-background;
-                            border-radius: 6px;
+                            border-radius: 10px;
                             border-width: 1px;
-                            border-color: Palette.border;
+                            border-color: idx == root.selected-index ? #3584e4 : Palette.border;
+                            Rectangle {
+                                x: 0px;
+                                y: 10px;
+                                width: 4px;
+                                height: parent.height - 20px;
+                                border-radius: 2px;
+                                background: idx == root.selected-index ? #3584e4 : transparent;
+                            }
                             VerticalLayout {
-                                padding: 8px;
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
                                 spacing: 3px;
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    Text { text: row.ident; color: Palette.foreground; font-size: 13px; font-weight: 600; }
-                                    Text { text: row.kind; color: Palette.foreground; font-size: 12px; }
+                                    Text { text: row.ident; color: Palette.foreground; font-size: 13px; font-weight: 700; }
+                                    Text { text: "[" + row.kind + "]"; color: Palette.foreground; opacity: 0.75; font-size: 11px; vertical-alignment: center; }
                                     Rectangle { horizontal-stretch: 1; }
                                     Text { text: row.favorite ? "★" : ""; color: #d99a00; font-size: 14px; }
                                 }
-                                Text { text: row.label == "" ? row.preview : row.label + " · " + row.preview; color: Palette.foreground; font-size: 14px; overflow: elide; }
-                                Text { text: row.source + " · " + row.detail; color: Palette.foreground; font-size: 11px; opacity: 0.75; overflow: elide; }
+                                Text { text: row.label == "" ? row.preview : row.label + " · " + row.preview; color: Palette.foreground; font-size: 13.5px; overflow: elide; }
+                                Text { text: row.source + " · " + row.detail; color: Palette.foreground; font-size: 11px; opacity: 0.72; overflow: elide; }
                             }
                             TouchArea {
                                 clicked => { root.selected-index = idx; root.select-index(idx); list-focus.focus(); }
@@ -216,7 +242,18 @@ slint::slint! {
                 Button { text: "导出"; clicked => { root.export-history(); } }
             }
 
-            Text { text: root.status; color: Palette.foreground; font-size: 13px; wrap: word-wrap; }
+            Rectangle {
+                height: 30px;
+                background: Palette.alternate-background;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text { text: root.status; color: Palette.foreground; font-size: 12px; vertical-alignment: center; wrap: word-wrap; }
+                }
+            }
             }
         }
     }

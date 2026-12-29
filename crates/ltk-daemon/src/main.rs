@@ -280,7 +280,12 @@ impl Module for LiveSearchModule {
                 return Ok(());
             }
             let config = ConfigStore::new(config_path).load()?.config;
-            let roots = config.search.authorized_roots.iter().map(PathBuf::from).collect();
+            let roots = config
+                .search
+                .authorized_roots
+                .iter()
+                .map(PathBuf::from)
+                .collect();
             let policy = SearchPolicy::from_roots(roots, &config.privacy);
             let ft_opt = config.search.enable_fulltext.then_some(ft_dir);
             let svc = tokio::task::spawn_blocking(move || {

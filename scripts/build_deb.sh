@@ -34,10 +34,13 @@ fi
 for required in LICENSE README.md docs/architecture.md \
   desktop/org.linuxtoolkit.FontSettings.desktop \
   desktop/org.linuxtoolkit.Hub.desktop \
+  desktop/icons/org.linuxtoolkit.Hub.svg \
   desktop/polkit/50-linuxtoolkit-nearby-helper.rules \
   desktop/systemd/ltk-nearby-recover.service \
   desktop/systemd/ltk-nearby-recover.timer \
-  desktop/gnome/linuxtoolkit@linuxtoolkit.local/metadata.json; do
+  desktop/gnome/linuxtoolkit@linuxtoolkit.local/metadata.json \
+  ui/ltk-hub-gtk/ltk-hub-gtk \
+  ui/ltk-hub-gtk/ltk_hub_gtk/app.py; do
   if [ ! -f "$required" ]; then
     echo "missing packaging input: $required" >&2
     exit 1
@@ -87,19 +90,27 @@ mkdir -p \
   "${STAGE}/DEBIAN" \
   "${STAGE}/usr/bin" \
   "${STAGE}/usr/share/applications" \
+  "${STAGE}/usr/share/icons/hicolor/scalable/apps" \
   "${STAGE}/usr/share/doc/${PKG_NAME}" \
   "${STAGE}/usr/share/${PKG_NAME}/gnome-extension" \
   "${STAGE}/usr/share/${PKG_NAME}/polkit" \
+  "${STAGE}/usr/share/${PKG_NAME}/ui" \
   "${STAGE}/usr/lib/systemd/system"
 
 install -m 0755 target/release/ltk-daemon "${STAGE}/usr/bin/ltk-daemon"
 install -m 0755 target/release/ltk-font-settings "${STAGE}/usr/bin/ltk-font-settings"
 install -m 0755 target/release/ltk-hub "${STAGE}/usr/bin/ltk-hub"
+install -m 0755 ui/ltk-hub-gtk/ltk-hub-gtk "${STAGE}/usr/bin/ltk-hub-gtk"
 install -m 0755 target/release/ltk-search "${STAGE}/usr/bin/ltk-search"
 install -m 0755 target/release/ltk-clipboard "${STAGE}/usr/bin/ltk-clipboard"
 install -m 0755 target/release/ltk-image "${STAGE}/usr/bin/ltk-image"
 install -m 0644 desktop/org.linuxtoolkit.FontSettings.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.FontSettings.desktop"
 install -m 0644 desktop/org.linuxtoolkit.Hub.desktop "${STAGE}/usr/share/applications/org.linuxtoolkit.Hub.desktop"
+install -m 0644 desktop/icons/org.linuxtoolkit.Hub.svg "${STAGE}/usr/share/icons/hicolor/scalable/apps/org.linuxtoolkit.Hub.svg"
+cp -R ui/ltk-hub-gtk/ltk_hub_gtk "${STAGE}/usr/share/${PKG_NAME}/ui/"
+find "${STAGE}/usr/share/${PKG_NAME}/ui" -type d -name '__pycache__' -exec rm -rf {} +
+find "${STAGE}/usr/share/${PKG_NAME}/ui" -type d -exec chmod 0755 {} +
+find "${STAGE}/usr/share/${PKG_NAME}/ui" -type f -exec chmod 0644 {} +
 install -m 0755 target/release/ltk-worker "${STAGE}/usr/bin/ltk-worker"
 install -m 0755 target/release/ltk-nearby-helper "${STAGE}/usr/bin/ltk-nearby-helper"
 install -m 0755 target/release/ltk-nearby-admin "${STAGE}/usr/bin/ltk-nearby-admin"
@@ -124,7 +135,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LinuxToolKit Contributors <noreply@example.invalid>
 Depends: libc6 (>= 2.39), libgcc-s1, libssl3t64, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, network-manager, bluez, wpasupplicant, dbus, polkitd, pkexec, dnsmasq-base, dhcpcd-base, iproute2, systemd, fontconfig, libglib2.0-bin
-Recommends: gsettings-desktop-schemas, zenity
+Recommends: gsettings-desktop-schemas, zenity, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
 Suggests: tesseract-ocr, tesseract-ocr-chi-sim, tesseract-ocr-eng, ffmpeg, wl-clipboard | xclip | xsel
 Description: Pure-Rust native Linux efficiency toolkit
  Modular Linux-native productivity suite featuring file search, clipboard

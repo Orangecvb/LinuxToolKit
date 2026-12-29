@@ -92,6 +92,8 @@ pub enum HubAction {
     OpenFontSettings,
     /// Opens the Slint clipboard history panel (`ltk-clipboard panel`).
     OpenClipboardPanel,
+    /// Navigates to the integrated local preview page (does not launch a process).
+    OpenImagePreviewPage,
     /// Queries nearby sharing status (`ltk-daemon nearby status`).
     CheckNearbyStatus,
     /// Queries live search index health (`ltk-daemon search-health`).
@@ -114,10 +116,12 @@ pub enum HubAction {
 
 impl HubAction {
     /// Returns the exact allowlisted executable name and fixed argument list.
+    /// An empty name marks a navigation-only action with no executable.
     pub fn command_spec(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::OpenFontSettings => ("ltk-font-settings", &[]),
             Self::OpenClipboardPanel => ("ltk-clipboard", &["panel"]),
+            Self::OpenImagePreviewPage => ("", &[]),
             Self::CheckNearbyStatus => ("ltk-daemon", &["nearby", "status"]),
             Self::CheckSearchHealth => ("ltk-daemon", &["search-health"]),
             Self::CheckWindowStatus => ("ltk-daemon", &["window", "status"]),
@@ -135,6 +139,7 @@ impl HubAction {
         match self {
             Self::OpenFontSettings => "打开字体设置",
             Self::OpenClipboardPanel => "打开剪贴板面板",
+            Self::OpenImagePreviewPage => "打开本地预览",
             Self::CheckNearbyStatus => "查看互传状态",
             Self::CheckSearchHealth => "查看索引状态",
             Self::CheckWindowStatus => "查看窗口桥接",
@@ -221,7 +226,7 @@ pub fn toolkit_catalog() -> &'static [CatalogEntry] {
             tag: ModuleLifecycleTag::OnDemand,
             permission_note: "截图/录屏经 xdg-desktop-portal 授权；联网翻译默认关闭。",
             toggleable: true,
-            action: Some(HubAction::ProbeImagePortal),
+            action: Some(HubAction::OpenImagePreviewPage),
             keywords: &["image", "screenshot", "ocr", "translate", "record", "截图", "翻译", "录屏", "预览"],
         },
         CatalogEntry {
@@ -407,6 +412,23 @@ mod tests {
             .find(|e| e.id == "nearby.mta")
             .unwrap_or_else(|| panic!("nearby.mta missing from catalog"));
         assert_eq!(mta.tag, ModuleLifecycleTag::Maintenance);
+    }
+
+    #[test]
+    fn image_catalog_action_is_navigation_only() {
+        let entry = toolkit_catalog()
+            .iter()
+            .find(|entry| entry.id == "image.tools")
+            .unwrap();
+        let action = entry.action.unwrap();
+        assert_eq!(action, HubAction::OpenImagePreviewPage);
+        assert_eq!(action.label_zh(), "打开本地预览");
+        assert_eq!(action.command_spec(), ("", &[] as &[&str]));
+        assert!(!action.is_gui_launch());
+        assert_eq!(
+            HubAction::ProbeImagePortal.command_spec(),
+            ("ltk-image", &["probe"] as &[&str])
+        );
     }
 
     #[test]

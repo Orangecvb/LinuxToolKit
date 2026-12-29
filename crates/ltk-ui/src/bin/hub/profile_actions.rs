@@ -166,6 +166,7 @@ enum Route {
 fn route(action: HubAction, portable: bool, active_tab: i32) -> Route {
     match action {
         HubAction::OpenClipboardPanel => Route::Tab(3),
+        HubAction::OpenImagePreviewPage => Route::Tab(9),
         // The advanced font button on the dedicated font tab deliberately requests the
         // existing standalone app. Only a normal, matching profile may launch it.
         HubAction::OpenFontSettings if active_tab != 2 => Route::Tab(2),
@@ -182,6 +183,9 @@ fn route(action: HubAction, portable: bool, active_tab: i32) -> Route {
 }
 
 fn execute(commands: &NativeCommands, action: HubAction) -> Result<String, String> {
+    if action == HubAction::OpenImagePreviewPage {
+        return Err("本地预览入口仅用于页面导航。".into());
+    }
     let (binary, args) = action.command_spec();
     if action.is_gui_launch() {
         // route() never permits OpenClipboardPanel, portable OpenFontSettings, or
@@ -222,6 +226,47 @@ fn execute(commands: &NativeCommands, action: HubAction) -> Result<String, Strin
 }
 
 pub(super) fn wire(window: &HubWindow, commands: &NativeCommands) {
+    // Explicit, read-only portal capability check. Unlike the local preview
+    // page navigation, this requires the normal desktop session.
+    let weak = window.as_weak();
+    let probe_commands = commands.clone();
+    window.on_local_preview_probe(move || {
+        let Some(win) = weak.upgrade() else {
+            return;
+        };
+        if win.get_active_tab() != 9 {
+            return;
+        }
+        if !matches!(
+            route(
+                HubAction::ProbeImagePortal,
+                probe_commands.portable.is_some(),
+                9
+            ),
+            Route::Native
+        ) {
+            win.set_local_preview_note("便携模式：不探测真实桌面截图权限。".into());
+            return;
+        }
+        if win.get_local_preview_busy() || win.get_operation_busy() {
+            return;
+        }
+        let commands = probe_commands.clone();
+        win.set_local_preview_note("正在检查系统截图 Portal 是否可用（不截图）…".into());
+        background(
+            &win,
+            move || Ok(execute(&commands, HubAction::ProbeImagePortal)),
+            |win, result| {
+                let note = match result {
+                    Ok(output) => format!(
+                        "Portal 探测已返回：{output}。仅检查接口可用性，不代表已授予截图权限。"
+                    ),
+                    Err(err) => format!("Portal 探测未确认：{err}"),
+                };
+                win.set_local_preview_note(note.into());
+            },
+        );
+    });
     let weak = window.as_weak();
     let commands = commands.clone();
     let run_action = move |id: SharedString| {
@@ -364,6 +409,12 @@ mod tests {
                 route(HubAction::OpenClipboardPanel, portable, 1),
                 Route::Tab(3)
             );
+            for tab in [0, 1, 9] {
+                assert_eq!(
+                    route(HubAction::OpenImagePreviewPage, portable, tab),
+                    Route::Tab(9)
+                );
+            }
             assert_eq!(
                 route(HubAction::OpenFontSettings, portable, 1),
                 Route::Tab(2)
@@ -374,6 +425,7 @@ mod tests {
             Route::Refuse(_)
         ));
         assert_eq!(route(HubAction::OpenFontSettings, false, 2), Route::Native);
+        assert_eq!(route(HubAction::ProbeImagePortal, false, 9), Route::Native);
         for action in [
             HubAction::CheckWindowStatus,
             HubAction::ListTrayItems,

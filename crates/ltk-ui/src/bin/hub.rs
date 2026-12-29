@@ -22,6 +22,8 @@ mod clipboard;
 mod desktop_controls;
 #[path = "hub/fonts.rs"]
 mod fonts;
+#[path = "hub/image_preview.rs"]
+mod image_preview;
 #[path = "hub/module_runtime.rs"]
 mod module_runtime;
 #[path = "hub/profile_actions.rs"]
@@ -42,8 +44,8 @@ mod bindings {
     }
 }
 use bindings::{
-    ClipRowData, CompatRowData, HubWindow, ModuleCardData, ModuleRuntimeRowData, RuleRowData, SearchHitData,
-    ShortcutRowData, TodoRowData,
+    ClipRowData, CompatRowData, HubWindow, ModuleCardData, ModuleRuntimeRowData, RuleRowData,
+    SearchHitData, ShortcutRowData, TodoRowData,
 };
 
 #[derive(Clone)]
@@ -136,7 +138,7 @@ struct Cli {
     /// Override config.toml path.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Initial tab index from 0 (home) to 8 (settings and diagnostics).
+    /// Initial tab index (0 home, 8 settings/diagnostics, 9 local image preview).
     #[arg(long, default_value_t = 0)]
     tab: i32,
     /// Print hub snapshot JSON and exit without opening a GUI window (for smoke tests).
@@ -322,11 +324,23 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    profile_actions::validate_portable_env(cli.portable.as_deref(), std::env::var_os("LTK_PORTABLE_DIR"))?;
+    profile_actions::validate_portable_env(
+        cli.portable.as_deref(),
+        std::env::var_os("LTK_PORTABLE_DIR"),
+    )?;
     let paths =
         AppPaths::resolve_with_portable(cli.portable.as_deref()).map_err(|e| e.to_string())?;
-    let keys = ["LTK_CONFIG_DIR", "LTK_DATA_DIR", "LTK_CACHE_DIR", "LTK_STATE_DIR", "LTK_RUNTIME_DIR"];
-    profile_actions::validate_profile_dirs(paths.portable, &keys.map(|key| (key, std::env::var_os(key))))?;
+    let keys = [
+        "LTK_CONFIG_DIR",
+        "LTK_DATA_DIR",
+        "LTK_CACHE_DIR",
+        "LTK_STATE_DIR",
+        "LTK_RUNTIME_DIR",
+    ];
+    profile_actions::validate_profile_dirs(
+        paths.portable,
+        &keys.map(|key| (key, std::env::var_os(key))),
+    )?;
     let portable_root = profile_actions::validated_profile(&paths, cli.config.as_deref())?;
     let config_path = paths.config_file();
     paths.ensure_dirs().map_err(|e| e.to_string())?;
@@ -363,10 +377,12 @@ fn run() -> Result<(), String> {
     }
 
     let window = HubWindow::new().map_err(|e| format!("failed to initialize GUI: {e}"))?;
-    window.set_active_tab(cli.tab.clamp(0, 8));
+    window.set_active_tab(cli.tab.clamp(0, 9));
     window.set_portable_mode(paths.portable);
     window.set_language_index(lang_to_index(&loaded.config.general.language));
-    window.set_theme_index(theme_to_index(&loaded.config.general.theme));
+    let initial_theme = theme_to_index(&loaded.config.general.theme);
+    window.set_theme_index(initial_theme);
+    window.invoke_apply_theme_index(initial_theme);
     window.set_log_level_index(log_to_index(&loaded.config.general.log_level));
 
     let (session_summary, ext_summary, compat_rows) = probe_diagnostics();
@@ -394,7 +410,14 @@ fn run() -> Result<(), String> {
     fonts::wire(&window, (*paths_rc).clone(), config_path);
     search::wire(&window, paths_rc.socket_path());
     window.set_setup_supported(store_rc.path() == paths_rc.config_file());
-    search_setup::wire(&window, Rc::clone(&store_rc), paths_rc.socket_path(), paths_rc.runtime_dir.clone(), store_rc.path() == paths_rc.config_file(), Rc::clone(&state));
+    search_setup::wire(
+        &window,
+        Rc::clone(&store_rc),
+        paths_rc.socket_path(),
+        paths_rc.runtime_dir.clone(),
+        store_rc.path() == paths_rc.config_file(),
+        Rc::clone(&state),
+    );
     clipboard::wire(&window, paths_rc.socket_path());
     todo::wire(&window, &commands);
     module_runtime::wire(&window, paths_rc.socket_path());
@@ -455,7 +478,11 @@ fn run() -> Result<(), String> {
             };
             let id_str = id.to_string();
             match search_setup::update_config(&store_ref, &runtime, |next| {
-                if set_module_enabled(next, &id_str, enabled) { Ok(()) } else { Err("该模块不支持切换".into()) }
+                if set_module_enabled(next, &id_str, enabled) {
+                    Ok(())
+                } else {
+                    Err("该模块不支持切换".into())
+                }
             }) {
                 Ok(next) => {
                     *st.borrow_mut() = next;
@@ -486,6 +513,7 @@ fn run() -> Result<(), String> {
 
     // One profile for both module cards and home-screen shortcuts.
     profile_actions::wire(&window, &commands);
+    image_preview::wire(&window);
 
     // Unified settings save
     {
@@ -505,6 +533,7 @@ fn run() -> Result<(), String> {
             }) {
                 Ok(next) => {
                     *st.borrow_mut() = next;
+                    win.invoke_apply_theme_index(win.get_theme_index());
                     win.set_status_bar(SharedString::from("已原子保存统一设置"));
                 }
                 Err(e) => {
@@ -530,7 +559,9 @@ fn run() -> Result<(), String> {
             win.set_extension_summary(SharedString::from(ext));
             win.set_daemon_status(SharedString::from(check_daemon_status(&paths_ref)));
             win.set_compat_rows(ModelRc::new(VecModel::from(rows)));
-            win.set_status_bar(SharedString::from("已刷新桌面兼容性，正在核查本实例守护进程"));
+            win.set_status_bar(SharedString::from(
+                "已刷新桌面兼容性，正在核查本实例守护进程",
+            ));
             win.invoke_module_runtime_refresh();
         });
     }

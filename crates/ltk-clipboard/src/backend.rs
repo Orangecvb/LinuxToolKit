@@ -183,7 +183,8 @@ fn run_with_timeout_limit(
                 }
                 Ok(None) => {
                     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
-                        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
                     }
                     let _ = child.kill();
                     let _ = child.wait();
@@ -208,9 +209,13 @@ fn run_with_timeout_limit(
             let _ = child.kill();
             let _ = child.wait();
         }
-        let write_res = input_h.join().unwrap_or_else(|_| Err(std::io::Error::other("clipboard writer panicked")));
+        let write_res = input_h
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("clipboard writer panicked")));
         let wait_res = wait_res.and_then(|status| {
-            write_res.map(|_| status).map_err(|_| ClipboardError::BackendUnavailable("clipboard input write failed".into()))
+            write_res.map(|_| status).map_err(|_| {
+                ClipboardError::BackendUnavailable("clipboard input write failed".into())
+            })
         });
         let out_b = out_h.join().unwrap_or_default();
         let err_b = err_h.join().unwrap_or_default();
@@ -516,9 +521,18 @@ impl SelectedClipboardBackend {
     /// Writes an already validated, bounded PNG through the supported MIME backend.
     pub fn write_png(&self, bytes: &[u8]) -> Result<()> {
         let (prog, args): (&str, &[&str]) = match self.probe.backend_kind {
-            BackendKind::WlrDataControl if self.probe.has_wl_clipboard_tools => ("wl-copy", &["--type", "image/png"]),
-            BackendKind::X11Selection if self.probe.has_xclip => ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
-            _ => return Err(ClipboardError::BackendUnavailable("current session does not provide a safe PNG clipboard writer".into())),
+            BackendKind::WlrDataControl if self.probe.has_wl_clipboard_tools => {
+                ("wl-copy", &["--type", "image/png"])
+            }
+            BackendKind::X11Selection if self.probe.has_xclip => (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-i"],
+            ),
+            _ => {
+                return Err(ClipboardError::BackendUnavailable(
+                    "current session does not provide a safe PNG clipboard writer".into(),
+                ))
+            }
         };
         let _ = run_with_timeout(prog, args, Some(bytes))?;
         Ok(())
@@ -624,7 +638,9 @@ mod tests {
             .create(&dir)
             .unwrap_or_else(|err| panic!("{err}"));
         let finished = dir.join("finished");
-        let name = finished.to_str().unwrap_or_else(|| panic!("invalid fixture path"));
+        let name = finished
+            .to_str()
+            .unwrap_or_else(|| panic!("invalid fixture path"));
 
         // Simulate a helper that consumes all input, exits, but leaves its
         // bounded-lived background selection owner with inherited stdio.
@@ -656,7 +672,10 @@ mod tests {
         };
         let _ = std::fs::remove_dir_all(&dir);
         assert!(owner_finished, "bounded background fixture did not finish");
-        assert!(returned_before_owner, "write helper waited for inherited output EOF");
+        assert!(
+            returned_before_owner,
+            "write helper waited for inherited output EOF"
+        );
         assert!(matches!(result, Ok(bytes) if bytes.is_empty()));
     }
 
@@ -668,19 +687,26 @@ mod tests {
             Some(b"synthetic selection"),
             1024,
         );
-        assert!(matches!(nonzero, Err(ClipboardError::BackendUnavailable(message)) if message.contains("status") && message.contains('7')));
+        assert!(
+            matches!(nonzero, Err(ClipboardError::BackendUnavailable(message)) if message.contains("status") && message.contains('7'))
+        );
 
         // A helper exiting without reading cannot accept this payload into its
         // finite stdin pipe. Even exit status 0 must not report success.
         let input = vec![b'x'; 2 * 1024 * 1024];
-        let incomplete = run_with_timeout_limit(
-            "/bin/sh", &["-c", "exit 0"], Some(&input), 1024,
+        let incomplete = run_with_timeout_limit("/bin/sh", &["-c", "exit 0"], Some(&input), 1024);
+        assert!(
+            matches!(incomplete, Err(ClipboardError::BackendUnavailable(message)) if message.contains("input write failed"))
         );
-        assert!(matches!(incomplete, Err(ClipboardError::BackendUnavailable(message)) if message.contains("input write failed")));
 
         // Reading still collects real output and rejects oversized output.
-        assert!(matches!(run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 4), Ok(bytes) if bytes == b"read"));
-        assert!(matches!(run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 3), Err(ClipboardError::InvalidInput(_))));
+        assert!(
+            matches!(run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 4), Ok(bytes) if bytes == b"read")
+        );
+        assert!(matches!(
+            run_with_timeout_limit("/bin/sh", &["-c", "printf read"], None, 3),
+            Err(ClipboardError::InvalidInput(_))
+        ));
     }
 
     #[test]

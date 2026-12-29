@@ -73,15 +73,35 @@ export struct RuleRowData {
 
 export component HubWindow inherits Window {
     title: "LinuxToolKit · 原生效率工具箱";
-    preferred-width: 1120px;
-    preferred-height: 740px;
+    preferred-width: 1160px;
+    preferred-height: 760px;
     min-width: 880px;
     min-height: 600px;
     background: Palette.background;
 
+    public function apply-theme-index(idx: int) {
+        if idx == 1 {
+            Palette.color-scheme = ColorScheme.light;
+        } else if idx == 2 {
+            Palette.color-scheme = ColorScheme.dark;
+        } else {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
+    }
+
+    property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+    property <color> accent: root.is-dark ? #62a0ea : #1c71d8;
+    property <color> accent-soft: root.is-dark ? #1c3554 : #e6f0fc;
+    property <color> ok-bg: root.is-dark ? #173b2c : #e3f5ec;
+    property <color> ok-fg: root.is-dark ? #57e389 : #1f8a58;
+    property <color> warn-bg: root.is-dark ? #3f2f12 : #fef3c7;
+    property <color> warn-fg: root.is-dark ? #f9c74f : #b45309;
+    property <color> card-bg: Palette.alternate-background;
+    property <color> card-border: Palette.border;
+
     // Navigation:
     // 0=首页, 1=模块中心, 2=字体管理, 3=剪贴板, 4=托盘与桌面,
-    // 5=触摸板与手势, 6=搜索与启动, 7=自动化与待办, 8=设置与诊断
+    // 5=触摸板与手势, 6=搜索与启动, 7=自动化与待办, 8=设置与诊断, 9=图像与本地预览
     in-out property <int> active-tab: 0;
     in-out property <string> search-query;
     in-out property <int> category-index: 0;
@@ -198,6 +218,11 @@ export component HubWindow inherits Window {
     in property <bool> backup-preview-ready;
     in property <bool> backup-busy;
 
+    // Tab 9: local file preview, no automatic scan or capture.
+    in-out property <string> local-preview-path;
+    in property <string> local-preview-note: "请手动选择需要预览的本地文件。";
+    in property <bool> local-preview-busy;
+
     // Callbacks
     callback tab-changed(int);
     callback search-changed();
@@ -248,6 +273,9 @@ export component HubWindow inherits Window {
     callback backup-verify();
     callback backup-invalidate();
     callback refresh-diagnostics();
+    callback local-preview-open();
+    callback local-preview-choose();
+    callback local-preview-probe();
 
     HorizontalLayout {
         padding: 0px;
@@ -255,24 +283,50 @@ export component HubWindow inherits Window {
 
         // Sidebar navigation
         Rectangle {
-            width: 196px;
+            width: 216px;
             background: Palette.alternate-background;
+            border-width: 1px;
+            border-color: root.card-border;
 
             VerticalLayout {
-                padding: 14px;
+                padding: 16px;
                 spacing: 6px;
 
-                Text {
-                    text: "LinuxToolKit";
-                    color: Palette.foreground;
-                    font-size: 20px;
-                    font-weight: 700;
-                }
-                Text {
-                    text: root.portable-mode ? "便携配置模式（非桌面沙箱）" : "纯 Rust · GPL-3.0";
-                    color: Palette.foreground;
-                    opacity: 0.65;
-                    font-size: 11px;
+                Rectangle {
+                    background: root.accent-soft;
+                    border-radius: 12px;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "LinuxToolKit";
+                                color: root.accent;
+                                font-size: 18px;
+                                font-weight: 800;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                background: root.accent;
+                                border-radius: 8px;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    Text { text: "BETA"; color: white; font-size: 9px; font-weight: 700; }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.portable-mode ? "便携配置模式（非桌面沙箱）" : "纯 Rust 核心 · GPL-3.0";
+                            color: Palette.foreground;
+                            opacity: 0.72;
+                            font-size: 11px;
+                        }
+                    }
                 }
 
                 Rectangle { height: 6px; }
@@ -286,56 +340,93 @@ export component HubWindow inherits Window {
                 Button { text: "搜索与启动"; primary: root.active-tab == 6; clicked => { root.active-tab = 6; root.tab-changed(6); } }
                 Button { text: "自动化与待办"; primary: root.active-tab == 7; clicked => { root.active-tab = 7; root.tab-changed(7); } }
                 Button { text: "设置与诊断"; primary: root.active-tab == 8; clicked => { root.active-tab = 8; root.tab-changed(8); } }
+                Button { text: "图像与本地预览"; primary: root.active-tab == 9; clicked => { root.active-tab = 9; root.tab-changed(9); } }
 
                 Rectangle { vertical-stretch: 1; }
 
-                Text {
-                    text: "启动配置已启用 " + root.enabled-count + " / " + root.total-count + " 模块";
-                    color: Palette.foreground;
-                    opacity: 0.7;
-                    font-size: 11px;
-                }
-                Text {
-                    text: "MTA 互传：已完成·维护中";
-                    color: Palette.foreground;
-                    opacity: 0.6;
-                    font-size: 10px;
+                Rectangle {
+                    background: Palette.background;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.card-border;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "启动配置已启用 " + root.enabled-count + " / " + root.total-count + " 模块";
+                            color: Palette.foreground;
+                            opacity: 0.8;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "MTA 互传：已完成·维护中";
+                            color: root.ok-fg;
+                            font-size: 10px;
+                            font-weight: 600;
+                        }
+                    }
                 }
             }
         }
 
         // Main content area
         VerticalLayout {
-            padding: 18px;
-            spacing: 10px;
+            padding: 20px;
+            spacing: 12px;
             horizontal-stretch: 1;
 
             // TAB 0: Home
             if root.active-tab == 0: VerticalLayout {
-                spacing: 12px;
-                Text { text: "工具箱概览"; color: Palette.foreground; font-size: 24px; font-weight: 700; }
+                spacing: 14px;
+                Rectangle {
+                    background: root.accent-soft;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: root.accent;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "工具箱概览"; color: Palette.foreground; font-size: 24px; font-weight: 800; }
+                            Text { text: "纯 Rust 原生效率套件 · 默认最小权限与本地优先"; color: Palette.foreground; opacity: 0.75; font-size: 12px; }
+                        }
+                        Rectangle {
+                            background: root.ok-bg;
+                            border-radius: 12px;
+                            height: 26px;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text { text: "v0.1.0 内测版"; color: root.ok-fg; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
 
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 12px;
                     Rectangle {
-                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
-                        VerticalLayout { padding: 12px; spacing: 4px;
-                            Text { text: "运行环境"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                            Text { text: root.session-summary; color: Palette.foreground; font-size: 13px; font-weight: 600; wrap: word-wrap; }
+                        background: root.card-bg; border-radius: 12px; border-width: 1px; border-color: root.card-border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 14px; spacing: 5px;
+                            Text { text: "运行环境"; color: Palette.foreground; opacity: 0.65; font-size: 11px; font-weight: 600; }
+                            Text { text: root.session-summary; color: Palette.foreground; font-size: 13px; font-weight: 700; wrap: word-wrap; }
                         }
                     }
                     Rectangle {
-                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
-                        VerticalLayout { padding: 12px; spacing: 4px;
-                            Text { text: "核心守护状态"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                            Text { text: root.daemon-status; color: Palette.foreground; font-size: 13px; font-weight: 600; wrap: word-wrap; }
+                        background: root.card-bg; border-radius: 12px; border-width: 1px; border-color: root.card-border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 14px; spacing: 5px;
+                            Text { text: "核心守护状态"; color: Palette.foreground; opacity: 0.65; font-size: 11px; font-weight: 600; }
+                            Text { text: root.daemon-status; color: Palette.foreground; font-size: 13px; font-weight: 700; wrap: word-wrap; }
                         }
                     }
                     Rectangle {
-                        background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border; horizontal-stretch: 1;
-                        VerticalLayout { padding: 12px; spacing: 4px;
-                            Text { text: "桌面桥接扩展"; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                            Text { text: root.extension-summary; color: Palette.foreground; font-size: 13px; wrap: word-wrap; }
+                        background: root.card-bg; border-radius: 12px; border-width: 1px; border-color: root.card-border; horizontal-stretch: 1;
+                        VerticalLayout { padding: 14px; spacing: 5px;
+                            Text { text: "桌面桥接扩展"; color: Palette.foreground; opacity: 0.65; font-size: 11px; font-weight: 600; }
+                            Text { text: root.extension-summary; color: Palette.foreground; font-size: 13px; font-weight: 700; wrap: word-wrap; }
                         }
                     }
                 }
@@ -353,7 +444,7 @@ export component HubWindow inherits Window {
                     Button { text: "搜索与启动"; clicked => { root.active-tab = 6; root.tab-changed(6); } }
                     Button { text: "自动化与待办"; clicked => { root.active-tab = 7; root.tab-changed(7); } }
                     Button { text: "MTA 互传状态"; clicked => { root.quick-launch("nearby.mta"); } }
-                    Button { text: "截图权限探测"; clicked => { root.quick-launch("image.tools"); } }
+                    Button { text: "图像预览"; clicked => { root.quick-launch("image.tools"); } }
                 }
 
                 Rectangle {
@@ -901,19 +992,78 @@ export component HubWindow inherits Window {
                 }
             }
 
+            // TAB 9: Image & Local Preview
+            if root.active-tab == 9: VerticalLayout {
+                spacing: 10px;
+                Text { text: "图像与本地预览"; color: Palette.foreground; font-size: 22px; font-weight: 700; }
+                Text { text: "预览你主动提供的本地文件。不自动扫描个人文件，也不会自动截图、录屏、调用模型或联网。"; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout {
+                        padding: 12px; spacing: 9px;
+                        Text { text: "本地文件"; color: Palette.foreground; font-weight: 600; font-size: 14px; }
+                        LineEdit {
+                            text <=> root.local-preview-path;
+                            enabled: !root.local-preview-busy && !root.operation-busy;
+                            placeholder-text: "填写绝对本地文件路径，例如 /home/…/picture.png";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: "选择文件";
+                                enabled: !root.local-preview-busy && !root.operation-busy;
+                                clicked => { root.local-preview-choose(); }
+                            }
+                            Button {
+                                text: "打开预览";
+                                primary: true;
+                                enabled: root.local-preview-path != "" && !root.local-preview-busy && !root.operation-busy;
+                                clicked => { root.local-preview-open(); }
+                            }
+                        }
+                        Text { text: "选择文件只填写路径；确认后才打开独立只读预览窗口。支持 PNG、JPEG 与受支持的 UTF-8 纯文本文档，不执行其中内容。"; color: Palette.foreground; opacity: 0.8; font-size: 12px; wrap: word-wrap; }
+                        Text { text: root.local-preview-note; color: Palette.foreground; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                Rectangle {
+                    background: Palette.alternate-background; border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    VerticalLayout {
+                        padding: 12px; spacing: 7px;
+                        Text { text: "截图接口检查（不截图）"; color: Palette.foreground; font-weight: 600; font-size: 14px; }
+                        Text { text: root.portable-mode ? "便携配置模式不探测真实桌面截图接口。" : "仅检查桌面 Portal 接口是否可用；不请求截图、未授予截图权限。"; color: Palette.foreground; opacity: 0.8; font-size: 12px; wrap: word-wrap; }
+                        Button {
+                            text: "探测截图权限";
+                            enabled: !root.portable-mode && !root.local-preview-busy && !root.operation-busy;
+                            clicked => { root.local-preview-probe(); }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+
             // Status bar
             Rectangle {
-                height: 26px;
-                background: Palette.alternate-background;
-                border-radius: 6px;
+                height: 30px;
+                background: root.card-bg;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.card-border;
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 4px;
+                        background: root.operation-busy ? root.warn-fg : root.ok-fg;
+                        y: (parent.height - self.height) / 2;
+                    }
                     Text {
                         text: root.status-bar;
                         color: Palette.foreground;
-                        opacity: 0.85;
-                        font-size: 11px;
+                        opacity: 0.88;
+                        font-size: 11.5px;
                         vertical-alignment: center;
                         overflow: elide;
                     }

@@ -16,6 +16,11 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)?;
+    read_regular(file, limit)
+}
+
+fn read_regular(file: std::fs::File, limit: u64) -> Result<Vec<u8>> {
+    // File metadata is an fstat of the already-open descriptor, not another path lookup.
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > limit {
         return Err("expected bounded regular file".into());
@@ -36,10 +41,16 @@ pub(crate) fn dimensions(w: u32, h: u32) -> Result<()> {
 }
 
 pub(crate) fn load(path: &Path) -> Result<RgbImage> {
-    let data = read(path, 32 << 20)?;
+    decode(read(path, 32 << 20)?, None)
+}
+
+fn decode(data: Vec<u8>, expected: Option<ImageFormat>) -> Result<RgbImage> {
     let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
         return Err("only PNG and JPEG supported".into());
+    }
+    if expected.is_some() && reader.format() != expected {
+        return Err("image format does not match the strict preview extension".into());
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(EDGE);
@@ -63,6 +74,122 @@ pub(crate) fn load(path: &Path) -> Result<RgbImage> {
             255 - (((255 - u16::from(p[i])) * u16::from(p[3])) / 255) as u8
         }))
     }))
+}
+
+// Strict local preview is a separate, fail-closed path used by the Hub. The
+// existing CLI's read(), load(), OCR, and editing behavior remains unchanged.
+#[cfg(any(feature = "desktop-gui", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictKind {
+    Text,
+    Png,
+    Jpeg,
+}
+
+#[cfg(any(feature = "desktop-gui", test))]
+fn strict_kind(path: &Path) -> Result<StrictKind> {
+    use std::path::Component;
+    let raw = path
+        .to_str()
+        .ok_or("strict preview requires a UTF-8 path")?;
+    if !path.is_absolute()
+        || raw.len() > 4095
+        || raw.chars().any(char::is_control)
+        || path.components().any(|part| part == Component::ParentDir)
+        || ["/proc", "/sys", "/dev", "/run"]
+            .iter()
+            .any(|root| path.starts_with(root))
+    {
+        return Err("strict preview requires an absolute, bounded, non-special local path".into());
+    }
+    match path
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt") => Ok(StrictKind::Text),
+        Some("png") => Ok(StrictKind::Png),
+        Some("jpg" | "jpeg") => Ok(StrictKind::Jpeg),
+        _ => Err("strict preview supports only PNG, JPG/JPEG, and TXT".into()),
+    }
+}
+
+#[cfg(any(feature = "desktop-gui", test))]
+fn strict_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags, CWD};
+    // One kernel path resolution rejects symlinks in *all* components, including
+    // magic links. Do not fall back on older kernels or unsupported filesystems.
+    // Mount crossings remain possible: local removable media are valid sources.
+    let fd = fs::openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )?;
+    if FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Err("strict preview requires a regular file".into());
+    }
+    // Reject common remote and opaque user-space filesystem types. This is an
+    // extra defense after opening, not proof of network isolation: a remote
+    // filesystem's open itself may block, and other types need not be local.
+    // FUSE-backed disks (including ntfs-3g) are conservatively not supported.
+    let magic = fs::fstatfs(&fd)?.f_type as u32;
+    if matches!(
+        magic,
+        0x6969
+            | 0xff534d42
+            | 0xfe534d42
+            | 0x517b
+            | 0x65735546
+            | 0x01021997
+            | 0x00c36400
+            | 0x5346414f
+            | 0x564c
+            | 0x73757245
+            | 0x0187
+            | 0x9fa0
+            | 0x62656572
+            | 0x1cd1
+    ) {
+        return Err(
+            "strict preview does not support this network, FUSE, or special filesystem".into(),
+        );
+    }
+    read_regular(std::fs::File::from(fd), limit)
+}
+
+#[cfg(any(feature = "desktop-gui", test))]
+pub(crate) enum StrictContent {
+    Text(String),
+    Image(RgbImage),
+}
+
+#[cfg(any(feature = "desktop-gui", test))]
+pub(crate) fn strict_load(path: &Path) -> Result<StrictContent> {
+    match strict_kind(path)? {
+        StrictKind::Text => {
+            let bytes = strict_read(path, 1 << 20)?;
+            let text =
+                String::from_utf8(bytes).map_err(|_| "strict preview requires valid UTF-8 text")?;
+            if text.contains('\0') {
+                return Err("binary document".into());
+            }
+            Ok(StrictContent::Text(text))
+        }
+        StrictKind::Png => strict_image(path, ImageFormat::Png),
+        StrictKind::Jpeg => strict_image(path, ImageFormat::Jpeg),
+    }
+}
+
+#[cfg(any(feature = "desktop-gui", test))]
+fn strict_image(path: &Path, format: ImageFormat) -> Result<StrictContent> {
+    let data = strict_read(path, 32 << 20)?;
+    // Do not reflect image parser error payloads back to callers or readiness logs.
+    let decoded = decode(data, Some(format))
+        .map_err(|_| "strict preview could not decode a bounded image matching its extension")?;
+    Ok(StrictContent::Image(decoded))
 }
 
 pub(crate) fn export(img: &RgbImage, path: &Path) -> Result<()> {
@@ -156,4 +283,108 @@ pub(crate) fn crop(img: RgbImage, rect: Option<Crop>) -> Result<RgbImage> {
         return Err("crop exceeds image bounds".into());
     }
     Ok(image::imageops::crop_imm(&img, x, y, w, h).to_image())
+}
+
+#[cfg(test)]
+mod strict_preview_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn strict_paths_reject_unsafe_or_unsupported_spellings() {
+        for path in [
+            "relative.txt",
+            "/tmp/../fixture.txt",
+            "/proc/test.txt",
+            "/sys/file.PNG",
+            "/dev/shm/file.txt",
+            "/run/file.jpg",
+            "/tmp/line\n.txt",
+            "/tmp/x.svg",
+            "/tmp/x.md",
+        ] {
+            assert!(strict_kind(Path::new(path)).is_err(), "{path:?}");
+        }
+        let long = format!("/{}.txt", "x".repeat(4096));
+        assert!(strict_kind(Path::new(&long)).is_err());
+        assert_eq!(
+            strict_kind(Path::new("/tmp/one.PnG")).unwrap(),
+            StrictKind::Png
+        );
+        assert_eq!(
+            strict_kind(Path::new("/tmp/one.JPEG")).unwrap(),
+            StrictKind::Jpeg
+        );
+        assert_eq!(
+            strict_kind(Path::new("/tmp/one.TXT")).unwrap(),
+            StrictKind::Text
+        );
+    }
+
+    #[test]
+    fn strict_read_rejects_parent_and_final_symlinks_fifo_and_bad_text() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = temp.path().join("real");
+        fs::create_dir(&dir).unwrap();
+        let text = dir.join("valid.TXT");
+        fs::write(&text, "fixture 文本").unwrap();
+        assert!(
+            matches!(strict_load(&text).unwrap(), StrictContent::Text(s) if s == "fixture 文本")
+        );
+        symlink(&text, temp.path().join("link.txt")).unwrap();
+        symlink(&dir, temp.path().join("parent-link")).unwrap();
+        assert!(strict_load(&temp.path().join("link.txt")).is_err());
+        assert!(strict_load(&temp.path().join("parent-link/valid.TXT")).is_err());
+        let fifo = temp.path().join("fifo.txt");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        assert!(strict_load(&fifo).is_err());
+        let directory = temp.path().join("directory.txt");
+        fs::create_dir(&directory).unwrap();
+        assert!(strict_load(&directory).is_err());
+        let invalid = temp.path().join("bad.txt");
+        fs::write(&invalid, b"binary\0value").unwrap();
+        assert!(strict_load(&invalid).is_err());
+        fs::write(&invalid, [0xff]).unwrap();
+        assert!(strict_load(&invalid).is_err());
+        let large = temp.path().join("large.txt");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len((1 << 20) + 1)
+            .unwrap();
+        assert!(strict_load(&large).is_err());
+    }
+
+    #[test]
+    fn strict_image_decodes_rgba_and_rejects_bad_format_and_size() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let png = temp.path().join("valid.PNG");
+        let rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([0, 0, 0, 0]));
+        rgba.save_with_format(&png, ImageFormat::Png).unwrap();
+        let StrictContent::Image(img) = strict_load(&png).unwrap() else {
+            panic!("expected decoded image");
+        };
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(*img.get_pixel(0, 0), image::Rgb([255, 255, 255]));
+        let jpg = temp.path().join("valid.JpG");
+        img.save_with_format(&jpg, ImageFormat::Jpeg).unwrap();
+        assert!(
+            matches!(strict_load(&jpg).unwrap(), StrictContent::Image(im) if im.dimensions()==(2,1))
+        );
+        let invalid = temp.path().join("bad.png");
+        fs::write(&invalid, b"not a PNG").unwrap();
+        assert!(strict_load(&invalid).is_err());
+        fs::copy(&png, &jpg).unwrap();
+        assert!(strict_load(&jpg).is_err());
+        let large = temp.path().join("large.png");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len((32 << 20) + 1)
+            .unwrap();
+        assert!(strict_load(&large).is_err());
+    }
 }

@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* LinuxToolKit modern GNOME Libadwaita design tokens & components */
+
+window.ltk-hub-window {
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.ltk-sidebar-brand {
+  padding: 16px 14px 10px 14px;
+}
+
+.ltk-brand-title {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+}
+
+.ltk-brand-subtitle {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.ltk-nav-list {
+  background: transparent;
+  padding: 4px 8px 12px 8px;
+}
+
+.ltk-nav-list row {
+  border-radius: 10px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+  padding: 8px 10px;
+  transition: background-color 140ms ease;
+}
+
+.ltk-nav-list row:selected {
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+  font-weight: 700;
+}
+
+.ltk-hero-card {
+  border-radius: 18px;
+  padding: 22px 24px;
+  background-image: linear-gradient(135deg, alpha(@accent_bg_color, 0.16), alpha(@success_bg_color, 0.10));
+  border: 1px solid alpha(@accent_bg_color, 0.25);
+}
+
+.ltk-hero-title {
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.3px;
+}
+
+.ltk-hero-sub {
+  font-size: 13px;
+  opacity: 0.82;
+}
+
+.ltk-metric-card {
+  border-radius: 14px;
+  padding: 14px 16px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(@card_fg_color, 0.08);
+}
+
+.ltk-metric-label {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.65;
+}
+
+.ltk-metric-value {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.ltk-tile-btn {
+  border-radius: 14px;
+  padding: 14px 16px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(@card_fg_color, 0.08);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.ltk-tile-btn:hover {
+  border-color: alpha(@accent_bg_color, 0.45);
+  background-color: mix(@card_bg_color, @accent_bg_color, 0.06);
+}
+
+.ltk-tile-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.ltk-tile-desc {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.ltk-pill {
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ltk-pill-ok {
+  background-color: alpha(#26a269, 0.16);
+  color: #1f8a58;
+}
+
+.ltk-pill-warn {
+  background-color: alpha(#e5a50a, 0.20);
+  color: #b56c00;
+}
+
+.ltk-pill-danger {
+  background-color: alpha(#e01b24, 0.16);
+  color: #c01c28;
+}
+
+.ltk-pill-accent {
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+}
+
+.ltk-pill-muted {
+  background-color: alpha(@window_fg_color, 0.09);
+  color: alpha(@window_fg_color, 0.78);
+}
+
+.ltk-font-canvas {
+  border-radius: 14px;
+  padding: 18px 20px;
+  background-color: @view_bg_color;
+  border: 1px solid alpha(@window_fg_color, 0.12);
+}
+
+.ltk-console-box {
+  border-radius: 12px;
+  padding: 12px 14px;
+  background-color: alpha(@window_fg_color, 0.04);
+  border: 1px solid alpha(@window_fg_color, 0.08);
+  font-family: monospace;
+  font-size: 12px;
+}
+
+.ltk-clip-list {
+  background: transparent;
+}
+
+.ltk-clip-list row {
+  border-radius: 12px;
+  margin: 3px 0;
+  padding: 10px 12px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(@card_fg_color, 0.07);
+}
+
+.ltk-clip-list row:selected {
+  border-color: @accent_bg_color;
+  background-color: alpha(@accent_bg_color, 0.14);
+}
+
+.ltk-pane-card {
+  border-radius: 14px;
+  padding: 16px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(@card_fg_color, 0.08);
+}
+
+.ltk-section-title {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+}
+
+.ltk-status-bar {
+  padding: 6px 14px;
+  border-top: 1px solid alpha(@window_fg_color, 0.08);
+  background-color: alpha(@window_fg_color, 0.025);
+  font-size: 11.5px;
+}

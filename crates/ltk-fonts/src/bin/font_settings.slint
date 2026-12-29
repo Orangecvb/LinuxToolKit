@@ -93,13 +93,29 @@ export component FontSettings inherits Window {
 
     VerticalLayout {
         padding: 20px;
-        spacing: 10px;
+        spacing: 12px;
         HorizontalLayout {
             spacing: 12px;
-            Text { text: "字体设置"; color: Palette.foreground; font-size: 26px; font-weight: 700; vertical-alignment: center; }
+            Text { text: "字体设置"; color: Palette.foreground; font-size: 24px; font-weight: 800; vertical-alignment: center; }
+            Rectangle {
+                background: root.portable ? #fef3c7 : #e6f0fc;
+                border-radius: 10px;
+                height: 24px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.portable ? "便携隔离" : "GNOME · Fontconfig";
+                        color: root.portable ? #b45309 : #1c71d8;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
             Rectangle { horizontal-stretch: 1; }
             ComboBox {
-                width: 160px;
+                width: 168px;
                 enabled: !root.busy && !root.dirty;
                 model: ["界面字体", "文档字体", "等宽字体", "窗口标题字体"];
                 current-index <=> root.slot;
@@ -175,7 +191,9 @@ export component FontSettings inherits Window {
         Rectangle {
             height: 164px;
             background: white;
-            border-radius: 6px;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
             clip: true;
             property <length> base-width: Math.min(600px, self.width - 16px);
             property <length> base-height: self.base-width * 144 / 600;
@@ -342,11 +360,22 @@ export component FontSettings inherits Window {
             }
         }
         Rectangle { vertical-stretch: 1; }
-        Text {
-            text: root.status;
-            color: Palette.foreground;
-            wrap: word-wrap;
-            min-height: 40px;
+        Rectangle {
+            background: Palette.alternate-background;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Palette.border;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: root.status;
+                    color: Palette.foreground;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    min-height: 24px;
+                    vertical-alignment: center;
+                }
+            }
         }
         HorizontalLayout {
             spacing: 10px;

@@ -50,7 +50,15 @@ enum Command {
     },
     /// Open a floating image or plain-text document preview.
     #[cfg(feature = "desktop-gui")]
-    Preview { input: PathBuf },
+    Preview {
+        input: PathBuf,
+        /// Only explicitly selected, bounded regular PNG/JPEG/TXT files. No symlinks.
+        #[arg(long)]
+        strict_local: bool,
+        /// Emit one readiness marker only after a strict preview is shown.
+        #[arg(long, requires = "strict_local")]
+        report_ready: bool,
+    },
     /// Select one saved screenshot per GNOME monitor using the system file chooser.
     ChooseDesktop {
         #[command(flatten)]
@@ -126,7 +134,13 @@ fn main() -> Result<()> {
         Command::Ocr(options) => return ocr::run(options),
         Command::Translate(options) => return translate::run(*options),
         #[cfg(feature = "desktop-gui")]
-        Command::Preview { input } => return view::show(&input),
+        Command::Preview {
+            input,
+            strict_local,
+            report_ready,
+        } => {
+            return view::show(&input, strict_local, report_ready);
+        }
         Command::Layout => {
             desktop::print(&desktop::current()?);
             return Ok(());
@@ -194,3 +208,62 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "desktop-gui"))]
+mod preview_cli_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preview_and_strict_ready_options_are_compatible() {
+        let legacy = Cli::try_parse_from(["ltk-image", "preview", "relative.txt"]).unwrap();
+        assert!(matches!(
+            legacy.command,
+            Command::Preview {
+                strict_local: false,
+                report_ready: false,
+                ..
+            }
+        ));
+        let strict = Cli::try_parse_from([
+            "ltk-image",
+            "preview",
+            "--strict-local",
+            "--report-ready",
+            "--",
+            "/fixture/one.PNG",
+        ])
+        .unwrap();
+        assert!(matches!(
+            strict.command,
+            Command::Preview {
+                strict_local: true,
+                report_ready: true,
+                ..
+            }
+        ));
+        let strict_no_report = Cli::try_parse_from([
+            "ltk-image",
+            "preview",
+            "--strict-local",
+            "--",
+            "/fixture/one.TXT",
+        ])
+        .unwrap();
+        assert!(matches!(
+            strict_no_report.command,
+            Command::Preview {
+                strict_local: true,
+                report_ready: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "ltk-image",
+            "preview",
+            "--report-ready",
+            "--",
+            "/fixture/one.txt"
+        ])
+        .is_err());
+    }
+}

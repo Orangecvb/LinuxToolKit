@@ -19,11 +19,11 @@ slint::slint! {
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle {
-                    preferred-width: 186px;
-                    min-height: 34px;
-                    background: menu.has-hover ? #3367aa : #255388;
-                    border-radius: 5px;
-                    Text { text: "置顶菜单 · Alt+Space"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    preferred-width: 190px;
+                    min-height: 36px;
+                    background: menu.has-hover ? #3584e4 : #1c71d8;
+                    border-radius: 9px;
+                    Text { text: "置顶菜单 · Alt+Space"; color: white; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                     menu := TouchArea {
                         pointer-event(e) => {
                             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {

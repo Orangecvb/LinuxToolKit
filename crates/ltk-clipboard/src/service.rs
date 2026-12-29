@@ -41,19 +41,30 @@ pub const LOCK_FILENAME: &str = "clipboard.lock";
 fn validated_png(mime: &str, data_b64: &str) -> Result<(Zeroizing<Vec<u8>>, image::DynamicImage)> {
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
     if mime != "image/png" || data_b64.len() > MAX_ENCODED {
-        return Err(ClipboardError::InvalidInput("only bounded PNG images are supported".into()));
+        return Err(ClipboardError::InvalidInput(
+            "only bounded PNG images are supported".into(),
+        ));
     }
-    let bytes = Zeroizing::new(BASE64.decode(data_b64).map_err(|_| ClipboardError::InvalidInput("invalid PNG encoding".into()))?);
+    let bytes = Zeroizing::new(
+        BASE64
+            .decode(data_b64)
+            .map_err(|_| ClipboardError::InvalidInput("invalid PNG encoding".into()))?,
+    );
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(ClipboardError::InvalidInput("invalid PNG signature".into()));
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), image::ImageFormat::Png);
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes.as_slice()),
+        image::ImageFormat::Png,
+    );
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048);
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(24 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().map_err(|_| ClipboardError::InvalidInput("PNG cannot be decoded within safety limits".into()))?;
+    let decoded = reader.decode().map_err(|_| {
+        ClipboardError::InvalidInput("PNG cannot be decoded within safety limits".into())
+    })?;
     Ok((bytes, decoded))
 }
 
@@ -952,7 +963,9 @@ impl ClipboardService {
                 match target {
                     CopyTarget::Png(bytes) => {
                         self.backend.write_png(&bytes)?;
-                        Ok(ClipboardRpcResponse::Ok { message: "copied PNG to clipboard backend".into() })
+                        Ok(ClipboardRpcResponse::Ok {
+                            message: "copied PNG to clipboard backend".into(),
+                        })
                     }
                     CopyTarget::Text(text) => {
                         self.backend.write_text(&text)?;
@@ -990,12 +1003,22 @@ impl ClipboardService {
             }
             ClipboardRpcRequest::ImageThumbnail { id } => {
                 if self.privacy.is_private_mode() {
-                    return Err(ClipboardError::PrivacyBlocked("private mode hides clipboard history".into()));
+                    return Err(ClipboardError::PrivacyBlocked(
+                        "private mode hides clipboard history".into(),
+                    ));
                 }
-                let guard = self.inner.read().map_err(|_| ClipboardError::LockPoisoned("inner".into()))?;
-                let item = guard.history.get(id).ok_or_else(|| ClipboardError::NotFound("clipboard item".into()))?;
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| ClipboardError::LockPoisoned("inner".into()))?;
+                let item = guard
+                    .history
+                    .get(id)
+                    .ok_or_else(|| ClipboardError::NotFound("clipboard item".into()))?;
                 if item.is_sensitive || item.deleted_at.is_some() {
-                    return Err(ClipboardError::PrivacyBlocked("thumbnail not available for this item".into()));
+                    return Err(ClipboardError::PrivacyBlocked(
+                        "thumbnail not available for this item".into(),
+                    ));
                 }
                 let ClipboardPayload::Image { mime, data_b64, .. } = &item.payload else {
                     return Err(ClipboardError::InvalidInput("not an image".into()));
@@ -1003,7 +1026,9 @@ impl ClipboardService {
                 let (_, decoded) = validated_png(mime, data_b64)?;
                 let rgba = decoded.thumbnail(128, 128).to_rgba8();
                 Ok(ClipboardRpcResponse::Thumbnail {
-                    width: rgba.width(), height: rgba.height(), rgba_b64: BASE64.encode(rgba.as_raw()),
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba_b64: BASE64.encode(rgba.as_raw()),
                 })
             }
             ClipboardRpcRequest::Search { query } => {
@@ -1583,8 +1608,11 @@ fn error_code(err: &ClipboardError) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bounded_png_decoder_checks_dimensions_signature_and_pixels() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let pixels = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    fn bounded_png_decoder_checks_dimensions_signature_and_pixels(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pixels = vec![
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
         let img = image::RgbaImage::from_raw(2, 2, pixels.clone()).ok_or("invalid fixture")?;
         let mut raw = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img).write_to(&mut raw, image::ImageFormat::Png)?;

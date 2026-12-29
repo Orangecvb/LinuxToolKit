@@ -11,6 +11,8 @@
 *.pid
 *.lock.tmp
 /tmp-data/
+__pycache__/
+*.pyc
 
 # Editor / OS
 .vscode/
